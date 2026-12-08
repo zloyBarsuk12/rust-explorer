@@ -178,6 +178,7 @@ struct CcHit {
 struct ControlCenterState {
     hwnd: HWND,
     main_hwnd: HWND,
+    tb_hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
@@ -276,6 +277,8 @@ pub struct TaskbarState {
     tray_rect_x: (f32, f32),
     vol_pct: u32,
     vol_muted: bool,
+    audio_playing: bool,
+    audio_hold_ticks: u8,
     cpu_pct: u32,
     free_ram_gb: f64,
     weather_str: String,
@@ -491,6 +494,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     let cc_state = Box::new(ControlCenterState {
         hwnd: HWND::default(),
         main_hwnd,
+        tb_hwnd: HWND::default(),
         factory: factory.clone(),
         target: None,
         dpi: init_dpi,
@@ -625,6 +629,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         tray_rect_x: (0.0, 0.0),
         vol_pct: (vol * 100.0).round() as u32,
         vol_muted: muted,
+        audio_playing: false,
+        audio_hold_ticks: 0,
         cpu_pct: 0,
         free_ram_gb: get_free_ram_gb().0,
         weather_str: String::new(),
@@ -654,6 +660,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
 
     apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
     unsafe {
+        let cptr = GetWindowLongPtrW(cc_hwnd, GWLP_USERDATA) as *mut ControlCenterState;
+        if !cptr.is_null() {
+            (*cptr).tb_hwnd = hwnd;
+        }
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd);
@@ -924,6 +934,17 @@ fn refresh_windows(state: &mut TaskbarState) {
     let (vol, muted) = get_master_audio();
     state.vol_pct = (vol * 100.0).round() as u32;
     state.vol_muted = muted;
+    if state.settings.widget_media {
+        let peak = get_audio_peak_level();
+        if peak > 0.0005 {
+            state.audio_playing = true;
+            state.audio_hold_ticks = 3; // ~2.4s smooth hold across quiet gaps
+        } else if state.audio_hold_ticks > 0 {
+            state.audio_hold_ticks -= 1;
+        } else {
+            state.audio_playing = false;
+        }
+    }
     if state.settings.widget_cpu_ram {
         state.cpu_pct = get_cpu_usage_pct();
         state.free_ram_gb = get_free_ram_gb().0;
@@ -1478,7 +1499,8 @@ impl TaskbarState {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: med_r, radiusX: 8.0, radiusY: 8.0 }, &b_pill);
                 }
                 let bw = med_w / 3.0;
-                for (k, sym) in [(0u8, "«"), (1u8, "▶"), (2u8, "»")] {
+                let play_sym = if self.audio_playing { "❚❚" } else { "▶" };
+                for (k, sym) in [(0u8, "«"), (1u8, play_sym), (2u8, "»")] {
                     let br = D2D_RECT_F {
                         left: med_r.left + (k as f32) * bw,
                         top: med_r.top,
@@ -1486,12 +1508,18 @@ impl TaskbarState {
                         bottom: med_r.bottom,
                     };
                     let hit_i = self.hits.len();
-                    if self.hover_hit == Some(hit_i) {
+                    if self.hover_hit == Some(hit_i) || (k == 1 && self.audio_playing) {
                         unsafe {
                             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
                         }
                     }
-                    self.draw_str(&target, sym, &small_fmt, br, &b_text);
+                    self.draw_str(
+                        &target,
+                        sym,
+                        &small_fmt,
+                        br,
+                        if k == 1 && self.audio_playing { &b_accent } else { &b_text },
+                    );
                     self.hits.push(TaskHit { left: br.left, right: br.right, action: TaskAction::MediaKey(k) });
                 }
                 rx = med_r.left - 6.0;
@@ -2650,6 +2678,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let cy = (tb_rect.top - ch_px - 10).max(10);
                             let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, cw_px, ch_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cc_hwnd);
+                            let _ = SetTimer(state.cc_hwnd, 5, 200, None);
                             let _ = InvalidateRect(state.cc_hwnd, None, false);
                         }
                     }
@@ -2721,6 +2750,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     TaskAction::MediaKey(k) => {
                         send_media_key(k);
+                        if k == 1 {
+                            state.audio_playing = !state.audio_playing;
+                            state.audio_hold_ticks = if state.audio_playing { 3 } else { 0 };
+                        }
                     }
                     TaskAction::RefreshWeather => {
                         state.weather_str.clear();
@@ -2770,12 +2803,39 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let state = &mut *ptr;
     let scale = (state.dpi / 96.0).max(1.0);
 
+    let sync_tb_vol = |tb_hwnd: HWND, vol: f32, muted: bool| {
+        if !tb_hwnd.0.is_null() {
+            let tptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+            if !tptr.is_null() {
+                (*tptr).vol_pct = (vol * 100.0).round() as u32;
+                (*tptr).vol_muted = muted;
+                let _ = InvalidateRect(tb_hwnd, None, false);
+            }
+        }
+    };
+
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
-                state.dragging_vol = false;
+                if state.dragging_vol {
+                    state.dragging_vol = false;
+                    let _ = ReleaseCapture();
+                }
+                let _ = KillTimer(hwnd, 5);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if !state.dragging_vol {
+                let (v, m) = get_master_audio();
+                if (v - state.volume).abs() > 0.005 || m != state.muted {
+                    state.volume = v;
+                    state.muted = m;
+                    sync_tb_vol(state.tb_hwnd, v, m);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -2784,6 +2844,7 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (v, m) = adjust_master_volume(if delta > 0.0 { 0.05 } else { -0.05 });
             state.volume = v;
             state.muted = m;
+            sync_tb_vol(state.tb_hwnd, v, m);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -2792,6 +2853,7 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             if state.dragging_vol {
                 state.set_vol_from_x(x);
+                sync_tb_vol(state.tb_hwnd, state.volume, state.muted);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -2808,8 +2870,15 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
+        WM_CAPTURECHANGED => {
             state.dragging_vol = false;
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if state.dragging_vol {
+                state.dragging_vol = false;
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -2826,11 +2895,14 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match a {
                     CcAction::ToggleMute => {
                         state.muted = toggle_master_mute();
+                        sync_tb_vol(state.tb_hwnd, state.volume, state.muted);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     CcAction::SetVolumeSlider => {
                         state.dragging_vol = true;
+                        SetCapture(hwnd);
                         state.set_vol_from_x(x);
+                        sync_tb_vol(state.tb_hwnd, state.volume, state.muted);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     CcAction::OpenUri(uri) => {

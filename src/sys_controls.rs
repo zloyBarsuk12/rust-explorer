@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
@@ -51,9 +51,33 @@ where
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let device = enumerator
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+        .ok()?;
     let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
     f(&volume).ok()
+}
+
+/// Returns current audio output peak level (0.0..=1.0) on the default playback device via WASAPI.
+/// Used to detect whether music/video is actively playing across ANY player (Spotify, YouTube, Патефонъ, etc.).
+pub fn get_audio_peak_level() -> f32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return 0.0;
+        };
+        let Ok(device) = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+        else {
+            return 0.0;
+        };
+        let Ok(meter) = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) else {
+            return 0.0;
+        };
+        meter.GetPeakValue().unwrap_or(0.0)
+    }
 }
 
 /// Returns `(volume_0_to_1, is_muted)`.
@@ -71,13 +95,19 @@ pub fn get_master_audio() -> (f32, bool) {
 pub fn set_master_volume(level: f32) {
     let clamped = level.clamp(0.0, 1.0);
     unsafe {
-        let _ = with_audio_endpoint(|v| {
-            v.SetMasterVolumeLevelScalar(clamped, std::ptr::null())?;
-            if clamped > 0.01 && v.GetMute()?.as_bool() {
-                let _ = v.SetMute(FALSE, std::ptr::null());
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            for role in [eMultimedia, eConsole] {
+                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
+                    if let Ok(v) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = v.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+                        if clamped > 0.01 && v.GetMute().map(|m| m.as_bool()).unwrap_or(false) {
+                            let _ = v.SetMute(FALSE, std::ptr::null());
+                        }
+                    }
+                }
             }
-            Ok(())
-        });
+        }
     }
 }
 
@@ -90,12 +120,19 @@ pub fn adjust_master_volume(delta: f32) -> (f32, bool) {
 
 pub fn toggle_master_mute() -> bool {
     unsafe {
-        with_audio_endpoint(|v| {
-            let cur = v.GetMute()?.as_bool();
-            v.SetMute(if cur { FALSE } else { TRUE }, std::ptr::null())?;
-            Ok(!cur)
-        })
-        .unwrap_or(false)
+        let (_, cur_muted) = get_master_audio();
+        let next = !cur_muted;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            for role in [eMultimedia, eConsole] {
+                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
+                    if let Ok(v) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = v.SetMute(if next { TRUE } else { FALSE }, std::ptr::null());
+                    }
+                }
+            }
+        }
+        next
     }
 }
 
