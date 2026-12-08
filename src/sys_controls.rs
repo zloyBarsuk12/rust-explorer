@@ -1,6 +1,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -32,7 +33,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, PrivateExtractIconsW,
-    SetForegroundWindow, ASFW_ANY, HICON, SW_SHOWNORMAL,
+    SetForegroundWindow, ASFW_ANY, HICON, SW_HIDE, SW_SHOWNORMAL,
 };
 
 #[derive(Clone)]
@@ -450,16 +451,74 @@ pub fn get_process_exe_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Force-terminates a frozen process by PID cleanly without flashing a console window.
+/// Returns `true` if `rust-explorer.exe` is currently running with Administrator privileges.
+pub fn is_process_elevated() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("net.exe")
+            .arg("session")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Relaunches `rust-explorer.exe` with Administrator privileges via the standard Windows UAC prompt (`runas`).
+/// Returns `true` if the elevated process was launched so the current instance can exit cleanly.
+pub fn relaunch_as_admin(shell_mode: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let args_w: Vec<u16> = if shell_mode {
+        "--shell-mode\0".encode_utf16().collect()
+    } else {
+        "\0".encode_utf16().collect()
+    };
+    unsafe {
+        let h = ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(args_w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+        (h.0 as isize) > 32
+    }
+}
+
+/// Force-terminates a process by PID cleanly without flashing a console window.
+/// If the target is an elevated (Administrator) process and we are not elevated, falls back to UAC `runas`.
 pub fn kill_process_by_pid(pid: u32) {
     if pid == 0 {
         return;
     }
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("taskkill.exe")
-        .args(["/F", "/PID", &pid.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    std::thread::spawn(move || {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid_s = pid.to_string();
+        let ok = std::process::Command::new("taskkill.exe")
+            .args(["/F", "/PID", &pid_s])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let args_w: Vec<u16> = format!("/F /PID {}\0", pid_s).encode_utf16().collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("runas"),
+                    w!("taskkill.exe"),
+                    PCWSTR(args_w.as_ptr()),
+                    None,
+                    SW_HIDE,
+                );
+            }
+        }
+    });
 }
 
 /// Computes `(first_weekday_mon0..=6, days_in_month)` for a given `(year, month 1..=12)`.

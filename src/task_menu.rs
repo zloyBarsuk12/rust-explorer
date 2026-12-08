@@ -20,7 +20,8 @@ use crate::taskbar::toggle_show_desktop;
 use crate::window::{
     navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
     toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
-    toggle_taskbar_style_from_taskbar, trigger_rollback_from_taskbar,
+    toggle_taskbar_style_from_taskbar, trigger_relaunch_admin_from_taskbar,
+    trigger_rollback_from_taskbar,
 };
 
 #[derive(Clone)]
@@ -38,6 +39,7 @@ pub enum TmAction {
     ToggleDockStyle,
     ToggleCompact,
     OpenSettings,
+    RelaunchAsAdmin,
     Rollback,
     SwitchLanguage(HWND),
     PuntoConvert(HWND),
@@ -350,6 +352,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = ShowWindow(t, SW_RESTORE);
                         let _ = SetForegroundWindow(t);
+                        SwitchToThisWindow(t, true);
                     }
                     TmAction::Minimize(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -413,6 +416,10 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::OpenSettings => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         toggle_settings_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::RelaunchAsAdmin => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        trigger_relaunch_admin_from_taskbar(st.main_hwnd);
                     }
                     TmAction::Rollback => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

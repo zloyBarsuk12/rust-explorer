@@ -124,6 +124,7 @@ pub enum ClickAction {
     TogglePuntoAuto,
     SortBy(SortColumn),
     CheckOrApplyUpdate,
+    RelaunchAsAdmin,
     RollbackShell,
 }
 
@@ -1385,7 +1386,13 @@ impl Renderer {
         draw_btn(self, mx + 285.0, cy, 255.0, "Откатить Shell (explorer.exe)", false, true, ClickAction::RollbackShell);
         cy += 38.0;
 
-        draw_btn(self, mx + 20.0, cy, 520.0, update_btn_label, update_available, false, ClickAction::CheckOrApplyUpdate);
+        let admin_lbl = if crate::sys_controls::is_process_elevated() {
+            "✓ Режим Администратора"
+        } else {
+            "Права Админа (UAC)"
+        };
+        draw_btn(self, mx + 20.0, cy, 178.0, admin_lbl, crate::sys_controls::is_process_elevated(), false, ClickAction::RelaunchAsAdmin);
+        draw_btn(self, mx + 206.0, cy, 334.0, update_btn_label, update_available, false, ClickAction::CheckOrApplyUpdate);
     }
 }
 

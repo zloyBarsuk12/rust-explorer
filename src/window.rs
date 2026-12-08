@@ -952,6 +952,28 @@ pub fn run(shell_mode: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    if crate::sys_controls::is_process_elevated() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            if crate::sys_controls::relaunch_as_admin(st.shell_mode) {
+                st.force_exit = true;
+                let _ = DestroyWindow(main_hwnd);
+            } else {
+                st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
+                let _ = InvalidateRect(main_hwnd, None, false);
+            }
+        }
+    }
+}
+
 pub fn toggle_punto_auto_from_taskbar(main_hwnd: HWND) {
     if main_hwnd.0.is_null() {
         return;
@@ -1766,6 +1788,13 @@ unsafe extern "system" fn wnd_proc(
                             state.start_update_download(hwnd);
                         } else {
                             state.start_update_check(hwnd, false);
+                        }
+                    }
+                    ClickAction::RelaunchAsAdmin => {
+                        if crate::sys_controls::is_process_elevated() {
+                            state.show_toast(hwnd, "Rust Shell уже работает от имени Администратора");
+                        } else {
+                            trigger_relaunch_admin_from_taskbar(hwnd);
                         }
                     }
                     ClickAction::RollbackShell => {

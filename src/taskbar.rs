@@ -853,6 +853,16 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
     if (ex_style & WS_EX_NOACTIVATE.0) != 0 && !is_app {
         return false;
     }
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha: u8 = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha == 0
+        {
+            return false;
+        }
+    }
     if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
         if !owner.0.is_null() && !is_app {
             return false;
@@ -2350,6 +2360,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let _ = ShowWindow(target, SW_RESTORE);
                         }
                         let _ = SetForegroundWindow(target);
+                        SwitchToThisWindow(target, true);
                     }
                     refresh_windows(state);
                 }
@@ -2561,6 +2572,15 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             label: "Настройки Rust Shell".to_string(),
                             danger: false,
                             action: TmAction::OpenSettings,
+                        },
+                        TmItem {
+                            label: if is_process_elevated() {
+                                "✓ Запущено от Администратора".to_string()
+                            } else {
+                                "Перезапустить от Админа (UAC)".to_string()
+                            },
+                            danger: false,
+                            action: TmAction::RelaunchAsAdmin,
                         },
                         TmItem {
                             label: "Откатить Shell (explorer.exe)".to_string(),
