@@ -766,7 +766,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
             WINDOW_EX_STYLE::default(),
             class_name,
             w!("Rust Explorer"),
-            WS_OVERLAPPEDWINDOW,
+            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_SYSMENU.0),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1140,
