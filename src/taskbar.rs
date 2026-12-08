@@ -285,6 +285,7 @@ pub struct TaskbarState {
     lang_code: &'static str,
     width: u32,
     height: u32,
+    last_screen: (i32, i32),
     utf16_buf: Vec<u16>,
 }
 
@@ -637,6 +638,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         lang_code: "RU",
         width: w.max(1) as u32,
         height: h.max(1) as u32,
+        last_screen: unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) },
         utf16_buf: Vec::with_capacity(128),
     });
     let state_ptr = Box::into_raw(state);
@@ -2260,6 +2262,43 @@ unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
     refresh_windows(state);
 }
 
+unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+    let d = GetDpiForWindow(hwnd);
+    if d > 0 {
+        state.dpi = d as f32;
+    }
+    state.last_screen = (sw, sh);
+
+    let (x, y, w, h) = compute_taskbar_rect(
+        state.settings.taskbar_style,
+        state.settings.hide_windows_taskbar,
+        state.dpi,
+        state.settings.icon_scale,
+    );
+    state.width = w.max(1) as u32;
+    state.height = h.max(1) as u32;
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    if let Some(ref target) = state.target {
+        target.SetDpi(state.dpi, state.dpi);
+        let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
+    }
+    if state.settings.hide_windows_taskbar {
+        let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - h };
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    if state.settings.taskbar_enabled {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
     for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
         if !h.0.is_null() {
@@ -2286,6 +2325,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            reposition_taskbar_to_display(hwnd, state);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
@@ -2294,6 +2337,14 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     trigger_weather_fetch(hwnd);
                 }
                 return LRESULT(0);
+            }
+            // Auto-detect RDP / monitor resolution or DPI changes even if WM_DISPLAYCHANGE was missed
+            let cur_sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let cur_sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+            let cur_dpi = GetDpiForWindow(hwnd);
+            let dpi_changed = cur_dpi > 0 && (cur_dpi as f32 - state.dpi).abs() > 1.0;
+            if (cur_sw, cur_sh) != state.last_screen || dpi_changed {
+                reposition_taskbar_to_display(hwnd, state);
             }
             refresh_windows(state);
             let _ = InvalidateRect(hwnd, None, false);
