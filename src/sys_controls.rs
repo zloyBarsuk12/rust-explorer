@@ -16,11 +16,16 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
+    VK_SPACE,
+};
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, PostMessageW, ASFW_ANY, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
+    AllowSetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, PrivateExtractIconsW,
+    SetForegroundWindow, ASFW_ANY, HICON, SW_SHOWNORMAL,
 };
 
 #[derive(Clone)]
@@ -114,16 +119,41 @@ pub fn get_uptime_string() -> String {
     }
 }
 
+/// Switches the Windows keyboard layout reliably across all apps (Win32, Chrome, Electron, UWP)
+/// by restoring focus to the last active app window and triggering the native `Win+Space` switcher.
 pub fn cycle_keyboard_layout(target_hwnd: HWND) {
     unsafe {
-        // INPUTLANGCHANGE_FORWARD = 0x0002
-        let _ = PostMessageW(
-            target_hwnd,
-            WM_INPUTLANGCHANGEREQUEST,
-            WPARAM(0x0002),
-            LPARAM(0),
-        );
+        if !target_hwnd.0.is_null()
+            && IsWindow(target_hwnd).as_bool()
+            && IsWindowVisible(target_hwnd).as_bool()
+            && !IsIconic(target_hwnd).as_bool()
+        {
+            let _ = SetForegroundWindow(target_hwnd);
+        }
+        send_win_space();
     }
+}
+
+pub unsafe fn send_win_space() {
+    let mk = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        mk(VK_LWIN, false),
+        mk(VK_SPACE, false),
+        mk(VK_SPACE, true),
+        mk(VK_LWIN, true),
+    ];
+    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
 pub fn open_shell_target(uri_or_exe: &str) {
@@ -235,6 +265,33 @@ pub fn resolve_shortcut_hicon(path: &Path) -> isize {
     };
     if res != 0 && !sfi.hIcon.0.is_null() {
         sfi.hIcon.0 as isize
+    } else {
+        0
+    }
+}
+
+/// Extracts a native high-resolution icon (e.g. 64x64) directly from an `.exe`/`.dll`/`.ico`
+/// so scaled Hi-DPI taskbar icons stay razor sharp instead of upscaling 32x32 icons.
+pub fn extract_hires_exe_hicon(path: &Path, size: i32) -> isize {
+    let mut name_buf = [0u16; 260];
+    for (dst, src) in name_buf.iter_mut().take(259).zip(path.to_string_lossy().encode_utf16()) {
+        *dst = src;
+    }
+    let mut hicon = [HICON::default(); 1];
+    let mut icon_id: u32 = 0;
+    let count = unsafe {
+        PrivateExtractIconsW(
+            &name_buf,
+            0,
+            size,
+            size,
+            Some(&mut hicon),
+            Some(&mut icon_id as *mut u32),
+            0,
+        )
+    };
+    if count > 0 && count != u32::MAX && !hicon[0].0.is_null() {
+        hicon[0].0 as isize
     } else {
         0
     }

@@ -23,8 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_H, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W,
-    VK_X,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V,
+    VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,6 +34,10 @@ use crate::listing::{
     DriveInfo, FavoriteItem, SortColumn,
 };
 use crate::ops::*;
+use crate::punto::{
+    install_punto_hook, set_punto_auto_enabled, trigger_convert_selection_or_word,
+    uninstall_punto_hook,
+};
 use crate::renderer::*;
 use crate::settings::{AppSettings, BackdropMode, TaskbarStyle, ThemeId, ViewMode};
 use crate::taskbar::{
@@ -217,6 +221,8 @@ const TIMER_DIR_RELOAD: usize = 79;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
+const HOTKEY_PUNTO_PAUSE: i32 = 104;
+const HOTKEY_PUNTO_ALT: i32 = 105;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
@@ -879,7 +885,8 @@ pub fn run(shell_mode: bool) -> Result<()> {
         if st.settings.hide_windows_taskbar {
             set_windows_taskbar_visible(false);
         }
-        // Global hotkeys: Win+E opens Explorer, Win+D shows desktop, Ctrl+Alt+Shift+R triggers instant rollback
+        // Global hotkeys: Win+E opens Explorer, Win+D shows desktop, Ctrl+Alt+Shift+R triggers instant rollback,
+        // Pause & Ctrl+Alt+L trigger Punto Switcher conversion for selection or last word
         let _ = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32);
         let _ = RegisterHotKey(hwnd, HOTKEY_WIN_D, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'D' as u32);
         let _ = RegisterHotKey(
@@ -888,6 +895,15 @@ pub fn run(shell_mode: bool) -> Result<()> {
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
             b'R' as u32,
         );
+        let _ = RegisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE, HOT_KEY_MODIFIERS(MOD_NOREPEAT.0), VK_PAUSE.0 as u32);
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_PUNTO_ALT,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+            b'L' as u32,
+        );
+        set_punto_auto_enabled(st.settings.punto_auto);
+        install_punto_hook();
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
@@ -903,6 +919,21 @@ pub fn run(shell_mode: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn toggle_punto_auto_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.punto_auto = !st.settings.punto_auto;
+            set_punto_auto_enabled(st.settings.punto_auto);
+            st.sync_settings(main_hwnd);
+        }
+    }
 }
 
 pub fn toggle_pin_app_from_taskbar(main_hwnd: HWND, exe_path: String) {
@@ -1132,6 +1163,8 @@ unsafe extern "system" fn wnd_proc(
                 toggle_show_desktop(state.taskbar_hwnd);
             } else if wparam.0 as i32 == HOTKEY_ROLLBACK {
                 trigger_rollback_from_taskbar(hwnd);
+            } else if wparam.0 as i32 == HOTKEY_PUNTO_PAUSE || wparam.0 as i32 == HOTKEY_PUNTO_ALT {
+                trigger_convert_selection_or_word();
             }
             LRESULT(0)
         }
@@ -1906,9 +1939,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            uninstall_punto_hook();
             let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_E);
             let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_D);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ROLLBACK);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_ALT);
             if state.settings.hide_windows_taskbar && !state.force_exit {
                 set_windows_taskbar_visible(true);
             }

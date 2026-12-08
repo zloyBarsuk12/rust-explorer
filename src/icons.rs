@@ -9,16 +9,24 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
-/// Converts any Win32 HICON cleanly to a 32x32 premultiplied Direct2D bitmap using DrawIconEx.
+/// Converts any Win32 HICON cleanly to a premultiplied Direct2D bitmap using DrawIconEx.
 pub unsafe fn hicon_to_d2d_bitmap(
     target: &ID2D1HwndRenderTarget,
     hicon_val: isize,
 ) -> Option<ID2D1Bitmap> {
-    if hicon_val == 0 {
+    hicon_to_d2d_bitmap_sized(target, hicon_val, 48)
+}
+
+/// Converts any Win32 HICON cleanly to a `size x size` premultiplied Direct2D bitmap for crisp Hi-DPI rendering.
+pub unsafe fn hicon_to_d2d_bitmap_sized(
+    target: &ID2D1HwndRenderTarget,
+    hicon_val: isize,
+    size: i32,
+) -> Option<ID2D1Bitmap> {
+    if hicon_val == 0 || size <= 0 {
         return None;
     }
     let hicon = HICON(hicon_val as *mut c_void);
-    let size = 32i32;
 
     let mut bi = BITMAPINFO::default();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;

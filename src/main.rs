@@ -3,6 +3,7 @@
 mod icons;
 mod listing;
 mod ops;
+mod punto;
 mod renderer;
 mod settings;
 mod sys_controls;

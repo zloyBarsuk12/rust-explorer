@@ -18,13 +18,13 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icons::{
     draw_file_icon, draw_folder_icon, draw_gear_icon, draw_search_icon, draw_speaker_icon,
-    draw_wifi_icon, hicon_to_d2d_bitmap,
+    draw_wifi_icon, hicon_to_d2d_bitmap, hicon_to_d2d_bitmap_sized,
 };
 use crate::renderer::current_private_or_ws_mb;
 use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
@@ -96,8 +96,11 @@ struct StartMenuState {
     hwnd: HWND,
     main_hwnd: HWND,
     factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
     loaded_theme: Option<ThemeId>,
+    loaded_font_scale: f32,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
     apps: Vec<StartAppEntry>,
     filtered: Vec<usize>,
@@ -150,6 +153,7 @@ struct ControlCenterState {
     main_hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
     loaded_theme: Option<ThemeId>,
     volume: f32,
     muted: bool,
@@ -178,6 +182,7 @@ struct CalendarState {
     hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
     loaded_theme: Option<ThemeId>,
     view_year: i32,
     view_month: u32,
@@ -210,6 +215,7 @@ pub struct TaskbarState {
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
+    pid_bitmap_cache: HashMap<u32, ID2D1Bitmap>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
     dpi: f32,
     text_fmt: IDWriteTextFormat,
@@ -235,6 +241,10 @@ pub struct TaskbarState {
     show_desktop_saved: Vec<isize>,
     hits: Vec<TaskHit>,
     hover_hit: Option<usize>,
+    drag_pid: Option<u32>,
+    drag_hwnd: HWND,
+    drag_start_x: f32,
+    dragging: bool,
     tray_rect_x: (f32, f32),
     vol_pct: u32,
     vol_muted: bool,
@@ -378,6 +388,13 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         Ok(fmt)
     };
 
+    let init_dpi = unsafe {
+        let d = GetDpiForWindow(main_hwnd);
+        if d > 0 { d as f32 } else { 96.0 }
+    };
+    let init_scale = (init_dpi / 96.0).max(1.0);
+    let fs = settings.font_scale.clamp(0.85, 1.50);
+
     // 1. Start Menu V2 Window
     let apps = scan_start_menu_apps();
     let filtered: Vec<usize> = (0..apps.len()).collect();
@@ -386,8 +403,11 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         hwnd: HWND::default(),
         main_hwnd,
         factory: factory.clone(),
+        dwrite: dwrite.clone(),
         target: None,
+        dpi: init_dpi,
         loaded_theme: None,
+        loaded_font_scale: fs,
         icon_cache: HashMap::with_capacity(48),
         apps,
         filtered,
@@ -397,10 +417,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         hover_hit: None,
         pending_power: None,
         username,
-        bold_fmt: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-        small_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-        center_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-        tiny_fmt: mk_fmt(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        bold_fmt: mk_fmt(13.0 * fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        small_fmt: mk_fmt(12.0 * fs, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        center_fmt: mk_fmt(11.5 * fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        tiny_fmt: mk_fmt(10.5 * fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         b_card: None,
         b_pill: None,
         b_soft: None,
@@ -424,8 +444,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
             WS_POPUP,
             12,
             100,
-            START_W,
-            START_H,
+            (START_W as f32 * init_scale).round() as i32,
+            (START_H as f32 * init_scale).round() as i32,
             None,
             None,
             instance,
@@ -441,6 +461,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         main_hwnd,
         factory: factory.clone(),
         target: None,
+        dpi: init_dpi,
         loaded_theme: None,
         volume: vol,
         muted,
@@ -471,8 +492,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
             WS_POPUP,
             100,
             100,
-            CC_W,
-            CC_H,
+            (CC_W as f32 * init_scale).round() as i32,
+            (CC_H as f32 * init_scale).round() as i32,
             None,
             None,
             instance,
@@ -487,6 +508,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         hwnd: HWND::default(),
         factory: factory.clone(),
         target: None,
+        dpi: init_dpi,
         loaded_theme: None,
         view_year: now.wYear as i32,
         view_month: now.wMonth as u32,
@@ -513,8 +535,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
             WS_POPUP,
             100,
             100,
-            CAL_W,
-            CAL_H,
+            (CAL_W as f32 * init_scale).round() as i32,
+            (CAL_H as f32 * init_scale).round() as i32,
             None,
             None,
             instance,
@@ -524,10 +546,6 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     apply_popup_backdrop(cal_hwnd, settings, true);
 
     // 4. Taskbar Window
-    let init_dpi = unsafe {
-        let d = GetDpiForWindow(main_hwnd);
-        if d > 0 { d as f32 } else { 96.0 }
-    };
     let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar, init_dpi, settings.icon_scale);
     let state = Box::new(TaskbarState {
         hwnd: HWND::default(),
@@ -541,6 +559,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         target: None,
         loaded_theme: None,
         icon_cache: HashMap::with_capacity(32),
+        pid_bitmap_cache: HashMap::with_capacity(32),
         pinned_icon_cache: HashMap::with_capacity(16),
         dpi: init_dpi,
         text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -566,6 +585,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         show_desktop_saved: Vec::new(),
         hits: Vec::new(),
         hover_hit: None,
+        drag_pid: None,
+        drag_hwnd: HWND::default(),
+        drag_start_x: 0.0,
+        dragging: false,
         tray_rect_x: (0.0, 0.0),
         vol_pct: (vol * 100.0).round() as u32,
         vol_muted: muted,
@@ -927,6 +950,7 @@ impl TaskbarState {
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
             self.loaded_theme = None;
             self.icon_cache.clear();
+            self.pid_bitmap_cache.clear();
             self.pinned_icon_cache.clear();
         }
 
@@ -989,14 +1013,33 @@ impl TaskbarState {
         if self.icon_cache.len() > 64 {
             self.icon_cache.clear();
         }
+        if self.pid_bitmap_cache.len() > 64 {
+            self.pid_bitmap_cache.clear();
+        }
         if self.pinned_icon_cache.len() > 32 {
             self.pinned_icon_cache.clear();
         }
         let groups = self.groups.clone();
         for g in &groups {
-            if !g.is_self && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
-                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, g.hicon) } {
-                    self.icon_cache.insert(g.hicon, bmp);
+            if !g.is_self && g.pid != 0 && !self.pid_bitmap_cache.contains_key(&g.pid) {
+                // Prefer native 64x64 exe icon for razor-sharp Hi-DPI rendering!
+                let mut inserted = false;
+                if let Some(exe_path) = get_process_exe_path(g.pid) {
+                    let hi = extract_hires_exe_hicon(&exe_path, 64);
+                    if hi != 0 {
+                        if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 64) } {
+                            self.pid_bitmap_cache.insert(g.pid, bmp);
+                            inserted = true;
+                        }
+                        unsafe {
+                            let _ = DestroyIcon(HICON(hi as *mut c_void));
+                        }
+                    }
+                }
+                if !inserted && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.hicon, 64) } {
+                        self.icon_cache.insert(g.hicon, bmp);
+                    }
                 }
             }
         }
@@ -1025,9 +1068,13 @@ impl TaskbarState {
 
         for p in &unrunning_pinned {
             if !self.pinned_icon_cache.contains_key(p) {
-                let hicon = resolve_shortcut_hicon(std::path::Path::new(p));
+                let path = std::path::Path::new(p);
+                let mut hicon = extract_hires_exe_hicon(path, 64);
+                if hicon == 0 {
+                    hicon = resolve_shortcut_hicon(path);
+                }
                 if hicon != 0 {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hicon, 64) } {
                         self.pinned_icon_cache.insert(p.clone(), bmp);
                     }
                     unsafe {
@@ -1044,7 +1091,7 @@ impl TaskbarState {
             target.DrawLine(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D_POINT_2F { x: w, y: 0.5 }, &b_border, 1.0, None);
         }
 
-        let icon_px = (22.0 * self.settings.icon_scale).clamp(18.0, 34.0);
+        let icon_px = (22.0 * self.settings.icon_scale).clamp(18.0, 34.0).round();
         let start_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 86.0 };
         let item_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 148.0 };
         let max_apps_space = (w - 315.0 - start_w).max(80.0);
@@ -1103,13 +1150,13 @@ impl TaskbarState {
                 if self.hover_hit == Some(hit_i) {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
                 }
-                let ix = if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 };
-                let iy = (h - icon_px) * 0.5;
+                let ix = (if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 }).round();
+                let iy = ((h - icon_px) * 0.5).round();
                 if let Some(bmp) = self.pinned_icon_cache.get(p) {
                     target.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
-                        0.92,
+                        0.94,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
@@ -1133,19 +1180,23 @@ impl TaskbarState {
             let hit_i = self.hits.len();
             let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
             unsafe {
-                if g.active {
+                let is_dragged = self.dragging && self.drag_pid == Some(g.pid);
+                if is_dragged {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
+                } else if g.active {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_pill);
                     target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
                 } else if self.hover_hit == Some(hit_i) {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
                 }
 
-                let ix = if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 };
-                let iy = (h - icon_px) * 0.5 - 1.0;
+                let ix = (if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 }).round();
+                let iy = ((h - icon_px) * 0.5 - 1.0).round();
 
                 if g.is_self {
                     draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_fback, &b_ffront);
-                } else if let Some(bmp) = self.icon_cache.get(&g.hicon) {
+                } else if let Some(bmp) = self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon)) {
                     target.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
@@ -1295,17 +1346,21 @@ impl TaskbarState {
 impl ControlCenterState {
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
+            let scale = (self.dpi / 96.0).max(1.0);
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: self.hwnd,
-                pixelSize: D2D_SIZE_U { width: CC_W as u32, height: CC_H as u32 },
+                pixelSize: D2D_SIZE_U {
+                    width: ((CC_W as f32) * scale).round() as u32,
+                    height: ((CC_H as f32) * scale).round() as u32,
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
@@ -1475,17 +1530,21 @@ impl ControlCenterState {
 impl CalendarState {
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
+            let scale = (self.dpi / 96.0).max(1.0);
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: self.hwnd,
-                pixelSize: D2D_SIZE_U { width: CAL_W as u32, height: CAL_H as u32 },
+                pixelSize: D2D_SIZE_U {
+                    width: ((CAL_W as f32) * scale).round() as u32,
+                    height: ((CAL_H as f32) * scale).round() as u32,
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
@@ -1622,22 +1681,53 @@ impl StartMenuState {
 
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
+            let scale = (self.dpi / 96.0).max(1.0);
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: self.hwnd,
-                pixelSize: D2D_SIZE_U { width: START_W as u32, height: START_H as u32 },
+                pixelSize: D2D_SIZE_U {
+                    width: ((START_W as f32) * scale).round() as u32,
+                    height: ((START_H as f32) * scale).round() as u32,
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
             self.loaded_theme = None;
             self.icon_cache.clear();
+        }
+        let target_fs = self.settings.font_scale.clamp(0.85, 1.50);
+        if (self.loaded_font_scale - target_fs).abs() > 0.01 {
+            let mk_fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
+                let fmt = unsafe {
+                    self.dwrite.CreateTextFormat(
+                        w!("Segoe UI Variable Text"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("ru-ru"),
+                    )?
+                };
+                unsafe {
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    fmt.SetTextAlignment(align)?;
+                }
+                Ok(fmt)
+            };
+            self.bold_fmt = mk_fmt(13.0 * target_fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            self.small_fmt = mk_fmt(12.0 * target_fs, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            self.center_fmt = mk_fmt(11.5 * target_fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            self.tiny_fmt = mk_fmt(10.5 * target_fs, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            self.loaded_font_scale = target_fs;
         }
         if self.loaded_theme != Some(self.settings.theme) {
             let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
@@ -1969,12 +2059,52 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
+            if wparam.0 == 3 {
+                let _ = KillTimer(hwnd, 3);
+            }
             refresh_windows(state);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            if let Some(dpid) = state.drag_pid {
+                if !state.dragging && (x - state.drag_start_x).abs() > 7.0 {
+                    state.dragging = true;
+                }
+                if state.dragging {
+                    for hit in &state.hits {
+                        if x >= hit.left && x <= hit.right {
+                            if let TaskAction::ActivateWindow { pid: target_pid, is_self: false, .. } = hit.action {
+                                if target_pid != 0 && target_pid != dpid {
+                                    if let (Some(i_from), Some(i_to)) = (
+                                        state.pid_order.iter().position(|&p| p == dpid),
+                                        state.pid_order.iter().position(|&p| p == target_pid),
+                                    ) {
+                                        let moved = state.pid_order.remove(i_from);
+                                        state.pid_order.insert(i_to, moved);
+                                        state.groups.sort_by_key(|g| {
+                                            if g.is_self {
+                                                (0usize, 0usize)
+                                            } else {
+                                                let pos = state
+                                                    .pid_order
+                                                    .iter()
+                                                    .position(|&p| p == g.pid)
+                                                    .unwrap_or(usize::MAX);
+                                                (1usize, pos)
+                                            }
+                                        });
+                                        let _ = InvalidateRect(hwnd, None, false);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
             let mut h_idx = None;
             for (i, hit) in state.hits.iter().enumerate() {
                 if x >= hit.left && x <= hit.right {
@@ -1984,6 +2114,42 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             if h_idx != state.hover_hit {
                 state.hover_hit = h_idx;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.drag_pid = None;
+            state.dragging = false;
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(_dpid) = state.drag_pid.take() {
+                let _ = ReleaseCapture();
+                let was_dragging = state.dragging;
+                state.dragging = false;
+                if !was_dragging && !state.drag_hwnd.0.is_null() {
+                    let target = state.drag_hwnd;
+                    hide_all_flyouts(state);
+                    let fg = GetForegroundWindow();
+                    if !IsWindowVisible(target).as_bool() {
+                        let _ = ShowWindow(target, SW_SHOW);
+                        let _ = SetForegroundWindow(target);
+                    } else if target == fg && !IsIconic(target).as_bool() {
+                        if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                            let _ = ShowWindow(target, SW_HIDE);
+                        } else {
+                            let _ = ShowWindow(target, SW_MINIMIZE);
+                        }
+                    } else {
+                        if IsIconic(target).as_bool() {
+                            let _ = ShowWindow(target, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(target);
+                    }
+                    refresh_windows(state);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -2115,6 +2281,29 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         },
                     ]
                 }
+                Some(TaskAction::SwitchLanguage) => {
+                    vec![
+                        TmItem {
+                            label: "Сменить раскладку (Win+Space)".to_string(),
+                            danger: false,
+                            action: TmAction::SwitchLanguage(state.last_external_fg),
+                        },
+                        TmItem {
+                            label: "Перевести текст (Pause / Ctrl+Alt+L)".to_string(),
+                            danger: false,
+                            action: TmAction::PuntoConvert(state.last_external_fg),
+                        },
+                        TmItem {
+                            label: if state.settings.punto_auto {
+                                "✓ Punto авто-переключатель: Вкл".to_string()
+                            } else {
+                                "Punto авто-переключатель: Выкл".to_string()
+                            },
+                            danger: false,
+                            action: TmAction::TogglePuntoAuto,
+                        },
+                    ]
+                }
                 _ => {
                     vec![
                         TmItem {
@@ -2190,10 +2379,13 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 (*sptr).query.clear();
                                 (*sptr).apply_query();
                                 (*sptr).pending_power = None;
+                                (*sptr).dpi = state.dpi;
                             }
-                            let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, sw - START_W - 10);
-                            let sy = (tb_rect.top - START_H - 10).max(10);
-                            let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, START_W, START_H, SWP_SHOWWINDOW);
+                            let sw_px = ((START_W as f32) * scale).round() as i32;
+                            let sh_px = ((START_H as f32) * scale).round() as i32;
+                            let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, sw - sw_px - 10);
+                            let sy = (tb_rect.top - sh_px - 10).max(10);
+                            let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, sw_px, sh_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.start_hwnd);
                             let _ = InvalidateRect(state.start_hwnd, None, false);
                         }
@@ -2207,10 +2399,13 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 let (v, m) = get_master_audio();
                                 (*cptr).volume = v;
                                 (*cptr).muted = m;
+                                (*cptr).dpi = state.dpi;
                             }
-                            let cx = (tb_rect.left + (btn_right * scale) as i32 - CC_W).clamp(10, sw - CC_W - 10);
-                            let cy = (tb_rect.top - CC_H - 10).max(10);
-                            let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, CC_W, CC_H, SWP_SHOWWINDOW);
+                            let cw_px = ((CC_W as f32) * scale).round() as i32;
+                            let ch_px = ((CC_H as f32) * scale).round() as i32;
+                            let cx = (tb_rect.left + (btn_right * scale) as i32 - cw_px).clamp(10, sw - cw_px - 10);
+                            let cy = (tb_rect.top - ch_px - 10).max(10);
+                            let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, cw_px, ch_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cc_hwnd);
                             let _ = InvalidateRect(state.cc_hwnd, None, false);
                         }
@@ -2219,16 +2414,24 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         let was_vis = IsWindowVisible(state.cal_hwnd).as_bool();
                         hide_all_flyouts(state);
                         if !was_vis && !state.cal_hwnd.0.is_null() {
-                            let cx = (tb_rect.right - CAL_W - 8).clamp(10, sw - CAL_W - 10);
-                            let cy = (tb_rect.top - CAL_H - 10).max(10);
-                            let _ = SetWindowPos(state.cal_hwnd, HWND_TOPMOST, cx, cy, CAL_W, CAL_H, SWP_SHOWWINDOW);
+                            let kptr = GetWindowLongPtrW(state.cal_hwnd, GWLP_USERDATA) as *mut CalendarState;
+                            if !kptr.is_null() {
+                                (*kptr).dpi = state.dpi;
+                            }
+                            let kw_px = ((CAL_W as f32) * scale).round() as i32;
+                            let kh_px = ((CAL_H as f32) * scale).round() as i32;
+                            let cx = (tb_rect.right - kw_px - 8).clamp(10, sw - kw_px - 10);
+                            let cy = (tb_rect.top - kh_px - 10).max(10);
+                            let _ = SetWindowPos(state.cal_hwnd, HWND_TOPMOST, cx, cy, kw_px, kh_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cal_hwnd);
                             let _ = SetTimer(state.cal_hwnd, 2, 1000, None);
                             let _ = InvalidateRect(state.cal_hwnd, None, false);
                         }
                     }
                     TaskAction::SwitchLanguage => {
+                        hide_all_flyouts(state);
                         cycle_keyboard_layout(state.last_external_fg);
+                        let _ = SetTimer(hwnd, 3, 140, None);
                     }
                     TaskAction::ShowDesktop => {
                         toggle_show_desktop_state(state);
@@ -2237,25 +2440,33 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         hide_all_flyouts(state);
                         open_shell_target(&path.to_string_lossy());
                     }
-                    TaskAction::ActivateWindow { hwnd: target, .. } => {
-                        hide_all_flyouts(state);
-                        let fg = GetForegroundWindow();
-                        if !IsWindowVisible(target).as_bool() {
-                            let _ = ShowWindow(target, SW_SHOW);
-                            let _ = SetForegroundWindow(target);
-                        } else if target == fg && !IsIconic(target).as_bool() {
-                            if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                                let _ = ShowWindow(target, SW_HIDE);
-                            } else {
-                                let _ = ShowWindow(target, SW_MINIMIZE);
-                            }
+                    TaskAction::ActivateWindow { hwnd: target, pid, is_self } => {
+                        if !is_self && pid != 0 {
+                            state.drag_pid = Some(pid);
+                            state.drag_hwnd = target;
+                            state.drag_start_x = x;
+                            state.dragging = false;
+                            SetCapture(hwnd);
                         } else {
-                            if IsIconic(target).as_bool() {
-                                let _ = ShowWindow(target, SW_RESTORE);
+                            hide_all_flyouts(state);
+                            let fg = GetForegroundWindow();
+                            if !IsWindowVisible(target).as_bool() {
+                                let _ = ShowWindow(target, SW_SHOW);
+                                let _ = SetForegroundWindow(target);
+                            } else if target == fg && !IsIconic(target).as_bool() {
+                                if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                                    let _ = ShowWindow(target, SW_HIDE);
+                                } else {
+                                    let _ = ShowWindow(target, SW_MINIMIZE);
+                                }
+                            } else {
+                                if IsIconic(target).as_bool() {
+                                    let _ = ShowWindow(target, SW_RESTORE);
+                                }
+                                let _ = SetForegroundWindow(target);
                             }
-                            let _ = SetForegroundWindow(target);
+                            refresh_windows(state);
                         }
-                        refresh_windows(state);
                     }
                     TaskAction::OpenSettings => {
                         hide_all_flyouts(state);
@@ -2294,6 +2505,7 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let state = &mut *ptr;
+    let scale = (state.dpi / 96.0).max(1.0);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -2313,8 +2525,8 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             if state.dragging_vol {
                 state.set_vol_from_x(x);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -2338,8 +2550,8 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut act = None;
             for hit in &state.hits {
                 if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
@@ -2397,6 +2609,7 @@ unsafe extern "system" fn cal_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let state = &mut *ptr;
+    let scale = (state.dpi / 96.0).max(1.0);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -2412,8 +2625,8 @@ unsafe extern "system" fn cal_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let w = CAL_W as f32;
             if (76.0..=104.0).contains(&y) {
                 if x >= w - 72.0 && x <= w - 46.0 {
@@ -2467,6 +2680,7 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let state = &mut *ptr;
+    let scale = (state.dpi / 96.0).max(1.0);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -2530,8 +2744,8 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut h = None;
             for (i, hit) in state.hits.iter().enumerate() {
                 if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
@@ -2546,8 +2760,8 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut act = None;
             for hit in &state.hits {
                 if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {

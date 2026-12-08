@@ -10,15 +10,17 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::punto::trigger_convert_selection_or_word;
 use crate::settings::{AppSettings, ThemeId};
-use crate::sys_controls::{kill_process_by_pid, open_shell_target};
+use crate::sys_controls::{cycle_keyboard_layout, kill_process_by_pid, open_shell_target};
 use crate::taskbar::toggle_show_desktop;
 use crate::window::{
-    navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_settings_from_taskbar,
-    toggle_taskbar_compact_from_taskbar, toggle_taskbar_style_from_taskbar,
-    trigger_rollback_from_taskbar,
+    navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
+    toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
+    toggle_taskbar_style_from_taskbar, trigger_rollback_from_taskbar,
 };
 
 #[derive(Clone)]
@@ -37,6 +39,9 @@ pub enum TmAction {
     ToggleCompact,
     OpenSettings,
     Rollback,
+    SwitchLanguage(HWND),
+    PuntoConvert(HWND),
+    TogglePuntoAuto,
 }
 
 #[derive(Clone)]
@@ -52,6 +57,7 @@ struct TaskMenuState {
     tb_hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
     loaded_theme: Option<ThemeId>,
     small_fmt: IDWriteTextFormat,
     b_card: Option<ID2D1SolidColorBrush>,
@@ -110,6 +116,10 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
         tb_hwnd,
         factory,
         target: None,
+        dpi: unsafe {
+            let d = GetDpiForWindow(tb_hwnd);
+            if d > 0 { d as f32 } else { 96.0 }
+        },
         loaded_theme: None,
         small_fmt,
         b_card: None,
@@ -170,19 +180,27 @@ pub fn show_task_menu(tm_hwnd: HWND, screen_x: i32, tb_top: i32, items: Vec<TmIt
             return;
         }
         let st = &mut *ptr;
-        let h = 14 + (items.len() as i32) * TM_ROW_H;
+        let d = GetDpiForWindow(st.tb_hwnd);
+        if d > 0 {
+            st.dpi = d as f32;
+        }
+        let scale = (st.dpi / 96.0).max(1.0);
+        let log_h = 14 + (items.len() as i32) * TM_ROW_H;
+        let phys_w = ((TM_W as f32) * scale).round() as i32;
+        let phys_h = ((log_h as f32) * scale).round() as i32;
         st.items = items;
         st.hover_idx = None;
-        st.width = TM_W as u32;
-        st.height = h as u32;
+        st.width = phys_w.max(1) as u32;
+        st.height = phys_h.max(1) as u32;
         if let Some(ref target) = st.target {
+            target.SetDpi(st.dpi, st.dpi);
             let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
         }
 
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (screen_x - TM_W / 2).clamp(8, sw - TM_W - 8);
-        let y = (tb_top - h - 8).max(8);
-        let _ = SetWindowPos(tm_hwnd, HWND_TOPMOST, x, y, TM_W, h, SWP_SHOWWINDOW);
+        let x = (screen_x - phys_w / 2).clamp(8, sw - phys_w - 8);
+        let y = (tb_top - phys_h - 8).max(8);
+        let _ = SetWindowPos(tm_hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(tm_hwnd);
         let _ = InvalidateRect(tm_hwnd, None, false);
     }
@@ -207,8 +225,8 @@ impl TaskMenuState {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
@@ -239,8 +257,9 @@ impl TaskMenuState {
     fn render(&mut self) -> Result<()> {
         self.ensure_target()?;
         let target = self.target.as_ref().unwrap().clone();
-        let w = self.width as f32;
-        let h = self.height as f32;
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w = self.width as f32 / scale;
+        let h = self.height as f32 / scale;
         let b_card = self.b_card.as_ref().unwrap().clone();
         let b_soft = self.b_soft.as_ref().unwrap().clone();
         let b_border = self.b_border.as_ref().unwrap().clone();
@@ -297,6 +316,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let st = &mut *ptr;
+    let scale = (st.dpi / 96.0).max(1.0);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -307,7 +327,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
             let h = if idx >= 0 && (idx as usize) < st.items.len() {
                 Some(idx as usize)
@@ -321,7 +341,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
             if idx >= 0 && (idx as usize) < st.items.len() {
                 let act = st.items[idx as usize].action.clone();
@@ -353,8 +373,13 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         toggle_pin_app_from_taskbar(st.main_hwnd, exe);
                     }
-                    TmAction::OpenExeFolder(dir) => {
+                    TmAction::OpenExeFolder(path) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                        let dir = if path.is_file() {
+                            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+                        } else {
+                            path
+                        };
                         navigate_from_taskbar(st.main_hwnd, dir);
                     }
                     TmAction::CloseWindow(t) => {
@@ -392,6 +417,23 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::Rollback => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         trigger_rollback_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::SwitchLanguage(target) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        cycle_keyboard_layout(target);
+                        let _ = SetTimer(st.tb_hwnd, 3, 140, None);
+                    }
+                    TmAction::PuntoConvert(target) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if !target.0.is_null() && IsWindow(target).as_bool() {
+                            let _ = SetForegroundWindow(target);
+                        }
+                        trigger_convert_selection_or_word();
+                        let _ = SetTimer(st.tb_hwnd, 3, 280, None);
+                    }
+                    TmAction::TogglePuntoAuto => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_punto_auto_from_taskbar(st.main_hwnd);
                     }
                 }
             }
