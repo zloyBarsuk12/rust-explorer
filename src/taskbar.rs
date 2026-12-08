@@ -32,6 +32,8 @@ use crate::sys_controls::*;
 use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
+use crate::tray_host::{destroy_tray_host, get_tray_icons, init_tray_host};
+use crate::tray_popup::{create_tray_popup, toggle_tray_popup, update_tray_popup_settings};
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
     trigger_rollback_from_taskbar,
@@ -57,6 +59,7 @@ enum TaskAction {
     OpenTaskMgr,
     MediaKey(u8),
     RefreshWeather,
+    ToggleTrayPopup,
     SwitchLanguage,
     ToggleControlCenter,
     ToggleCalendar,
@@ -232,6 +235,7 @@ pub struct TaskbarState {
     cc_hwnd: HWND,
     cal_hwnd: HWND,
     tm_hwnd: HWND,
+    tp_hwnd: HWND,
     last_external_fg: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
@@ -307,6 +311,7 @@ pub fn set_windows_taskbar_visible(visible: bool) {
 }
 
 pub fn rollback_shell() {
+    destroy_tray_host();
     set_windows_taskbar_visible(true);
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
@@ -579,6 +584,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         cc_hwnd,
         cal_hwnd,
         tm_hwnd: HWND::default(),
+        tp_hwnd: HWND::default(),
         last_external_fg: main_hwnd,
         factory,
         target: None,
@@ -647,6 +653,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
     unsafe {
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
+        (*state_ptr).tp_hwnd = create_tray_popup(hwnd, settings).unwrap_or_default();
+        init_tray_host(hwnd);
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
             (*state_ptr).dpi = d as f32;
@@ -712,6 +720,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         }
 
         update_task_menu_settings(state.tm_hwnd, settings);
+        update_tray_popup_settings(state.tp_hwnd, settings);
 
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
@@ -824,6 +833,7 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
         || hwnd == state.cc_hwnd
         || hwnd == state.cal_hwnd
         || hwnd == state.tm_hwnd
+        || hwnd == state.tp_hwnd
         || !IsWindowVisible(hwnd).as_bool()
     {
         return false;
@@ -855,6 +865,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         && fg != state.cc_hwnd
         && fg != state.cal_hwnd
         && fg != state.tm_hwnd
+        && fg != state.tp_hwnd
     {
         state.last_external_fg = fg;
     }
@@ -1365,8 +1376,24 @@ impl TaskbarState {
         );
         self.hits.push(TaskHit { left: tray_r.left, right: tray_r.right, action: TaskAction::ToggleControlCenter });
 
+        // System Tray Overflow Button ("^" — shows background apps like Telegram, Steam, VPN, Shot)
+        let tray_cnt = get_tray_icons().len();
+        let tp_vis = unsafe { IsWindowVisible(self.tp_hwnd).as_bool() };
+        let tp_w = if tray_cnt > 0 { 40.0 } else { 28.0 };
+        let tp_r = D2D_RECT_F { left: tray_r.left - tp_w - 6.0, top: 7.0, right: tray_r.left - 6.0, bottom: h - 7.0 };
+        let tp_idx = self.hits.len();
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: tp_r, radiusX: 8.0, radiusY: 8.0 },
+                if tp_vis || self.hover_hit == Some(tp_idx) { &b_soft } else { &b_pill },
+            );
+        }
+        let tp_lbl = if tray_cnt > 0 { format!("^ {}", tray_cnt) } else { "^".to_string() };
+        self.draw_str(&target, &tp_lbl, &small_fmt, tp_r, &b_text);
+        self.hits.push(TaskHit { left: tp_r.left, right: tp_r.right, action: TaskAction::ToggleTrayPopup });
+
         // Language Switcher Button (RU / EN)
-        let lang_r = D2D_RECT_F { left: tray_r.left - 40.0, top: 7.0, right: tray_r.left - 6.0, bottom: h - 7.0 };
+        let lang_r = D2D_RECT_F { left: tp_r.left - 40.0, top: 7.0, right: tp_r.left - 6.0, bottom: h - 7.0 };
         let lang_idx = self.hits.len();
         unsafe {
             target.FillRoundedRectangle(
@@ -2162,7 +2189,7 @@ unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
 }
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
-    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd] {
+    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
         if !h.0.is_null() {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -2625,13 +2652,22 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         state.weather_str.clear();
                         trigger_weather_fetch(hwnd);
                     }
+                    TaskAction::ToggleTrayPopup => {
+                        let was_vis = IsWindowVisible(state.tp_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis {
+                            let cx = tb_rect.left + (((btn_left + btn_right) * 0.5) * scale) as i32;
+                            toggle_tray_popup(state.tp_hwnd, cx, tb_rect.top);
+                        }
+                    }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd] {
+            destroy_tray_host();
+            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
                 if !h.0.is_null() {
                     let _ = DestroyWindow(h);
                 }

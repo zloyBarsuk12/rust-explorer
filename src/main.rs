@@ -9,6 +9,8 @@ mod settings;
 mod sys_controls;
 mod task_menu;
 mod taskbar;
+mod tray_host;
+mod tray_popup;
 mod updater;
 mod window;
 
