@@ -21,6 +21,9 @@ pub const STATUS_H: f32 = 28.0;
 pub const SIDEBAR_W: f32 = 196.0;
 pub const INSPECTOR_W: f32 = 220.0;
 pub const ROW_H: f32 = 32.0;
+pub fn row_h_for_scale(font_scale: f32) -> f32 {
+    (ROW_H * font_scale.clamp(0.85, 1.50)).round().max(28.0)
+}
 pub const GRID_CARD_W: f32 = 128.0;
 pub const GRID_CARD_H: f32 = 96.0;
 pub const GRID_GAP: f32 = 10.0;
@@ -100,6 +103,8 @@ pub enum ClickAction {
     SetTaskbarStyle(TaskbarStyle),
     ToggleTaskbarCompact,
     ToggleHideWinTaskbar,
+    FontScaleDown,
+    FontScaleUp,
     CheckOrApplyUpdate,
     RollbackShell,
 }
@@ -170,6 +175,7 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
+    loaded_font_scale: f32,
     text_format: IDWriteTextFormat,
     bold_format: IDWriteTextFormat,
     small_format: IDWriteTextFormat,
@@ -242,6 +248,7 @@ impl Renderer {
             dwrite,
             target: None,
             loaded_theme: None,
+            loaded_font_scale: 1.0,
             brush_text: None,
             brush_muted: None,
             brush_accent: None,
@@ -263,7 +270,48 @@ impl Renderer {
         })
     }
 
-    fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32, dpi: f32, theme: ThemeId) -> Result<()> {
+    fn rebuild_fonts(&mut self, s: f32) -> Result<()> {
+        let mk_fmt = |size: f32,
+                      weight: DWRITE_FONT_WEIGHT,
+                      align: DWRITE_TEXT_ALIGNMENT,
+                      palign: DWRITE_PARAGRAPH_ALIGNMENT,
+                      wrap: DWRITE_WORD_WRAPPING|
+         -> Result<IDWriteTextFormat> {
+            let fmt = unsafe {
+                self.dwrite.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("ru-ru"),
+                )?
+            };
+            unsafe {
+                fmt.SetWordWrapping(wrap)?;
+                fmt.SetParagraphAlignment(palign)?;
+                fmt.SetTextAlignment(align)?;
+            }
+            Ok(fmt)
+        };
+
+        self.text_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.bold_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.small_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.tiny_upper_format = mk_fmt(10.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.center_format = mk_fmt(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.center_small_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.right_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.preview_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP)?;
+        self.loaded_font_scale = s;
+        Ok(())
+    }
+
+    fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32, dpi: f32, theme: ThemeId, font_scale: f32) -> Result<()> {
+        if (self.loaded_font_scale - font_scale).abs() > 0.005 {
+            self.rebuild_fonts(font_scale)?;
+        }
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -351,7 +399,7 @@ impl Renderer {
         hits: &mut Vec<HitRegion>,
     ) -> Result<()> {
         hits.clear();
-        self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme)?;
+        self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme, frame.settings.font_scale)?;
         let target = self.target.as_ref().unwrap().clone();
 
         let scale = dpi / 96.0;
@@ -981,16 +1029,17 @@ impl Renderer {
                 target.PushAxisAlignedClip(&D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom }, D2D1_ANTIALIAS_MODE_ALIASED);
             }
 
+            let row_h = row_h_for_scale(self.loaded_font_scale);
             let total = pane.visible_indices.len();
-            let first_vis = ((pane.scroll_y / ROW_H).floor() as isize).max(0) as usize;
-            let vis_rows = (((bounds.bottom - list_top) / ROW_H).ceil() as usize) + 2;
+            let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
+            let vis_rows = (((bounds.bottom - list_top) / row_h).ceil() as usize) + 2;
             let end_vis = (first_vis + vis_rows).min(total);
 
             for vi in first_vis..end_vis {
                 let ei = pane.visible_indices[vi];
                 let entry = &pane.listing.entries[ei];
-                let y = list_top + (vi as f32) * ROW_H - pane.scroll_y;
-                let row_r = D2D_RECT_F { left: bounds.left + 8.0, top: y + 1.5, right: bounds.right - 8.0, bottom: y + ROW_H - 1.5 };
+                let y = list_top + (vi as f32) * row_h - pane.scroll_y;
+                let row_r = D2D_RECT_F { left: bounds.left + 8.0, top: y + 1.5, right: bounds.right - 8.0, bottom: y + row_h - 1.5 };
                 let is_sel = pane.selected_vis == Some(vi) && pane.active_pane;
 
                 unsafe {
@@ -1002,10 +1051,11 @@ impl Renderer {
                     }
                 }
 
+                let icon_y_off = (row_h - 16.0) * 0.5;
                 if entry.is_dir {
-                    draw_folder_icon(target, bounds.left + 16.0, y + 8.0, 0.95, &b_fback, &b_ffront);
+                    draw_folder_icon(target, bounds.left + 16.0, y + icon_y_off, 0.95, &b_fback, &b_ffront);
                 } else {
-                    draw_file_icon(target, bounds.left + 18.0, y + 7.0, 0.95, &b_accent, &b_soft, &b_muted);
+                    draw_file_icon(target, bounds.left + 18.0, y + icon_y_off - 1.0, 0.95, &b_accent, &b_soft, &b_muted);
                 }
 
                 let name_right = if show_date { bounds.right - 228.0 } else { bounds.right - 108.0 };
@@ -1013,23 +1063,23 @@ impl Renderer {
                     target,
                     pane.listing.name_of(entry),
                     if is_sel { &f_bold } else { &f_text },
-                    D2D_RECT_F { left: bounds.left + 44.0, top: y, right: name_right.max(bounds.left + 80.0), bottom: y + ROW_H },
+                    D2D_RECT_F { left: bounds.left + 44.0, top: y, right: name_right.max(bounds.left + 80.0), bottom: y + row_h },
                     &b_text,
                 );
 
                 if show_date {
                     let mut dbuf = std::mem::take(&mut self.date_buf);
                     format_date(entry.modified_secs, &mut dbuf);
-                    self.draw_str(target, &dbuf, &f_small, D2D_RECT_F { left: bounds.right - 220.0, top: y, right: bounds.right - 98.0, bottom: y + ROW_H }, &b_muted);
+                    self.draw_str(target, &dbuf, &f_small, D2D_RECT_F { left: bounds.right - 220.0, top: y, right: bounds.right - 98.0, bottom: y + row_h }, &b_muted);
                     self.date_buf = dbuf;
                 }
 
                 let mut sbuf = std::mem::take(&mut self.size_buf);
                 format_size(entry.size, entry.is_dir, &mut sbuf);
-                self.draw_str(target, &sbuf, &f_right, D2D_RECT_F { left: bounds.right - 100.0, top: y, right: bounds.right - 16.0, bottom: y + ROW_H }, &b_muted);
+                self.draw_str(target, &sbuf, &f_right, D2D_RECT_F { left: bounds.right - 100.0, top: y, right: bounds.right - 16.0, bottom: y + row_h }, &b_muted);
                 self.size_buf = sbuf;
 
-                if y + ROW_H > list_top && y < bounds.bottom {
+                if y + row_h > list_top && y < bounds.bottom {
                     hits.push(HitRegion {
                         left: row_r.left,
                         top: row_r.top.max(list_top),
@@ -1163,11 +1213,12 @@ impl Renderer {
         }
         cy += 42.0;
 
-        self.draw_str(target, "Материал стекла DWM:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
+        self.draw_str(target, "Материал стекла DWM:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 330.0, bottom: cy + 20.0 }, b_muted);
+        self.draw_str(target, "Размер шрифта (Ctrl +/-):", f_small, D2D_RECT_F { left: mx + 344.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
         cy += 24.0;
         let mut bx = mx + 20.0;
         for bd in [BackdropMode::Acrylic, BackdropMode::Mica, BackdropMode::MicaAlt] {
-            let bw = 110.0;
+            let bw = 98.0;
             let r = D2D_RECT_F { left: bx, top: cy, right: bx + bw, bottom: cy + 30.0 };
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, if settings.backdrop == bd { b_soft } else { b_pill });
@@ -1175,8 +1226,25 @@ impl Renderer {
             }
             self.draw_str(target, bd.label(), f_center, r, b_text);
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action: ClickAction::SetBackdrop(bd) });
-            bx += bw + 8.0;
+            bx += bw + 6.0;
         }
+
+        // Font Scale [ A- ]  110%  [ A+ ]
+        let fm_r = D2D_RECT_F { left: mx + 344.0, top: cy, right: mx + 392.0, bottom: cy + 30.0 };
+        let fv_r = D2D_RECT_F { left: mx + 398.0, top: cy, right: mx + 466.0, bottom: cy + 30.0 };
+        let fp_r = D2D_RECT_F { left: mx + 472.0, top: cy, right: mx + 520.0, bottom: cy + 30.0 };
+        unsafe {
+            for r in [fm_r, fp_r] {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
+            }
+        }
+        self.draw_str(target, "A−", f_center, fm_r, b_text);
+        let pct_s = format!("{:.0}%", settings.font_scale * 100.0);
+        self.draw_str(target, &pct_s, f_center, fv_r, b_text);
+        self.draw_str(target, "A+", f_center, fp_r, b_text);
+        hits.push(HitRegion { left: fm_r.left, top: fm_r.top, right: fm_r.right, bottom: fm_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleDown });
+        hits.push(HitRegion { left: fp_r.left, top: fp_r.top, right: fp_r.right, bottom: fp_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleUp });
         cy += 44.0;
 
         self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);

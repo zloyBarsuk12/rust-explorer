@@ -11,9 +11,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA, VK_PRIOR,
-    VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W,
+    VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,7 +27,8 @@ use crate::ops::*;
 use crate::renderer::*;
 use crate::settings::{AppSettings, BackdropMode, ThemeId, ViewMode};
 use crate::taskbar::{
-    create_taskbar, rollback_shell, set_windows_taskbar_visible, update_taskbar_settings,
+    create_taskbar, rollback_shell, set_windows_taskbar_visible, toggle_show_desktop,
+    update_taskbar_settings,
 };
 use crate::updater::{
     check_latest_release, download_and_apply_update, ReleaseInfo, CURRENT_VERSION,
@@ -195,6 +197,7 @@ const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
+const HOTKEY_WIN_D: i32 = 103;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 
@@ -277,12 +280,13 @@ impl AppState {
     fn max_scroll(&self) -> f32 {
         let vh = self.viewport_height();
         let count = self.pane().visible_indices.len();
+        let row_h = row_h_for_scale(self.settings.font_scale);
         let content_h = if self.settings.view_mode == ViewMode::Grid {
             let cols = self.grid_cols();
             let rows = (count + cols - 1) / cols;
             (rows as f32) * (GRID_CARD_H + GRID_GAP)
         } else {
-            (count as f32) * ROW_H
+            (count as f32) * row_h
         };
         (content_h - vh).max(0.0)
     }
@@ -295,13 +299,14 @@ impl AppState {
 
     fn ensure_visible(&mut self, vis_idx: usize) {
         let vh = self.viewport_height();
+        let row_h = row_h_for_scale(self.settings.font_scale);
         let (top, bot) = if self.settings.view_mode == ViewMode::Grid {
             let cols = self.grid_cols();
             let row = vis_idx / cols;
             let step = GRID_CARD_H + GRID_GAP;
             ((row as f32) * step, (row as f32 + 1.0) * step)
         } else {
-            ((vis_idx as f32) * ROW_H, (vis_idx as f32 + 1.0) * ROW_H)
+            ((vis_idx as f32) * row_h, (vis_idx as f32 + 1.0) * row_h)
         };
         let cur = self.pane().scroll_y;
         if top < cur {
@@ -795,8 +800,9 @@ pub fn run(shell_mode: bool) -> Result<()> {
         if st.settings.hide_windows_taskbar {
             set_windows_taskbar_visible(false);
         }
-        // Global hotkeys: Win+E opens Explorer, Ctrl+Alt+Shift+R triggers instant rollback
+        // Global hotkeys: Win+E opens Explorer, Win+D shows desktop, Ctrl+Alt+Shift+R triggers instant rollback
         let _ = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32);
+        let _ = RegisterHotKey(hwnd, HOTKEY_WIN_D, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'D' as u32);
         let _ = RegisterHotKey(
             hwnd,
             HOTKEY_ROLLBACK,
@@ -984,6 +990,8 @@ unsafe extern "system" fn wnd_proc(
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 let _ = SetForegroundWindow(hwnd);
+            } else if wparam.0 as i32 == HOTKEY_WIN_D {
+                toggle_show_desktop(state.taskbar_hwnd);
             } else if wparam.0 as i32 == HOTKEY_ROLLBACK {
                 trigger_rollback_from_taskbar(hwnd);
             }
@@ -1446,6 +1454,16 @@ unsafe extern "system" fn wnd_proc(
                         state.settings.hide_windows_taskbar = !state.settings.hide_windows_taskbar;
                         state.sync_settings(hwnd);
                     }
+                    ClickAction::FontScaleDown => {
+                        state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
+                        state.settings.save();
+                        state.clamp_scroll();
+                    }
+                    ClickAction::FontScaleUp => {
+                        state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
+                        state.settings.save();
+                        state.clamp_scroll();
+                    }
                     ClickAction::CheckOrApplyUpdate => {
                         if state.pending_release.is_some() {
                             state.start_update_download(hwnd);
@@ -1614,6 +1632,21 @@ unsafe extern "system" fn wnd_proc(
 
             if ctrl && vk == VK_OEM_COMMA.0 {
                 state.settings_open = !state.settings_open;
+            } else if ctrl && vk == VK_OEM_PLUS.0 {
+                state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
+                state.settings.save();
+                state.clamp_scroll();
+                state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
+            } else if ctrl && vk == VK_OEM_MINUS.0 {
+                state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
+                state.settings.save();
+                state.clamp_scroll();
+                state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
+            } else if ctrl && vk == VK_0.0 {
+                state.settings.font_scale = 1.10;
+                state.settings.save();
+                state.clamp_scroll();
+                state.show_toast(hwnd, "Шрифт сброшен (110%)");
             } else if ctrl && vk == VK_T.0 {
                 let p = state.pane().saved_path.clone();
                 state.tabs.push(TabState::new(p));
@@ -1680,6 +1713,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_E);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_D);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ROLLBACK);
             if state.settings.hide_windows_taskbar && !state.force_exit {
                 set_windows_taskbar_visible(true);

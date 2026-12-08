@@ -266,6 +266,7 @@ pub struct AppSettings {
     pub taskbar_enabled: bool,
     pub hide_windows_taskbar: bool,
     pub auto_check_updates: bool,
+    pub font_scale: f32,
 }
 
 impl Default for AppSettings {
@@ -280,6 +281,7 @@ impl Default for AppSettings {
             taskbar_enabled: true,
             hide_windows_taskbar: false,
             auto_check_updates: true,
+            font_scale: 1.10,
         }
     }
 }
@@ -318,6 +320,11 @@ impl AppSettings {
                     "taskbar_enabled" => s.taskbar_enabled = v == "true",
                     "hide_windows_taskbar" => s.hide_windows_taskbar = v == "true",
                     "auto_check_updates" => s.auto_check_updates = v != "false",
+                    "font_scale" => {
+                        if let Ok(val) = v.parse::<f32>() {
+                            s.font_scale = val.clamp(0.85, 1.50);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -337,7 +344,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -346,7 +353,8 @@ impl AppSettings {
             self.taskbar_compact,
             self.taskbar_enabled,
             self.hide_windows_taskbar,
-            self.auto_check_updates
+            self.auto_check_updates,
+            self.font_scale
         );
         let _ = std::fs::write(path, data);
     }

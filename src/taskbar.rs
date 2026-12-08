@@ -52,6 +52,7 @@ enum TaskAction {
     SwitchLanguage,
     ToggleControlCenter,
     ToggleCalendar,
+    ShowDesktop,
 }
 
 #[derive(Clone)]
@@ -223,6 +224,7 @@ pub struct TaskbarState {
     groups: Vec<TaskGroup>,
     pid_order: Vec<u32>,
     pid_hicons: HashMap<u32, isize>,
+    show_desktop_saved: Vec<isize>,
     hits: Vec<TaskHit>,
     hover_hit: Option<usize>,
     tray_rect_x: (f32, f32),
@@ -546,6 +548,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         groups: Vec::new(),
         pid_order: Vec::with_capacity(32),
         pid_hicons: HashMap::with_capacity(32),
+        show_desktop_saved: Vec::new(),
         hits: Vec::new(),
         hover_hit: None,
         tray_rect_x: (0.0, 0.0),
@@ -1066,8 +1069,25 @@ impl TaskbarState {
         let cal_vis = unsafe { IsWindowVisible(self.cal_hwnd).as_bool() };
         let cc_vis = unsafe { IsWindowVisible(self.cc_hwnd).as_bool() };
 
+        // Show Desktop strip on the far right edge (just like Windows 10/11)
+        let desk_r = D2D_RECT_F { left: w - 14.0, top: 4.0, right: w, bottom: h - 4.0 };
+        let desk_idx = self.hits.len();
+        unsafe {
+            target.DrawLine(
+                D2D_POINT_2F { x: desk_r.left, y: 10.0 },
+                D2D_POINT_2F { x: desk_r.left, y: h - 10.0 },
+                if self.hover_hit == Some(desk_idx) { &b_accent } else { &b_border },
+                1.2,
+                None,
+            );
+            if self.hover_hit == Some(desk_idx) {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: desk_r.left + 2.0, top: 6.0, right: w - 2.0, bottom: h - 6.0 }, radiusX: 4.0, radiusY: 4.0 }, &b_soft);
+            }
+        }
+        self.hits.push(TaskHit { left: desk_r.left, right: w, action: TaskAction::ShowDesktop });
+
         // Clock & Date Button (opens Calendar)
-        let clk_r = D2D_RECT_F { left: w - 88.0, top: 5.0, right: w - 8.0, bottom: h - 5.0 };
+        let clk_r = D2D_RECT_F { left: w - 98.0, top: 5.0, right: w - 18.0, bottom: h - 5.0 };
         let clk_idx = self.hits.len();
         if cal_vis || self.hover_hit == Some(clk_idx) {
             unsafe {
@@ -1722,6 +1742,70 @@ impl StartMenuState {
 
 // ---------------- WINDOW PROCS ----------------
 
+pub fn toggle_show_desktop(taskbar_hwnd: HWND) {
+    if taskbar_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(taskbar_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        toggle_show_desktop_state(&mut *ptr);
+        let _ = InvalidateRect(taskbar_hwnd, None, false);
+    }
+}
+
+unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
+    hide_all_flyouts(state);
+
+    struct MinCtx<'a> {
+        state_ptr: *const TaskbarState,
+        to_minimize: &'a mut Vec<isize>,
+    }
+
+    unsafe extern "system" fn collect_open_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut MinCtx);
+        let st = &*ctx.state_ptr;
+        if is_real_taskbar_window(hwnd, st) && !IsIconic(hwnd).as_bool() {
+            ctx.to_minimize.push(hwnd.0 as isize);
+        }
+        TRUE
+    }
+
+    let mut open_list = Vec::with_capacity(16);
+    let mut ctx = MinCtx {
+        state_ptr: state as *const TaskbarState,
+        to_minimize: &mut open_list,
+    };
+    let _ = EnumWindows(Some(collect_open_cb), LPARAM(&mut ctx as *mut _ as isize));
+
+    if !open_list.is_empty() {
+        for &raw in &open_list {
+            let h = HWND(raw as *mut c_void);
+            if h == state.main_hwnd && state.settings.hide_windows_taskbar {
+                let _ = ShowWindow(h, SW_HIDE);
+            } else {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+            }
+        }
+        state.show_desktop_saved = open_list;
+    } else if !state.show_desktop_saved.is_empty() {
+        for &raw in state.show_desktop_saved.iter().rev() {
+            let h = HWND(raw as *mut c_void);
+            if IsWindow(h).as_bool() {
+                if h == state.main_hwnd && !IsWindowVisible(h).as_bool() {
+                    let _ = ShowWindow(h, SW_SHOW);
+                } else {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+            }
+        }
+        state.show_desktop_saved.clear();
+    }
+    refresh_windows(state);
+}
+
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
     for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd] {
         if !h.0.is_null() {
@@ -1867,6 +1951,9 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     TaskAction::SwitchLanguage => {
                         cycle_keyboard_layout(state.last_external_fg);
+                    }
+                    TaskAction::ShowDesktop => {
+                        toggle_show_desktop_state(state);
                     }
                     TaskAction::ActivateWindow(target) => {
                         hide_all_flyouts(state);
