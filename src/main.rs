@@ -6,6 +6,7 @@ mod ops;
 mod punto;
 mod renderer;
 mod settings;
+mod shot;
 mod sys_controls;
 mod task_menu;
 mod taskbar;

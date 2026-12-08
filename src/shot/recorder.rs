@@ -1,0 +1,462 @@
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::shot::capture::{capture_rect, next_shot_path, CapturedImage};
+use crate::window::navigate_from_taskbar;
+
+static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct RecPillState {
+    hwnd: HWND,
+    main_hwnd: HWND,
+    stop_flag: Arc<AtomicBool>,
+    start_time: Instant,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    fmt: IDWriteTextFormat,
+    b_bg: Option<ID2D1SolidColorBrush>,
+    b_red: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    utf16_buf: Vec<u16>,
+}
+
+const REC_W: i32 = 204;
+const REC_H: i32 = 38;
+
+/// Starts recording `rect` at ~10 FPS into a GIF (and MP4 if `ffmpeg` is installed),
+/// displaying a compact floating red `● REC 00:05  [■ Стоп]` pill outside the capture area.
+pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
+    if RECORDING_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_worker = stop_flag.clone();
+    let main_raw = main_hwnd.0 as isize;
+
+    // Position the floating REC pill cleanly above (or below) the recorded region
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let px = ((rect.left + rect.right) / 2 - REC_W / 2).clamp(10, sw - REC_W - 10);
+    let py = if rect.top > REC_H + 16 {
+        rect.top - REC_H - 10
+    } else {
+        rect.bottom + 10
+    };
+
+    let pill_raw = create_rec_pill(px, py, main_hwnd, stop_flag)
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+
+    std::thread::spawn(move || {
+        let rw = (rect.right - rect.left).max(16);
+        let rh = (rect.bottom - rect.top).max(16);
+        // Scale down very large captures to max 960px wide so GIF stays fast & lightweight
+        let scale_div = if rw > 960 { 2 } else { 1 };
+        let mut frames: Vec<CapturedImage> = Vec::with_capacity(120);
+        let start = Instant::now();
+
+        while !stop_worker.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+            let t0 = Instant::now();
+            if let Some(frame) = capture_rect(rect.left, rect.top, rw, rh) {
+                let f = if scale_div > 1 {
+                    downsample_2x(&frame)
+                } else {
+                    frame
+                };
+                frames.push(f);
+            }
+            let elapsed = t0.elapsed();
+            let target = Duration::from_millis(100); // 10 FPS
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
+        }
+
+        if pill_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(pill_raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        if !frames.is_empty() {
+            let gif_path = next_shot_path("rec", "gif");
+            if encode_animated_gif(&frames, 10, &gif_path).is_ok() {
+                // If ffmpeg is available on PATH, also transcode crisp H.264 MP4!
+                let mp4_path = gif_path.with_extension("mp4");
+                let _ = try_transcode_mp4(&gif_path, &mp4_path);
+                if let Some(dir) = gif_path.parent() {
+                    navigate_from_taskbar(HWND(main_raw as *mut c_void), dir.to_path_buf());
+                }
+            }
+        }
+
+        RECORDING_ACTIVE.store(false, Ordering::SeqCst);
+    });
+}
+
+fn try_transcode_mp4(gif_path: &Path, mp4_path: &Path) -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("ffmpeg.exe")
+        .args([
+            "-y",
+            "-i",
+            &gif_path.to_string_lossy(),
+            "-movflags",
+            "faststart",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            &mp4_path.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn downsample_2x(img: &CapturedImage) -> CapturedImage {
+    let nw = (img.width / 2).max(1);
+    let nh = (img.height / 2).max(1);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let src = (((y * 2) * img.width + (x * 2)) * 4) as usize;
+            let dst = ((y * nw + x) * 4) as usize;
+            out[dst..dst + 4].copy_from_slice(&img.bgra[src..src + 4]);
+        }
+    }
+    CapturedImage { width: nw, height: nh, bgra: out }
+}
+
+// ---------------- COMPACT PURE-RUST ANIMATED GIF89a ENCODER (6x6x6 + GRAY PALETTE) ----------------
+
+fn encode_animated_gif(frames: &[CapturedImage], delay_cs: u16, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let w = frames[0].width as u16;
+    let h = frames[0].height as u16;
+    let mut f = BufWriter::new(File::create(path)?);
+
+    // Header + Logical Screen Descriptor (256-color Global Color Table)
+    f.write_all(b"GIF89a")?;
+    f.write_all(&w.to_le_bytes())?;
+    f.write_all(&h.to_le_bytes())?;
+    f.write_all(&[0xF7, 0x00, 0x00])?; // GCT flag=1, color res=7, size=7 (256 colors)
+
+    // 256-color Global Palette: 216 (6x6x6) RGB cube + 40 grayscale shades
+    for r in 0..6u8 {
+        for g in 0..6u8 {
+            for b in 0..6u8 {
+                f.write_all(&[r * 51, g * 51, b * 51])?;
+            }
+        }
+    }
+    for i in 0..40u8 {
+        let v = ((i as u16 * 255) / 39) as u8;
+        f.write_all(&[v, v, v])?;
+    }
+
+    // NETSCAPE2.0 Infinite Loop Application Extension
+    f.write_all(&[
+        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03,
+        0x01, 0x00, 0x00, 0x00,
+    ])?;
+
+    let mut indexed = vec![0u8; (w as usize) * (h as usize)];
+    for frame in frames {
+        // Graphic Control Extension
+        f.write_all(&[0x21, 0xF9, 0x04, 0x04])?;
+        f.write_all(&delay_cs.to_le_bytes())?;
+        f.write_all(&[0x00, 0x00])?;
+
+        // Image Descriptor
+        f.write_all(&[0x2C])?;
+        f.write_all(&0u16.to_le_bytes())?;
+        f.write_all(&0u16.to_le_bytes())?;
+        f.write_all(&w.to_le_bytes())?;
+        f.write_all(&h.to_le_bytes())?;
+        f.write_all(&[0x00])?;
+
+        // Quantize BGRA -> 6x6x6 cube index
+        for (i, px) in frame.bgra.chunks_exact(4).take(indexed.len()).enumerate() {
+            let b = ((px[0] as u16 * 5 + 127) / 255) as u8;
+            let g = ((px[1] as u16 * 5 + 127) / 255) as u8;
+            let r = ((px[2] as u16 * 5 + 127) / 255) as u8;
+            indexed[i] = r * 36 + g * 6 + b;
+        }
+
+        lzw_encode_gif(&indexed, &mut f)?;
+    }
+
+    f.write_all(&[0x3B])?; // GIF Trailer
+    f.flush()
+}
+
+fn lzw_encode_gif<W: Write>(pixels: &[u8], out: &mut W) -> std::io::Result<()> {
+    let min_code_size = 8u8;
+    out.write_all(&[min_code_size])?;
+
+    let clear_code: u16 = 256;
+    let eoi_code: u16 = 257;
+    let mut next_code: u16 = 258;
+    let mut code_size: u8 = 9;
+
+    // Simple flat hash table for super-fast LZW (8192 slots)
+    const TABLE_SZ: usize = 8192;
+    let mut keys = vec![u32::MAX; TABLE_SZ];
+    let mut vals = vec![0u16; TABLE_SZ];
+
+    let mut bit_buf: u32 = 0;
+    let mut bit_cnt: u8 = 0;
+    let mut sub_block = [0u8; 255];
+    let mut sub_len: usize = 0;
+
+    let mut emit = |code: u16, csize: u8, out: &mut W| -> std::io::Result<()> {
+        bit_buf |= (code as u32) << bit_cnt;
+        bit_cnt += csize;
+        while bit_cnt >= 8 {
+            sub_block[sub_len] = (bit_buf & 0xFF) as u8;
+            sub_len += 1;
+            bit_buf >>= 8;
+            bit_cnt -= 8;
+            if sub_len == 255 {
+                out.write_all(&[255])?;
+                out.write_all(&sub_block)?;
+                sub_len = 0;
+            }
+        }
+        Ok(())
+    };
+
+    emit(clear_code, code_size, out)?;
+    if !pixels.is_empty() {
+        let mut prefix = pixels[0] as u16;
+        for &k in &pixels[1..] {
+            let key = ((prefix as u32) << 8) | (k as u32);
+            let mut slot = ((key.wrapping_mul(2654435761)) >> 19) as usize & (TABLE_SZ - 1);
+            let mut found = None;
+            while keys[slot] != u32::MAX {
+                if keys[slot] == key {
+                    found = Some(vals[slot]);
+                    break;
+                }
+                slot = (slot + 1) & (TABLE_SZ - 1);
+            }
+            if let Some(code) = found {
+                prefix = code;
+            } else {
+                emit(prefix, code_size, out)?;
+                if next_code < 4096 {
+                    keys[slot] = key;
+                    vals[slot] = next_code;
+                    if next_code == (1u16 << code_size) && code_size < 12 {
+                        code_size += 1;
+                    }
+                    next_code += 1;
+                } else {
+                    emit(clear_code, code_size, out)?;
+                    keys.fill(u32::MAX);
+                    next_code = 258;
+                    code_size = 9;
+                }
+                prefix = k as u16;
+            }
+        }
+        emit(prefix, code_size, out)?;
+    }
+    emit(eoi_code, code_size, out)?;
+
+    if bit_cnt > 0 {
+        sub_block[sub_len] = (bit_buf & 0xFF) as u8;
+        sub_len += 1;
+    }
+    if sub_len > 0 {
+        out.write_all(&[sub_len as u8])?;
+        out.write_all(&sub_block[..sub_len])?;
+    }
+    out.write_all(&[0x00]) // Block terminator
+}
+
+// ---------------- FLOATING REC PILL WINDOW ----------------
+
+fn create_rec_pill(x: i32, y: i32, main_hwnd: HWND, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
+    let instance = unsafe { GetModuleHandleW(None).ok()? };
+    let cls = w!("RustShotRecPillClass");
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(rec_pill_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()? };
+    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()? };
+    let fmt = unsafe {
+        let f = dwrite
+            .CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.5,
+                w!("ru-ru"),
+            )
+            .ok()?;
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        f
+    };
+
+    let st = Box::new(RecPillState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        stop_flag,
+        start_time: Instant::now(),
+        factory,
+        target: None,
+        fmt,
+        b_bg: None,
+        b_red: None,
+        b_text: None,
+        utf16_buf: Vec::with_capacity(64),
+    });
+    let ptr = Box::into_raw(st);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls,
+            w!("Rust Shot REC"),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            REC_W,
+            REC_H,
+            None,
+            None,
+            instance,
+            Some(ptr as *const c_void),
+        )
+        .ok()?
+    };
+    unsafe {
+        let corner: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            4,
+        );
+        let _ = SetTimer(hwnd, 1, 500, None);
+    }
+    Some(hwnd)
+}
+
+unsafe extern "system" fn rec_pill_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut RecPillState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RecPillState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            st.stop_flag.store(true, Ordering::SeqCst);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            if st.target.is_none() {
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd,
+                    pixelSize: D2D_SIZE_U { width: REC_W as u32, height: REC_H as u32 },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                if let Ok(rt) = st.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                    if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
+                        st.b_bg = base.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.11, g: 0.12, b: 0.16, a: 0.96 }, None).ok();
+                        st.b_red = base.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.92, g: 0.24, b: 0.28, a: 1.0 }, None).ok();
+                        st.b_text = base.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 1.0 }, None).ok();
+                    }
+                    st.target = Some(rt);
+                }
+            }
+            if let (Some(rt), Some(bg), Some(red), Some(txt)) =
+                (st.target.as_ref(), st.b_bg.as_ref(), st.b_red.as_ref(), st.b_text.as_ref())
+            {
+                let secs = st.start_time.elapsed().as_secs();
+                let label = format!("● REC {:02}:{:02}   ■ Стоп", secs / 60, secs % 60);
+                st.utf16_buf.clear();
+                st.utf16_buf.extend(label.encode_utf16());
+                rt.BeginDraw();
+                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: REC_W as f32, bottom: REC_H as f32 }, bg);
+                rt.DrawRectangle(&D2D_RECT_F { left: 1.0, top: 1.0, right: REC_W as f32 - 1.0, bottom: REC_H as f32 - 1.0 }, red, 1.5, None);
+                rt.DrawText(&st.utf16_buf, &st.fmt, &D2D_RECT_F { left: 0.0, top: 0.0, right: REC_W as f32, bottom: REC_H as f32 }, txt, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                let _ = rt.EndDraw(None, None);
+            }
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, 1);
+            st.stop_flag.store(true, Ordering::SeqCst);
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

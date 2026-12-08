@@ -161,6 +161,8 @@ enum CcAction {
     ToggleMute,
     SetVolumeSlider,
     OpenUri(&'static str),
+    LaunchShot,
+    LaunchRecord,
     CycleTheme,
 }
 
@@ -1594,8 +1596,8 @@ impl ControlCenterState {
         let tiles: [(&str, CcAction, bool); 8] = [
             ("Wi-Fi сети", CcAction::OpenUri("ms-availablenetworks:"), true),
             ("Bluetooth", CcAction::OpenUri("ms-settings:bluetooth"), true),
-            ("Ночной свет", CcAction::OpenUri("ms-settings:nightlight"), false),
-            ("Скриншот", CcAction::OpenUri("ms-screenclip:"), false),
+            ("Скриншот (Shot)", CcAction::LaunchShot, true),
+            ("Запись GIF/MP4", CcAction::LaunchRecord, false),
             ("Микшер звука", CcAction::OpenUri("ms-settings:sound"), false),
             ("Статус сети", CcAction::OpenUri("ms-settings:network-status"), false),
             ("Диспетчер задач", CcAction::OpenUri("taskmgr.exe"), false),
@@ -2762,6 +2764,14 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     CcAction::OpenUri(uri) => {
                         open_shell_target(uri);
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    CcAction::LaunchShot => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        crate::shot::start_region_shot(state.main_hwnd);
+                    }
+                    CcAction::LaunchRecord => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        crate::shot::start_record_overlay(state.main_hwnd);
                     }
                     CcAction::CycleTheme => {
                         cycle_theme_from_taskbar(state.main_hwnd);
