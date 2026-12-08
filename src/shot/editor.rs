@@ -62,7 +62,7 @@ pub struct ShotLayer {
 }
 
 impl ShotLayer {
-    fn bounds(&self) -> (f32, f32, f32, f32) {
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
         match &self.kind {
             LayerKind::Arrow { x0, y0, x1, y1 }
             | LayerKind::Line { x0, y0, x1, y1 }
@@ -92,7 +92,7 @@ impl ShotLayer {
         }
     }
 
-    fn translate(&mut self, dx: f32, dy: f32) {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
         match &mut self.kind {
             LayerKind::Arrow { x0, y0, x1, y1 }
             | LayerKind::Line { x0, y0, x1, y1 }
@@ -148,7 +148,7 @@ struct EdHit {
     action: EdAction,
 }
 
-const PALETTE: [D2D1_COLOR_F; 8] = [
+pub const PALETTE: [D2D1_COLOR_F; 8] = [
     D2D1_COLOR_F { r: 0.96, g: 0.25, b: 0.30, a: 1.0 }, // Red
     D2D1_COLOR_F { r: 0.98, g: 0.56, b: 0.16, a: 1.0 }, // Orange
     D2D1_COLOR_F { r: 0.98, g: 0.84, b: 0.18, a: 1.0 }, // Yellow
@@ -212,6 +212,16 @@ const WM_APP_OCR_DONE: u32 = WM_APP + 30;
 
 /// Opens the full Direct2D Vector Layer Editor for `img`.
 pub fn open_shot_editor(img: CapturedImage, main_hwnd: HWND) {
+    open_shot_editor_with_layers(img, Vec::new(), 1, main_hwnd);
+}
+
+/// Opens the Vector Layer Editor carrying over any layers already drawn on the overlay.
+pub fn open_shot_editor_with_layers(
+    img: CapturedImage,
+    layers: Vec<ShotLayer>,
+    next_step: u32,
+    main_hwnd: HWND,
+) {
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
@@ -276,13 +286,13 @@ pub fn open_shot_editor(img: CapturedImage, main_hwnd: HWND) {
         hwnd: HWND::default(),
         main_hwnd,
         img,
-        layers: Vec::new(),
+        layers,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         tool: ShotTool::Arrow,
         color_idx: 0,
         stroke: 4.0,
-        next_step: 1,
+        next_step,
         selected_layer: None,
         editing_text: None,
         dragging: false,
@@ -496,8 +506,8 @@ impl EditorState {
         }
     }
 
-    /// Renders all vector layers onto ANY `ID2D1RenderTarget` (used for both live Editor & WIC PNG Export!).
-    fn draw_layers_onto(
+    /// Renders all vector layers onto ANY `ID2D1RenderTarget` (used for both live Overlay/Editor & WIC PNG Export!).
+    pub fn draw_layers_onto(
         rt: &ID2D1RenderTarget,
         img_w: f32,
         img_h: f32,
@@ -510,8 +520,9 @@ impl EditorState {
         text_fmt: &IDWriteTextFormat,
     ) {
         let dim = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.56 }, None).ok() };
+        let shadow = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None).ok() };
         let white = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None).ok() };
-        let pill_bg = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.13, a: 0.86 }, None).ok() };
+        let pill_bg = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.13, a: 0.88 }, None).ok() };
         let sel_brush = unsafe { rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.35, g: 0.78, b: 1.0, a: 0.95 }, None).ok() };
 
         let tx = |x: f32| ox + x * zoom;
@@ -535,15 +546,26 @@ impl EditorState {
                 LayerKind::Arrow { x0, y0, x1, y1 } => unsafe {
                     let p0 = D2D_POINT_2F { x: tx(*x0), y: ty(*y0) };
                     let p1 = D2D_POINT_2F { x: tx(*x1), y: ty(*y1) };
-                    rt.DrawLine(p0, p1, &brush, sw, None);
                     let ang = (p1.y - p0.y).atan2(p1.x - p0.x);
-                    let head = (12.0 + sw * 2.2).min(36.0);
-                    let a1 = ang + 2.65;
-                    let a2 = ang - 2.65;
+                    let head = (14.0 + sw * 2.4).min(40.0);
+                    let a1 = ang + 2.68;
+                    let a2 = ang - 2.68;
                     let q1 = D2D_POINT_2F { x: p1.x + head * a1.cos(), y: p1.y + head * a1.sin() };
                     let q2 = D2D_POINT_2F { x: p1.x + head * a2.cos(), y: p1.y + head * a2.sin() };
+                    // ShareX-style contrast shadow so arrows pop on both white & dark screens
+                    if let Some(ref sh) = shadow {
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: p0.x + 1.5, y: p0.y + 1.5 },
+                            D2D_POINT_2F { x: p1.x + 1.5, y: p1.y + 1.5 },
+                            sh,
+                            sw + 1.5,
+                            None,
+                        );
+                    }
+                    rt.DrawLine(p0, p1, &brush, sw, None);
                     rt.DrawLine(p1, q1, &brush, sw, None);
                     rt.DrawLine(p1, q2, &brush, sw, None);
+                    rt.DrawLine(q1, q2, &brush, sw * 0.85, None);
                 },
                 LayerKind::Rect { x0, y0, x1, y1 } => unsafe {
                     let r = D2D_RECT_F {
@@ -552,6 +574,10 @@ impl EditorState {
                         right: tx(x0.max(*x1)),
                         bottom: ty(y0.max(*y1)),
                     };
+                    if let Some(ref sh) = shadow {
+                        let sr = D2D_RECT_F { left: r.left + 1.5, top: r.top + 1.5, right: r.right + 1.5, bottom: r.bottom + 1.5 };
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 4.0 * zoom, radiusY: 4.0 * zoom }, sh, sw + 1.0, None);
+                    }
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * zoom, radiusY: 4.0 * zoom },
                         &brush,
@@ -665,13 +691,19 @@ impl EditorState {
             if selected == Some(idx) {
                 if let Some(ref sb) = sel_brush {
                     let (bl, bt, br, bb) = layer.bounds();
+                    let l = tx(bl);
+                    let t = ty(bt);
+                    let r = tx(br);
+                    let b = ty(bb);
                     unsafe {
-                        rt.DrawRectangle(
-                            &D2D_RECT_F { left: tx(bl), top: ty(bt), right: tx(br), bottom: ty(bb) },
-                            sb,
-                            1.5,
-                            None,
-                        );
+                        rt.DrawRectangle(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }, sb, 1.5, None);
+                        // ShareX-style corner handles
+                        for (hx, hy) in [(l, t), (r, t), (l, b), (r, b)] {
+                            rt.FillRectangle(
+                                &D2D_RECT_F { left: hx - 3.5, top: hy - 3.5, right: hx + 3.5, bottom: hy + 3.5 },
+                                sb,
+                            );
+                        }
                     }
                 }
             }
@@ -680,78 +712,107 @@ impl EditorState {
 
     /// Bakes base image + all Direct2D vector layers at 1:1 native pixels via WIC Bitmap RenderTarget!
     fn flatten_to_image(&self) -> CapturedImage {
-        if self.layers.is_empty() {
-            return self.img.clone();
-        }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else {
-                return self.img.clone();
-            };
-            let Ok(wic_bmp) = wic.CreateBitmap(self.img.width, self.img.height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) else {
-                return self.img.clone();
-            };
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let Ok(rt) = self.factory.CreateWicBitmapRenderTarget(&wic_bmp, &rt_props) else {
-                return self.img.clone();
-            };
-            let bmp_props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            if let Ok(base_bmp) = rt.CreateBitmap(
-                D2D_SIZE_U { width: self.img.width, height: self.img.height },
-                Some(self.img.bgra.as_ptr() as *const c_void),
-                self.img.width * 4,
-                &bmp_props,
-            ) {
-                rt.BeginDraw();
-                rt.DrawBitmap(
-                    &base_bmp,
-                    Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: self.img.width as f32, bottom: self.img.height as f32 }),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                );
-                Self::draw_layers_onto(
-                    &rt,
-                    self.img.width as f32,
-                    self.img.height as f32,
-                    0.0,
-                    0.0,
-                    1.0,
-                    &self.layers,
-                    None,
-                    &self.step_fmt,
-                    &self.text_layer_fmt,
-                );
-                let _ = rt.EndDraw(None, None);
-            }
-            let mut out = vec![0u8; (self.img.width * self.img.height * 4) as usize];
-            let rc = WICRect { X: 0, Y: 0, Width: self.img.width as i32, Height: self.img.height as i32 };
-            if wic_bmp.CopyPixels(&rc, self.img.width * 4, &mut out).is_ok() {
-                for px in out.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-                return CapturedImage { width: self.img.width, height: self.img.height, bgra: out };
-            }
-        }
-        self.img.clone()
+        flatten_layers_to_image(&self.factory, &self.img, &self.layers, &self.step_fmt, &self.text_layer_fmt)
     }
+}
+
+/// Public helper to bake base image + vector layers into a 1:1 `CapturedImage` (used by both Overlay & Editor).
+pub fn flatten_layers_to_image(
+    factory: &ID2D1Factory,
+    img: &CapturedImage,
+    layers: &[ShotLayer],
+    step_fmt: &IDWriteTextFormat,
+    text_fmt: &IDWriteTextFormat,
+) -> CapturedImage {
+    if layers.is_empty() {
+        return img.clone();
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else {
+            return img.clone();
+        };
+        let Ok(wic_bmp) = wic.CreateBitmap(img.width, img.height, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad) else {
+            return img.clone();
+        };
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let Ok(rt) = factory.CreateWicBitmapRenderTarget(&wic_bmp, &rt_props) else {
+            return img.clone();
+        };
+        let bmp_props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        if let Ok(base_bmp) = rt.CreateBitmap(
+            D2D_SIZE_U { width: img.width, height: img.height },
+            Some(img.bgra.as_ptr() as *const c_void),
+            img.width * 4,
+            &bmp_props,
+        ) {
+            rt.BeginDraw();
+            rt.DrawBitmap(
+                &base_bmp,
+                Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: img.width as f32, bottom: img.height as f32 }),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
+            EditorState::draw_layers_onto(
+                &rt,
+                img.width as f32,
+                img.height as f32,
+                0.0,
+                0.0,
+                1.0,
+                layers,
+                None,
+                step_fmt,
+                text_fmt,
+            );
+            let _ = rt.EndDraw(None, None);
+        }
+        let mut out = vec![0u8; (img.width * img.height * 4) as usize];
+        let rc = WICRect { X: 0, Y: 0, Width: img.width as i32, Height: img.height as i32 };
+        if wic_bmp.CopyPixels(&rc, img.width * 4, &mut out).is_ok() {
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            return CapturedImage { width: img.width, height: img.height, bgra: out };
+        }
+    }
+    img.clone()
+}
+
+pub fn draw_shot_layers(
+    rt: &ID2D1RenderTarget,
+    img_w: f32,
+    img_h: f32,
+    ox: f32,
+    oy: f32,
+    zoom: f32,
+    layers: &[ShotLayer],
+    selected: Option<usize>,
+    step_fmt: &IDWriteTextFormat,
+    text_fmt: &IDWriteTextFormat,
+) {
+    EditorState::draw_layers_onto(rt, img_w, img_h, ox, oy, zoom, layers, selected, step_fmt, text_fmt);
+}
+
+impl EditorState {
 
     fn render(&mut self) -> Result<()> {
         self.hits.clear();
