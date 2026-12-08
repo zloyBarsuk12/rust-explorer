@@ -270,7 +270,49 @@ pub struct AppSettings {
     pub icon_scale: f32,
     pub show_hidden: bool,
     pub punto_auto: bool,
+    pub taskbar_opacity: f32,
+    pub widget_cpu_ram: bool,
+    pub widget_media: bool,
+    pub widget_weather: bool,
+    pub layout_hotkey_mods: u32,
+    pub layout_hotkey_vk: u32,
+    pub punto_hotkey_mods: u32,
+    pub punto_hotkey_vk: u32,
     pub pinned_apps: Vec<String>,
+}
+
+pub fn format_hotkey_label(mods: u32, vk: u32, default_label: &str) -> String {
+    if vk == 0 {
+        return default_label.to_string();
+    }
+    let mut parts = Vec::new();
+    if (mods & 1) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (mods & 2) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (mods & 4) != 0 {
+        parts.push("Shift".to_string());
+    }
+    let key_name = match vk {
+        0x14 => "CapsLock".to_string(),
+        0x13 => "Pause".to_string(),
+        0x91 => "ScrollLock".to_string(),
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0xC0 => "` (~)".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        _ => format!("VK_{:02X}", vk),
+    };
+    parts.push(key_name);
+    parts.join("+")
 }
 
 impl Default for AppSettings {
@@ -289,6 +331,14 @@ impl Default for AppSettings {
             icon_scale: 1.25,
             show_hidden: false,
             punto_auto: true,
+            taskbar_opacity: 0.78,
+            widget_cpu_ram: true,
+            widget_media: true,
+            widget_weather: true,
+            layout_hotkey_mods: 0,
+            layout_hotkey_vk: 0,
+            punto_hotkey_mods: 0,
+            punto_hotkey_vk: 0x13, // VK_PAUSE
             pinned_apps: Vec::new(),
         }
     }
@@ -340,6 +390,34 @@ impl AppSettings {
                     }
                     "show_hidden" => s.show_hidden = v == "true",
                     "punto_auto" => s.punto_auto = v != "false",
+                    "taskbar_opacity" => {
+                        if let Ok(val) = v.parse::<f32>() {
+                            s.taskbar_opacity = val.clamp(0.0, 1.0);
+                        }
+                    }
+                    "widget_cpu_ram" => s.widget_cpu_ram = v != "false",
+                    "widget_media" => s.widget_media = v != "false",
+                    "widget_weather" => s.widget_weather = v != "false",
+                    "layout_hotkey_mods" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.layout_hotkey_mods = val;
+                        }
+                    }
+                    "layout_hotkey_vk" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.layout_hotkey_vk = val;
+                        }
+                    }
+                    "punto_hotkey_mods" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.punto_hotkey_mods = val;
+                        }
+                    }
+                    "punto_hotkey_vk" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.punto_hotkey_vk = val;
+                        }
+                    }
                     "pinned_app" => {
                         if !v.is_empty() && !s.pinned_apps.iter().any(|p| p.eq_ignore_ascii_case(v)) {
                             s.pinned_apps.push(v.to_string());
@@ -364,7 +442,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -377,7 +455,15 @@ impl AppSettings {
             self.font_scale,
             self.icon_scale,
             self.show_hidden,
-            self.punto_auto
+            self.punto_auto,
+            self.taskbar_opacity,
+            self.widget_cpu_ram,
+            self.widget_media,
+            self.widget_weather,
+            self.layout_hotkey_mods,
+            self.layout_hotkey_vk,
+            self.punto_hotkey_mods,
+            self.punto_hotkey_vk
         );
         for p in &self.pinned_apps {
             data.push_str("pinned_app=");

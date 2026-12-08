@@ -11,7 +11,9 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::icons::*;
 use crate::listing::{format_date, format_size, DirListing, DriveInfo, FavoriteItem, SortColumn};
-use crate::settings::{AppSettings, BackdropMode, TaskbarStyle, ThemeId, ThemePalette, ViewMode};
+use crate::settings::{
+    format_hotkey_label, AppSettings, BackdropMode, TaskbarStyle, ThemeId, ThemePalette, ViewMode,
+};
 
 pub const TITLEBAR_H: f32 = 42.0;
 pub const NAVBAR_H: f32 = 44.0;
@@ -111,6 +113,14 @@ pub enum ClickAction {
     IconScaleDown,
     IconScaleUp,
     ToggleShowHidden,
+    TaskbarOpacityDown,
+    TaskbarOpacityUp,
+    ToggleWidgetCpuRam,
+    ToggleWidgetMedia,
+    ToggleWidgetWeather,
+    RecordLayoutHotkey,
+    RecordPuntoHotkey,
+    TogglePuntoAuto,
     SortBy(SortColumn),
     CheckOrApplyUpdate,
     RollbackShell,
@@ -171,6 +181,7 @@ pub struct RenderFrame<'a> {
     pub can_back: bool,
     pub can_forward: bool,
     pub settings_open: bool,
+    pub recording_hotkey: Option<u8>, // 1 = layout switch, 2 = punto convert
     pub hover_close_btn: bool,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
@@ -836,7 +847,7 @@ impl Renderer {
         // 7. SETTINGS MODAL
         if frame.settings_open {
             self.draw_settings_modal(
-                &target, w, h, frame.settings, frame.update_btn_label, frame.update_available,
+                &target, w, h, frame.settings, frame.recording_hotkey, frame.update_btn_label, frame.update_available,
                 &b_card, &b_pill, &b_border, &b_text, &b_muted, &b_soft, &b_danger, &f_bold, &f_small, &f_center, hits,
             );
         }
@@ -1189,6 +1200,7 @@ impl Renderer {
         w: f32,
         h: f32,
         settings: &AppSettings,
+        recording_hotkey: Option<u8>,
         update_btn_label: &str,
         update_available: bool,
         b_card: &ID2D1SolidColorBrush,
@@ -1203,8 +1215,8 @@ impl Renderer {
         f_center: &IDWriteTextFormat,
         hits: &mut Vec<HitRegion>,
     ) {
-        let mw = 540.0_f32.min(w - 36.0);
-        let mh = 482.0_f32.min(h - 40.0);
+        let mw = 560.0_f32.min(w - 32.0);
+        let mh = 598.0_f32.min(h - 32.0);
         let mx = (w - mw) * 0.5;
         let my = (h - mh) * 0.5;
 
@@ -1214,23 +1226,23 @@ impl Renderer {
             target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 16.0, radiusY: 16.0 }, b_border, 1.2, None);
         }
 
-        self.draw_str(target, "Настройки Rust Shell & Explorer", f_bold, D2D_RECT_F { left: mx + 20.0, top: my + 14.0, right: mx + mw - 56.0, bottom: my + 40.0 }, b_text);
+        self.draw_str(target, "Настройки Rust Shell & Explorer", f_bold, D2D_RECT_F { left: mx + 20.0, top: my + 12.0, right: mx + mw - 56.0, bottom: my + 38.0 }, b_text);
 
-        let close_r = D2D_RECT_F { left: mx + mw - 44.0, top: my + 14.0, right: mx + mw - 16.0, bottom: my + 40.0 };
+        let close_r = D2D_RECT_F { left: mx + mw - 44.0, top: my + 12.0, right: mx + mw - 16.0, bottom: my + 38.0 };
         unsafe {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close_r, radiusX: 7.0, radiusY: 7.0 }, b_pill);
         }
         self.draw_str(target, "✕", f_center, close_r, b_text);
         hits.push(HitRegion { left: close_r.left, top: close_r.top, right: close_r.right, bottom: close_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleSettings });
 
-        let mut cy = my + 52.0;
-        self.draw_str(target, "Цветовая тема оформления:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
-        cy += 24.0;
+        let mut cy = my + 46.0;
+        self.draw_str(target, "Цветовая тема оформления:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        cy += 22.0;
 
         let mut px = mx + 20.0;
         for th in ThemeId::ALL {
-            let bw = 95.0;
-            let r = D2D_RECT_F { left: px, top: cy, right: px + bw, bottom: cy + 30.0 };
+            let bw = 99.0;
+            let r = D2D_RECT_F { left: px, top: cy, right: px + bw, bottom: cy + 28.0 };
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, if settings.theme == th { b_soft } else { b_pill });
                 target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
@@ -1239,15 +1251,15 @@ impl Renderer {
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action: ClickAction::SetTheme(th) });
             px += bw + 6.0;
         }
-        cy += 42.0;
+        cy += 36.0;
 
-        self.draw_str(target, "Материал стекла DWM:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 330.0, bottom: cy + 20.0 }, b_muted);
-        self.draw_str(target, "Размер шрифта (Ctrl +/-):", f_small, D2D_RECT_F { left: mx + 344.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
-        cy += 24.0;
+        self.draw_str(target, "Материал стекла DWM:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 335.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, "Размер шрифта (Ctrl +/-):", f_small, D2D_RECT_F { left: mx + 350.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        cy += 22.0;
         let mut bx = mx + 20.0;
         for bd in [BackdropMode::Acrylic, BackdropMode::Mica, BackdropMode::MicaAlt] {
-            let bw = 98.0;
-            let r = D2D_RECT_F { left: bx, top: cy, right: bx + bw, bottom: cy + 30.0 };
+            let bw = 102.0;
+            let r = D2D_RECT_F { left: bx, top: cy, right: bx + bw, bottom: cy + 28.0 };
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, if settings.backdrop == bd { b_soft } else { b_pill });
                 target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
@@ -1257,10 +1269,10 @@ impl Renderer {
             bx += bw + 6.0;
         }
 
-        // Font Scale [ A- ]  110%  [ A+ ]
-        let fm_r = D2D_RECT_F { left: mx + 344.0, top: cy, right: mx + 392.0, bottom: cy + 30.0 };
-        let fv_r = D2D_RECT_F { left: mx + 398.0, top: cy, right: mx + 466.0, bottom: cy + 30.0 };
-        let fp_r = D2D_RECT_F { left: mx + 472.0, top: cy, right: mx + 520.0, bottom: cy + 30.0 };
+        // Font Scale [ A- ]  115%  [ A+ ]
+        let fm_r = D2D_RECT_F { left: mx + 350.0, top: cy, right: mx + 398.0, bottom: cy + 28.0 };
+        let fv_r = D2D_RECT_F { left: mx + 404.0, top: cy, right: mx + 482.0, bottom: cy + 28.0 };
+        let fp_r = D2D_RECT_F { left: mx + 488.0, top: cy, right: mx + 540.0, bottom: cy + 28.0 };
         unsafe {
             for r in [fm_r, fp_r] {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
@@ -1273,18 +1285,24 @@ impl Renderer {
         self.draw_str(target, "A+", f_center, fp_r, b_text);
         hits.push(HitRegion { left: fm_r.left, top: fm_r.top, right: fm_r.right, bottom: fm_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleDown });
         hits.push(HitRegion { left: fp_r.left, top: fp_r.top, right: fp_r.right, bottom: fp_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleUp });
-        cy += 42.0;
+        cy += 36.0;
 
-        // Icon Scale + Show Hidden row
-        self.draw_str(target, "Размер иконок (проводник и панель):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 275.0, bottom: cy + 30.0 }, b_muted);
-        let im_r = D2D_RECT_F { left: mx + 275.0, top: cy, right: mx + 315.0, bottom: cy + 30.0 };
-        let iv_r = D2D_RECT_F { left: mx + 318.0, top: cy, right: mx + 372.0, bottom: cy + 30.0 };
-        let ip_r = D2D_RECT_F { left: mx + 375.0, top: cy, right: mx + 415.0, bottom: cy + 30.0 };
-        let hid_r = D2D_RECT_F { left: mx + 424.0, top: cy, right: mx + 520.0, bottom: cy + 30.0 };
+        // Icon Scale + Taskbar Opacity + Show Hidden
+        self.draw_str(target, "Иконки:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 76.0, bottom: cy + 28.0 }, b_muted);
+        let im_r = D2D_RECT_F { left: mx + 78.0, top: cy, right: mx + 108.0, bottom: cy + 28.0 };
+        let iv_r = D2D_RECT_F { left: mx + 110.0, top: cy, right: mx + 156.0, bottom: cy + 28.0 };
+        let ip_r = D2D_RECT_F { left: mx + 158.0, top: cy, right: mx + 188.0, bottom: cy + 28.0 };
+
+        self.draw_str(target, "Прозрачн.:", f_small, D2D_RECT_F { left: mx + 198.0, top: cy, right: mx + 278.0, bottom: cy + 28.0 }, b_muted);
+        let om_r = D2D_RECT_F { left: mx + 280.0, top: cy, right: mx + 310.0, bottom: cy + 28.0 };
+        let ov_r = D2D_RECT_F { left: mx + 312.0, top: cy, right: mx + 362.0, bottom: cy + 28.0 };
+        let op_r = D2D_RECT_F { left: mx + 364.0, top: cy, right: mx + 394.0, bottom: cy + 28.0 };
+
+        let hid_r = D2D_RECT_F { left: mx + 406.0, top: cy, right: mx + 540.0, bottom: cy + 28.0 };
         unsafe {
-            for r in [im_r, ip_r] {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
+            for r in [im_r, ip_r, om_r, op_r] {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, b_pill);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, b_border, 1.0, None);
             }
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hid_r, radiusX: 8.0, radiusY: 8.0 }, if settings.show_hidden { b_soft } else { b_pill });
             target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hid_r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
@@ -1293,38 +1311,73 @@ impl Renderer {
         let ipct = format!("{:.0}%", settings.icon_scale * 100.0);
         self.draw_str(target, &ipct, f_center, iv_r, b_text);
         self.draw_str(target, "+", f_center, ip_r, b_text);
-        self.draw_str(target, if settings.show_hidden { "Скр: Вкл" } else { "Скр: Выкл" }, f_center, hid_r, b_text);
+
+        self.draw_str(target, "−", f_center, om_r, b_text);
+        let opct = format!("{:.0}%", settings.taskbar_opacity * 100.0);
+        self.draw_str(target, &opct, f_center, ov_r, b_text);
+        self.draw_str(target, "+", f_center, op_r, b_text);
+
+        self.draw_str(target, if settings.show_hidden { "Скрытые: Вкл" } else { "Скрытые: Выкл" }, f_center, hid_r, b_text);
         hits.push(HitRegion { left: im_r.left, top: im_r.top, right: im_r.right, bottom: im_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleDown });
         hits.push(HitRegion { left: ip_r.left, top: ip_r.top, right: ip_r.right, bottom: ip_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleUp });
+        hits.push(HitRegion { left: om_r.left, top: om_r.top, right: om_r.right, bottom: om_r.bottom, is_titlebar_control: false, action: ClickAction::TaskbarOpacityDown });
+        hits.push(HitRegion { left: op_r.left, top: op_r.top, right: op_r.right, bottom: op_r.bottom, is_titlebar_control: false, action: ClickAction::TaskbarOpacityUp });
         hits.push(HitRegion { left: hid_r.left, top: hid_r.top, right: hid_r.right, bottom: hid_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleShowHidden });
-        cy += 42.0;
+        cy += 38.0;
 
-        self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
-        cy += 24.0;
-
-        let mut draw_btn = |x: f32, y: f32, bw: f32, label: &str, active: bool, danger: bool, action: ClickAction| {
-            let r = D2D_RECT_F { left: x, top: y, right: x + bw, bottom: y + 32.0 };
+        let mut draw_btn = |this: &mut Self, x: f32, y: f32, bw: f32, label: &str, active: bool, danger: bool, action: ClickAction| {
+            let r = D2D_RECT_F { left: x, top: y, right: x + bw, bottom: y + 30.0 };
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, if danger { b_danger } else if active { b_soft } else { b_pill });
                 target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
             }
-            self.draw_str(target, label, f_center, r, b_text);
+            this.draw_str(target, label, f_center, r, b_text);
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action });
         };
 
-        draw_btn(mx + 20.0, cy, 244.0, "Во всю ширину (по умолчанию)", settings.taskbar_style == TaskbarStyle::FullWidth, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FullWidth));
-        draw_btn(mx + 274.0, cy, 246.0, "Плавающий док по центру", settings.taskbar_style == TaskbarStyle::FloatingDock, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FloatingDock));
-        cy += 40.0;
+        // Widgets Section
+        self.draw_str(target, "Виджеты на панели задач:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        cy += 22.0;
+        draw_btn(self, mx + 20.0, cy, 168.0, if settings.widget_cpu_ram { "✓ CPU % + Своб. ОЗУ" } else { "CPU % + Своб. ОЗУ" }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
+        draw_btn(self, mx + 196.0, cy, 168.0, if settings.widget_media { "✓ Медиа ⏮ ⏯ ⏭" } else { "Медиа ⏮ ⏯ ⏭" }, settings.widget_media, false, ClickAction::ToggleWidgetMedia);
+        draw_btn(self, mx + 372.0, cy, 168.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
+        cy += 38.0;
 
-        draw_btn(mx + 20.0, cy, 244.0, if settings.taskbar_compact { "Иконки: Компактные (Win 11)" } else { "Иконки: С подписями" }, settings.taskbar_compact, false, ClickAction::ToggleTaskbarCompact);
-        draw_btn(mx + 274.0, cy, 246.0, if settings.hide_windows_taskbar { "Штатная панель Win: Скрыта" } else { "Штатная панель Win: Видна" }, settings.hide_windows_taskbar, false, ClickAction::ToggleHideWinTaskbar);
-        cy += 44.0;
+        // Keyboard Layout & Punto Switcher Hotkey Section
+        self.draw_str(target, "Раскладка и Punto Switcher (кликните чтобы задать свою клавишу, Esc = сброс):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        cy += 22.0;
+        let l_lbl = if recording_hotkey == Some(1) {
+            "Нажмите клавишу...".to_string()
+        } else {
+            format!("Язык: {}", format_hotkey_label(settings.layout_hotkey_mods, settings.layout_hotkey_vk, "Win+Space"))
+        };
+        let p_lbl = if recording_hotkey == Some(2) {
+            "Нажмите клавишу...".to_string()
+        } else {
+            format!("Punto: {}", format_hotkey_label(settings.punto_hotkey_mods, settings.punto_hotkey_vk, "Pause"))
+        };
+        draw_btn(self, mx + 20.0, cy, 180.0, &l_lbl, recording_hotkey == Some(1), false, ClickAction::RecordLayoutHotkey);
+        draw_btn(self, mx + 208.0, cy, 180.0, &p_lbl, recording_hotkey == Some(2), false, ClickAction::RecordPuntoHotkey);
+        draw_btn(self, mx + 396.0, cy, 144.0, if settings.punto_auto { "Авто-Punto: Вкл" } else { "Авто-Punto: Выкл" }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
+        cy += 38.0;
 
-        draw_btn(mx + 20.0, cy, 244.0, if settings.taskbar_enabled { "Rust Taskbar: Включена" } else { "Rust Taskbar: Выключена" }, settings.taskbar_enabled, false, ClickAction::ToggleTaskbarEnabled);
-        draw_btn(mx + 274.0, cy, 246.0, "Откатить Shell (explorer.exe)", false, true, ClickAction::RollbackShell);
-        cy += 42.0;
+        // Taskbar Format Section
+        self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        cy += 22.0;
 
-        draw_btn(mx + 20.0, cy, 500.0, update_btn_label, update_available, false, ClickAction::CheckOrApplyUpdate);
+        draw_btn(self, mx + 20.0, cy, 255.0, "Во всю ширину (по умолчанию)", settings.taskbar_style == TaskbarStyle::FullWidth, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FullWidth));
+        draw_btn(self, mx + 285.0, cy, 255.0, "Плавающий док по центру", settings.taskbar_style == TaskbarStyle::FloatingDock, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FloatingDock));
+        cy += 36.0;
+
+        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_compact { "Иконки: Компактные (Win 11)" } else { "Иконки: С подписями" }, settings.taskbar_compact, false, ClickAction::ToggleTaskbarCompact);
+        draw_btn(self, mx + 285.0, cy, 255.0, if settings.hide_windows_taskbar { "Штатная панель Win: Скрыта" } else { "Штатная панель Win: Видна" }, settings.hide_windows_taskbar, false, ClickAction::ToggleHideWinTaskbar);
+        cy += 36.0;
+
+        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_enabled { "Rust Taskbar: Включена" } else { "Rust Taskbar: Выключена" }, settings.taskbar_enabled, false, ClickAction::ToggleTaskbarEnabled);
+        draw_btn(self, mx + 285.0, cy, 255.0, "Откатить Shell (explorer.exe)", false, true, ClickAction::RollbackShell);
+        cy += 38.0;
+
+        draw_btn(self, mx + 20.0, cy, 520.0, update_btn_label, update_available, false, ClickAction::CheckOrApplyUpdate);
     }
 }
 

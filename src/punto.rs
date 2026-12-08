@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -24,7 +24,23 @@ const CF_UNICODETEXT: u32 = 13;
 
 static PUNTO_AUTO_ENABLED: AtomicBool = AtomicBool::new(true);
 static PUNTO_BUSY: AtomicBool = AtomicBool::new(false);
+static PUNTO_RECORDING: AtomicBool = AtomicBool::new(false);
 static PUNTO_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
+static PUNTO_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static PUNTO_HK_VK: AtomicU32 = AtomicU32::new(0x13); // VK_PAUSE
+
+pub fn set_custom_hotkeys(layout_mods: u32, layout_vk: u32, punto_mods: u32, punto_vk: u32) {
+    LAYOUT_HK_MODS.store(layout_mods, Ordering::Relaxed);
+    LAYOUT_HK_VK.store(layout_vk, Ordering::Relaxed);
+    PUNTO_HK_MODS.store(punto_mods, Ordering::Relaxed);
+    PUNTO_HK_VK.store(punto_vk, Ordering::Relaxed);
+}
+
+pub fn set_hotkey_recording(recording: bool) {
+    PUNTO_RECORDING.store(recording, Ordering::Relaxed);
+}
 
 struct HookWordBuf {
     fg_hwnd: isize,
@@ -482,16 +498,48 @@ pub fn trigger_convert_selection_or_word() {
 unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && wparam.0 as u32 == WM_KEYDOWN
-        && PUNTO_AUTO_ENABLED.load(Ordering::Relaxed)
         && !PUNTO_BUSY.load(Ordering::Relaxed)
+        && !PUNTO_RECORDING.load(Ordering::Relaxed)
     {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
             let vk = VIRTUAL_KEY(kb.vkCode as u16);
             let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
             let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+
+            let cur_mods: u32 = (if ctrl { 1 } else { 0 })
+                | (if alt { 2 } else { 0 })
+                | (if shift { 4 } else { 0 });
+
+            // 1. Check user-configured custom layout switch hotkey (e.g. CapsLock, F8, Ctrl+Space)
+            let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
+            if l_vk != 0 && !win && kb.vkCode == l_vk && cur_mods == LAYOUT_HK_MODS.load(Ordering::Relaxed) {
+                if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(15));
+                        unsafe {
+                            send_win_space();
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                        PUNTO_BUSY.store(false, Ordering::SeqCst);
+                    });
+                }
+                return LRESULT(1); // swallow original key (e.g. prevent CapsLock toggle)
+            }
+
+            // 2. Check user-configured Punto conversion hotkey (default: Pause)
+            let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
+            if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
+                trigger_convert_selection_or_word();
+                return LRESULT(1);
+            }
+
+            if !PUNTO_AUTO_ENABLED.load(Ordering::Relaxed) {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
 
             let fg = GetForegroundWindow().0 as isize;
             if let Ok(mut buf) = WORD_BUF.try_lock() {

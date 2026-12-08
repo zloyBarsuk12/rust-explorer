@@ -35,11 +35,13 @@ use crate::listing::{
 };
 use crate::ops::*;
 use crate::punto::{
-    install_punto_hook, set_punto_auto_enabled, trigger_convert_selection_or_word,
-    uninstall_punto_hook,
+    install_punto_hook, set_custom_hotkeys, set_hotkey_recording, set_punto_auto_enabled,
+    trigger_convert_selection_or_word, uninstall_punto_hook,
 };
 use crate::renderer::*;
-use crate::settings::{AppSettings, BackdropMode, TaskbarStyle, ThemeId, ViewMode};
+use crate::settings::{
+    format_hotkey_label, AppSettings, BackdropMode, TaskbarStyle, ThemeId, ViewMode,
+};
 use crate::taskbar::{
     create_taskbar, rollback_shell, set_windows_taskbar_visible, toggle_show_desktop,
     update_taskbar_settings,
@@ -194,6 +196,7 @@ struct AppState {
     search_query: String,
     search_focused: bool,
     settings_open: bool,
+    recording_hotkey: Option<u8>,
     context_menu: Option<ContextMenuState>,
     prompt: Option<PromptState>,
     toast: Option<String>,
@@ -826,6 +829,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
         search_query: String::new(),
         search_focused: false,
         settings_open: false,
+        recording_hotkey: None,
         context_menu: None,
         prompt: None,
         toast: None,
@@ -903,6 +907,12 @@ pub fn run(shell_mode: bool) -> Result<()> {
             b'L' as u32,
         );
         set_punto_auto_enabled(st.settings.punto_auto);
+        set_custom_hotkeys(
+            st.settings.layout_hotkey_mods,
+            st.settings.layout_hotkey_vk,
+            st.settings.punto_hotkey_mods,
+            st.settings.punto_hotkey_vk,
+        );
         install_punto_hook();
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
@@ -1374,6 +1384,7 @@ unsafe extern "system" fn wnd_proc(
                 can_back: !cur_pane.back_stack.is_empty(),
                 can_forward: !cur_pane.forward_stack.is_empty(),
                 settings_open: state.settings_open,
+                recording_hotkey: state.recording_hotkey,
                 hover_close_btn: state.hover_close_btn,
                 sort_col: state.sort_col,
                 sort_asc: state.sort_asc,
@@ -1662,6 +1673,41 @@ unsafe extern "system" fn wnd_proc(
                         state.refresh_inspector();
                         state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
                     }
+                    ClickAction::TaskbarOpacityDown => {
+                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 - 0.10).clamp(0.0, 1.0);
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::TaskbarOpacityUp => {
+                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 + 0.10).clamp(0.0, 1.0);
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleWidgetCpuRam => {
+                        state.settings.widget_cpu_ram = !state.settings.widget_cpu_ram;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleWidgetMedia => {
+                        state.settings.widget_media = !state.settings.widget_media;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleWidgetWeather => {
+                        state.settings.widget_weather = !state.settings.widget_weather;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::RecordLayoutHotkey => {
+                        state.recording_hotkey = Some(1);
+                        set_hotkey_recording(true);
+                        state.show_toast(hwnd, "Нажмите любую клавишу/комбинацию для смены языка (Esc = сброс)");
+                    }
+                    ClickAction::RecordPuntoHotkey => {
+                        state.recording_hotkey = Some(2);
+                        set_hotkey_recording(true);
+                        state.show_toast(hwnd, "Нажмите любую клавишу/комбинацию для перевода Punto (Esc = сброс)");
+                    }
+                    ClickAction::TogglePuntoAuto => {
+                        state.settings.punto_auto = !state.settings.punto_auto;
+                        set_punto_auto_enabled(state.settings.punto_auto);
+                        state.sync_settings(hwnd);
+                    }
                     ClickAction::SortBy(col) => {
                         if state.sort_col == col {
                             state.sort_asc = !state.sort_asc;
@@ -1751,11 +1797,56 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
             let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+
+            if let Some(slot) = state.recording_hotkey {
+                // Ignore pure modifier presses until the actual key is pressed
+                if matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
+                    return LRESULT(0);
+                }
+                state.recording_hotkey = None;
+                set_hotkey_recording(false);
+                let mods: u32 = (if ctrl { 1 } else { 0 })
+                    | (if alt { 2 } else { 0 })
+                    | (if shift { 4 } else { 0 });
+                if vk == VK_ESCAPE.0 {
+                    if slot == 1 {
+                        state.settings.layout_hotkey_mods = 0;
+                        state.settings.layout_hotkey_vk = 0;
+                        state.show_toast(hwnd, "Смена языка сброшена на стандарт (Win+Space)");
+                    } else {
+                        state.settings.punto_hotkey_mods = 0;
+                        state.settings.punto_hotkey_vk = 0x13;
+                        state.show_toast(hwnd, "Клавиша Punto сброшена на Pause");
+                    }
+                } else if slot == 1 {
+                    state.settings.layout_hotkey_mods = mods;
+                    state.settings.layout_hotkey_vk = vk as u32;
+                    let lbl = format_hotkey_label(mods, vk as u32, "Win+Space");
+                    state.show_toast(hwnd, format!("Клавиша смены языка: {}", lbl));
+                } else {
+                    state.settings.punto_hotkey_mods = mods;
+                    state.settings.punto_hotkey_vk = vk as u32;
+                    let lbl = format_hotkey_label(mods, vk as u32, "Pause");
+                    state.show_toast(hwnd, format!("Клавиша Punto: {}", lbl));
+                }
+                set_custom_hotkeys(
+                    state.settings.layout_hotkey_mods,
+                    state.settings.layout_hotkey_vk,
+                    state.settings.punto_hotkey_mods,
+                    state.settings.punto_hotkey_vk,
+                );
+                state.sync_settings(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if msg == WM_SYSKEYDOWN {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
 
             if state.prompt.is_some() {
                 if vk == VK_ESCAPE.0 {

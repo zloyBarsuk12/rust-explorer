@@ -54,10 +54,32 @@ enum TaskAction {
     ActivateWindow { hwnd: HWND, pid: u32, is_self: bool },
     LaunchPinned(PathBuf),
     OpenSettings,
+    OpenTaskMgr,
+    MediaKey(u8),
+    RefreshWeather,
     SwitchLanguage,
     ToggleControlCenter,
     ToggleCalendar,
     ShowDesktop,
+}
+
+const WM_APP_WEATHER: u32 = WM_APP + 20;
+
+fn trigger_weather_fetch(tb_hwnd: HWND) {
+    let raw = tb_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        if let Some(txt) = fetch_weather_short() {
+            let boxed = Box::into_raw(Box::new(txt));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut c_void),
+                    WM_APP_WEATHER,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                );
+            }
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -248,6 +270,9 @@ pub struct TaskbarState {
     tray_rect_x: (f32, f32),
     vol_pct: u32,
     vol_muted: bool,
+    cpu_pct: u32,
+    free_ram_gb: f64,
+    weather_str: String,
     lang_code: &'static str,
     width: u32,
     height: u32,
@@ -592,6 +617,9 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         tray_rect_x: (0.0, 0.0),
         vol_pct: (vol * 100.0).round() as u32,
         vol_muted: muted,
+        cpu_pct: 0,
+        free_ram_gb: get_free_ram_gb().0,
+        weather_str: String::new(),
         lang_code: "RU",
         width: w.max(1) as u32,
         height: h.max(1) as u32,
@@ -625,6 +653,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         refresh_windows(&mut *state_ptr);
         let _ = SetTimer(hwnd, 1, 800, None);
+        let _ = SetTimer(hwnd, 4, 1_800_000, None);
+        if settings.widget_weather {
+            trigger_weather_fetch(hwnd);
+        }
         if settings.taskbar_enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -647,6 +679,9 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         let state = &mut *ptr;
         state.settings = settings.clone();
         state.loaded_theme = None;
+        if settings.widget_weather && state.weather_str.is_empty() {
+            trigger_weather_fetch(hwnd);
+        }
 
         if !state.start_hwnd.0.is_null() {
             let sptr = GetWindowLongPtrW(state.start_hwnd, GWLP_USERDATA) as *mut StartMenuState;
@@ -819,6 +854,10 @@ fn refresh_windows(state: &mut TaskbarState) {
     let (vol, muted) = get_master_audio();
     state.vol_pct = (vol * 100.0).round() as u32;
     state.vol_muted = muted;
+    if state.settings.widget_cpu_ram {
+        state.cpu_pct = get_cpu_usage_pct();
+        state.free_ram_gb = get_free_ram_gb().0;
+    }
 
     struct EnumCtx<'a> {
         state_ptr: *const TaskbarState,
@@ -960,7 +999,9 @@ impl TaskbarState {
             let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
                 unsafe { rt.CreateSolidColorBrush(&col, None) }
             };
-            self.b_dock = Some(mk(p.dock)?);
+            let mut dock_col = p.dock;
+            dock_col.a = self.settings.taskbar_opacity.clamp(0.0, 1.0);
+            self.b_dock = Some(mk(dock_col)?);
             self.b_pill = Some(mk(p.pill)?);
             self.b_border = Some(mk(p.border)?);
             self.b_text = Some(mk(p.text)?);
@@ -1320,8 +1361,79 @@ impl TaskbarState {
         self.draw_str(&target, lang, &small_fmt, lang_r, &b_text);
         self.hits.push(TaskHit { left: lang_r.left, right: lang_r.right, action: TaskAction::SwitchLanguage });
 
+        // Widgets Area (left of RU/EN): CPU% + Free RAM, Media Controls, Weather, and Shell RAM Pill
+        let mut rx = lang_r.left - 6.0;
+
+        if self.settings.widget_cpu_ram {
+            let cpu_w = 132.0;
+            let cpu_r = D2D_RECT_F { left: rx - cpu_w, top: 7.0, right: rx, bottom: h - 7.0 };
+            if cpu_r.left > x + 6.0 {
+                let hit_i = self.hits.len();
+                unsafe {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: cpu_r, radiusX: 8.0, radiusY: 8.0 },
+                        if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
+                    );
+                }
+                let cpu_txt = format!("CPU {}% · {:.1} ГБ", self.cpu_pct, self.free_ram_gb);
+                self.draw_str(&target, &cpu_txt, &small_fmt, cpu_r, if self.cpu_pct >= 85 { &b_danger } else { &b_text });
+                self.hits.push(TaskHit { left: cpu_r.left, right: cpu_r.right, action: TaskAction::OpenTaskMgr });
+                rx = cpu_r.left - 6.0;
+            }
+        }
+
+        if self.settings.widget_media {
+            let med_w = 84.0;
+            let med_r = D2D_RECT_F { left: rx - med_w, top: 7.0, right: rx, bottom: h - 7.0 };
+            if med_r.left > x + 6.0 {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: med_r, radiusX: 8.0, radiusY: 8.0 }, &b_pill);
+                }
+                let bw = med_w / 3.0;
+                for (k, sym) in [(0u8, "⏮"), (1u8, "⏯"), (2u8, "⏭")] {
+                    let br = D2D_RECT_F {
+                        left: med_r.left + (k as f32) * bw,
+                        top: med_r.top,
+                        right: med_r.left + ((k + 1) as f32) * bw,
+                        bottom: med_r.bottom,
+                    };
+                    let hit_i = self.hits.len();
+                    if self.hover_hit == Some(hit_i) {
+                        unsafe {
+                            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
+                        }
+                    }
+                    self.draw_str(&target, sym, &small_fmt, br, &b_text);
+                    self.hits.push(TaskHit { left: br.left, right: br.right, action: TaskAction::MediaKey(k) });
+                }
+                rx = med_r.left - 6.0;
+            }
+        }
+
+        if self.settings.widget_weather {
+            let wt_w = 68.0;
+            let wt_r = D2D_RECT_F { left: rx - wt_w, top: 7.0, right: rx, bottom: h - 7.0 };
+            if wt_r.left > x + 6.0 {
+                let hit_i = self.hits.len();
+                unsafe {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: wt_r, radiusX: 8.0, radiusY: 8.0 },
+                        if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
+                    );
+                }
+                let wt_txt = if self.weather_str.is_empty() {
+                    "°C...".to_string()
+                } else {
+                    self.weather_str.clone()
+                };
+                self.draw_str(&target, &wt_txt, &small_fmt, wt_r, &b_text);
+                self.hits.push(TaskHit { left: wt_r.left, right: wt_r.right, action: TaskAction::RefreshWeather });
+                rx = wt_r.left - 6.0;
+            }
+        }
+
         // Shell RAM Pill (opens Settings)
-        let ram_r = D2D_RECT_F { left: lang_r.left - 70.0, top: 7.0, right: lang_r.left - 6.0, bottom: h - 7.0 };
+        let ram_r = D2D_RECT_F { left: rx - 66.0, top: 7.0, right: rx, bottom: h - 7.0 };
         if ram_r.left > x + 6.0 {
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ram_r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
@@ -2061,9 +2173,22 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_TIMER => {
             if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
+            } else if wparam.0 == 4 {
+                if state.settings.widget_weather {
+                    trigger_weather_fetch(hwnd);
+                }
+                return LRESULT(0);
             }
             refresh_windows(state);
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_APP_WEATHER => {
+            if lparam.0 != 0 {
+                let txt = *Box::from_raw(lparam.0 as *mut String);
+                state.weather_str = txt;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2471,6 +2596,17 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     TaskAction::OpenSettings => {
                         hide_all_flyouts(state);
                         toggle_settings_from_taskbar(state.main_hwnd);
+                    }
+                    TaskAction::OpenTaskMgr => {
+                        hide_all_flyouts(state);
+                        open_shell_target("taskmgr.exe");
+                    }
+                    TaskAction::MediaKey(k) => {
+                        send_media_key(k);
+                    }
+                    TaskAction::RefreshWeather => {
+                        state.weather_str.clear();
+                        trigger_weather_fetch(hwnd);
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);

@@ -1,10 +1,16 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -14,11 +20,12 @@ use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
-    VK_SPACE,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -103,6 +110,133 @@ pub fn get_system_ram_info() -> (f64, f64, u32) {
         (used, total, ms.dwMemoryLoad)
     } else {
         (0.0, 0.0, 0)
+    }
+}
+
+/// Returns available (free) system RAM in GB and percent used.
+pub fn get_free_ram_gb() -> (f64, u32) {
+    let mut ms = MEMORYSTATUSEX::default();
+    ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
+    if ok.is_ok() && ms.ullTotalPhys > 0 {
+        let avail = ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+        (avail.max(0.0), ms.dwMemoryLoad)
+    } else {
+        (0.0, 0)
+    }
+}
+
+/// Computes live system-wide CPU usage (0..=100%) using Win32 `GetSystemTimes`.
+pub fn get_cpu_usage_pct() -> u32 {
+    static PREV_IDLE: AtomicU64 = AtomicU64::new(0);
+    static PREV_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    let ft_to_u64 = |ft: FILETIME| -> u64 { ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64) };
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_err() {
+            return 0;
+        }
+    }
+    let cur_idle = ft_to_u64(idle);
+    let cur_total = ft_to_u64(kernel).saturating_add(ft_to_u64(user));
+
+    let prev_idle = PREV_IDLE.swap(cur_idle, Ordering::Relaxed);
+    let prev_total = PREV_TOTAL.swap(cur_total, Ordering::Relaxed);
+    if prev_total == 0 || cur_total <= prev_total {
+        return 0;
+    }
+    let dt_total = cur_total - prev_total;
+    let dt_idle = cur_idle.saturating_sub(prev_idle);
+    let busy = dt_total.saturating_sub(dt_idle);
+    ((busy * 100) / dt_total).min(100) as u32
+}
+
+/// Sends a global media key (`0` = Prev, `1` = Play/Pause, `2` = Next) for Spotify/YouTube/players.
+pub fn send_media_key(kind: u8) {
+    let vk = match kind {
+        0 => VK_MEDIA_PREV_TRACK,
+        1 => VK_MEDIA_PLAY_PAUSE,
+        _ => VK_MEDIA_NEXT_TRACK,
+    };
+    let mk = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let inputs = [mk(false), mk(true)];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Fetches current city temperature (e.g. `+12°C`) via lightweight WinHTTP request to `wttr.in`.
+pub fn fetch_weather_short() -> Option<String> {
+    unsafe {
+        let h_session = WinHttpOpen(
+            w!("RustExplorer/0.2"),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(h_session, 4000, 4000, 4000, 4000);
+        let h_connect = WinHttpConnect(h_session, w!("wttr.in"), 443, 0);
+        if h_connect.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+        let h_request = WinHttpOpenRequest(
+            h_connect,
+            w!("GET"),
+            w!("/?format=%t"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if h_request.is_null() {
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return None;
+        }
+        let mut body = Vec::with_capacity(64);
+        if WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_ok()
+        {
+            let mut buf = [0u8; 64];
+            let mut read: u32 = 0;
+            while WinHttpReadData(h_request, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
+                && read > 0
+            {
+                body.extend_from_slice(&buf[..read as usize]);
+                if body.len() > 64 {
+                    break;
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(h_request);
+        let _ = WinHttpCloseHandle(h_connect);
+        let _ = WinHttpCloseHandle(h_session);
+
+        let raw = String::from_utf8_lossy(&body).trim().to_string();
+        if raw.is_empty() || raw.len() > 16 || raw.contains('<') || raw.contains("Unknown") {
+            None
+        } else {
+            Some(raw)
+        }
     }
 }
 
