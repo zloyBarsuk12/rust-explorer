@@ -850,8 +850,40 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !is_app {
         return false;
     }
+    if (ex_style & WS_EX_NOACTIVATE.0) != 0 && !is_app {
+        return false;
+    }
     if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
         if !owner.0.is_null() && !is_app {
+            return false;
+        }
+    }
+    // Filter 0x0 or tiny non-minimized ghost/helper windows (e.g. PseudoConsoleWindow / invisible hosts)
+    if !IsIconic(hwnd).as_bool() {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            if (rc.right - rc.left) < 16 || (rc.bottom - rc.top) < 16 {
+                return false;
+            }
+        }
+    }
+    // Filter known Windows system phantom window classes
+    let mut cls_buf = [0u16; 64];
+    let clen = GetClassNameW(hwnd, &mut cls_buf);
+    if clen > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+        if matches!(
+            cls.as_str(),
+            "PseudoConsoleWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "ApplicationManager_ImmersiveShellWindow"
+                | "EdgeUiInputTopWndClass"
+                | "Shell_TrayWnd"
+                | "Progman"
+                | "WorkerW"
+                | "IME"
+                | "MSCTFIME UI"
+        ) {
             return false;
         }
     }
@@ -2375,6 +2407,26 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let items: Vec<TmItem> = match chosen {
                 Some(TaskAction::ActivateWindow { hwnd: target, pid, is_self }) => {
                     let mut v = Vec::new();
+                    let grp_title = state
+                        .groups
+                        .iter()
+                        .find(|g| g.primary_hwnd == target)
+                        .map(|g| {
+                            let proc_name = get_process_exe_path(pid)
+                                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                                .unwrap_or_default();
+                            if proc_name.is_empty() {
+                                g.title.chars().take(28).collect::<String>()
+                            } else {
+                                format!("{} — {}", proc_name, g.title.chars().take(20).collect::<String>())
+                            }
+                        })
+                        .unwrap_or_else(|| "Окно приложения".to_string());
+                    v.push(TmItem {
+                        label: format!("• {}", grp_title),
+                        danger: false,
+                        action: TmAction::Restore(target),
+                    });
                     v.push(TmItem {
                         label: "Развернуть / Показать".to_string(),
                         danger: false,
