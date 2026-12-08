@@ -331,7 +331,7 @@ impl Default for AppSettings {
             icon_scale: 1.25,
             show_hidden: false,
             punto_auto: true,
-            taskbar_opacity: 0.78,
+            taskbar_opacity: 0.40,
             widget_cpu_ram: true,
             widget_media: true,
             widget_weather: true,

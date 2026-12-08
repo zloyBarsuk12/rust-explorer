@@ -1674,11 +1674,13 @@ unsafe extern "system" fn wnd_proc(
                         state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
                     }
                     ClickAction::TaskbarOpacityDown => {
-                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 - 0.10).clamp(0.0, 1.0);
+                        // Decreasing transparency ("−") makes the taskbar more opaque
+                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 + 0.10).clamp(0.0, 1.0);
                         state.sync_settings(hwnd);
                     }
                     ClickAction::TaskbarOpacityUp => {
-                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 + 0.10).clamp(0.0, 1.0);
+                        // Increasing transparency ("+") makes the taskbar more see-through (wallpaper visible)
+                        state.settings.taskbar_opacity = ((state.settings.taskbar_opacity * 10.0).round() / 10.0 - 0.10).clamp(0.0, 1.0);
                         state.sync_settings(hwnd);
                     }
                     ClickAction::ToggleWidgetCpuRam => {

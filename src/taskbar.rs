@@ -644,7 +644,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         )?
     };
 
-    apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
+    apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
     unsafe {
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         let d = GetDpiForWindow(hwnd);
@@ -736,7 +736,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
         }
-        apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
+        apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
         let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -770,6 +770,21 @@ fn compute_taskbar_rect(style: TaskbarStyle, win_taskbar_hidden: bool, dpi: f32,
             let y = base_bottom - phys_h - (10.0 * scale) as i32;
             (x, y, w, phys_h)
         }
+    }
+}
+
+fn apply_taskbar_backdrop(hwnd: HWND, settings: &AppSettings, rounded: bool) {
+    unsafe {
+        let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let corner: u32 = if rounded { 2 } else { 1 };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // Use DWMSBT_NONE (1) on the WS_EX_NOACTIVATE taskbar so Windows 11 DWM never forces
+        // an opaque inactive Acrylic fallback and Direct2D per-pixel alpha shows the wallpaper cleanly!
+        let none_backdrop: u32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none_backdrop as *const _ as *const c_void, 4);
     }
 }
 
@@ -1129,7 +1144,9 @@ impl TaskbarState {
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_dock);
-            target.DrawLine(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D_POINT_2F { x: w, y: 0.5 }, &b_border, 1.0, None);
+            if self.settings.taskbar_opacity > 0.05 {
+                target.DrawLine(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D_POINT_2F { x: w, y: 0.5 }, &b_border, 1.0, None);
+            }
         }
 
         let icon_px = (22.0 * self.settings.icon_scale).clamp(18.0, 34.0).round();
@@ -1390,7 +1407,7 @@ impl TaskbarState {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: med_r, radiusX: 8.0, radiusY: 8.0 }, &b_pill);
                 }
                 let bw = med_w / 3.0;
-                for (k, sym) in [(0u8, "⏮"), (1u8, "⏯"), (2u8, "⏭")] {
+                for (k, sym) in [(0u8, "«"), (1u8, "▶"), (2u8, "»")] {
                     let br = D2D_RECT_F {
                         left: med_r.left + (k as f32) * bw,
                         top: med_r.top,
