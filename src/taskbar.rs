@@ -109,6 +109,7 @@ enum StartAction {
     OpenSettings,
     PowerLock,
     PowerSleep,
+    PowerHibernate,
     PowerRestart,
     PowerShutdown,
     Rollback,
@@ -373,7 +374,7 @@ pub fn enable_shell_replacement() {
     }
 }
 
-const START_W: i32 = 480;
+const START_W: i32 = 548;
 const START_H: i32 = 450;
 const CC_W: i32 = 340;
 const CC_H: i32 = 368;
@@ -2294,14 +2295,15 @@ impl StartMenuState {
         let fy0 = body_bot + 12.0;
         let fy1 = h - 10.0;
         let uname = self.username.clone();
-        self.draw_str(&target, &uname, &bold_fmt, D2D_RECT_F { left: 18.0, top: fy0, right: 135.0, bottom: fy1 }, &b_text);
+        self.draw_str(&target, &uname, &bold_fmt, D2D_RECT_F { left: 18.0, top: fy0, right: 155.0, bottom: fy1 }, &b_text);
 
-        let p_btns: [(&str, StartAction, bool, f32); 5] = [
-            ("Откат", StartAction::Rollback, false, 56.0),
-            ("Блок", StartAction::PowerLock, false, 52.0),
-            ("Сон", StartAction::PowerSleep, false, 48.0),
-            (if self.pending_power == Some(1) { "Точно?" } else { "Рестарт" }, StartAction::PowerRestart, self.pending_power == Some(1), 66.0),
-            (if self.pending_power == Some(2) { "Точно?" } else { "Выкл" }, StartAction::PowerShutdown, true, 56.0),
+        let p_btns: [(&str, StartAction, bool, f32); 6] = [
+            ("Откат", StartAction::Rollback, false, 54.0),
+            ("Блок", StartAction::PowerLock, false, 48.0),
+            ("Сон", StartAction::PowerSleep, false, 44.0),
+            ("Гибернация", StartAction::PowerHibernate, false, 80.0),
+            (if self.pending_power == Some(1) { "Точно?" } else { "Рестарт" }, StartAction::PowerRestart, self.pending_power == Some(1), 64.0),
+            (if self.pending_power == Some(2) { "Точно?" } else { "Выкл" }, StartAction::PowerShutdown, true, 54.0),
         ];
 
         let mut bx = w - 14.0;
@@ -2322,7 +2324,7 @@ impl StartMenuState {
             }
             self.draw_str(&target, lbl, &center_fmt, r, &b_text);
             self.hits.push(StartHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
-            bx -= bw + 6.0;
+            bx -= bw + 5.0;
         }
 
         let hr = unsafe { target.EndDraw(None, None) };
@@ -3410,6 +3412,10 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     StartAction::PowerSleep => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         sleep_pc();
+                    }
+                    StartAction::PowerHibernate => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        hibernate_pc();
                     }
                     StartAction::Rollback => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

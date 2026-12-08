@@ -350,20 +350,34 @@ pub fn lock_pc() {
 }
 
 pub fn sleep_pc() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("rundll32.exe")
         .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn hibernate_pc() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("shutdown.exe")
+        .args(["/h"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
 pub fn restart_pc() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("shutdown.exe")
         .args(["/r", "/t", "3"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
 pub fn shutdown_pc() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("shutdown.exe")
         .args(["/s", "/t", "3"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
