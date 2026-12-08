@@ -1,0 +1,1697 @@
+use std::ffi::c_void;
+use std::path::PathBuf;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA, VK_PRIOR,
+    VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::listing::{
+    default_favorites, format_date, format_size, load_quick_preview, scan_drives, DirListing,
+    DriveInfo, FavoriteItem,
+};
+use crate::ops::*;
+use crate::renderer::*;
+use crate::settings::{AppSettings, BackdropMode, ThemeId, ViewMode};
+use crate::taskbar::{
+    create_taskbar, rollback_shell, set_windows_taskbar_visible, update_taskbar_settings,
+};
+use crate::updater::{
+    check_latest_release, download_and_apply_update, ReleaseInfo, CURRENT_VERSION,
+};
+
+struct CachedInspector {
+    name: String,
+    kind_label: String,
+    is_dir: bool,
+    size_str: String,
+    date_str: String,
+    preview_text: String,
+}
+
+#[derive(Clone)]
+enum PromptKind {
+    Rename(PathBuf),
+    NewFolder,
+    NewTextFile,
+}
+
+struct PromptState {
+    kind: PromptKind,
+    title: &'static str,
+    input: String,
+}
+
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target_path: Option<PathBuf>,
+    target_is_dir: bool,
+    items: Vec<ContextMenuItem>,
+    hover_idx: Option<usize>,
+}
+
+struct PaneState {
+    listing: DirListing,
+    visible_indices: Vec<usize>,
+    saved_path: PathBuf,
+    back_stack: Vec<PathBuf>,
+    forward_stack: Vec<PathBuf>,
+    in_benchmark: bool,
+    scroll_y: f32,
+    selected_vis: Option<usize>,
+    hover_vis: Option<usize>,
+}
+
+impl PaneState {
+    fn new(path: PathBuf) -> Self {
+        let listing = DirListing::load_dir(&path);
+        let visible_indices: Vec<usize> = (0..listing.entries.len()).collect();
+        let selected_vis = if visible_indices.is_empty() { None } else { Some(0) };
+        Self {
+            listing,
+            visible_indices,
+            saved_path: path,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            in_benchmark: false,
+            scroll_y: 0.0,
+            selected_vis,
+            hover_vis: None,
+        }
+    }
+
+    fn apply_filter(&mut self, query: &str) {
+        self.visible_indices.clear();
+        if query.is_empty() {
+            self.visible_indices.extend(0..self.listing.entries.len());
+        } else {
+            let q = query.to_lowercase();
+            for (i, e) in self.listing.entries.iter().enumerate() {
+                if self.listing.name_of(e).to_lowercase().contains(&q) {
+                    self.visible_indices.push(i);
+                }
+            }
+        }
+        self.scroll_y = 0.0;
+        self.selected_vis = if self.visible_indices.is_empty() { None } else { Some(0) };
+        self.hover_vis = None;
+    }
+
+    fn reload(&mut self, query: &str) {
+        if self.in_benchmark {
+            return;
+        }
+        let prev_sel = self.selected_vis;
+        let prev_scroll = self.scroll_y;
+        self.listing = DirListing::load_dir(&self.saved_path);
+        self.apply_filter(query);
+        if !self.visible_indices.is_empty() {
+            self.selected_vis = prev_sel.map(|s| s.min(self.visible_indices.len() - 1)).or(Some(0));
+            self.scroll_y = prev_scroll;
+        }
+    }
+
+    fn navigate_to(&mut self, path: PathBuf, push_history: bool, query: &str) {
+        if push_history && !self.in_benchmark && self.listing.current_path != path {
+            self.back_stack.push(self.listing.current_path.clone());
+            self.forward_stack.clear();
+        }
+        self.in_benchmark = false;
+        self.saved_path = path.clone();
+        self.listing = DirListing::load_dir(&path);
+        self.apply_filter(query);
+    }
+}
+
+struct TabState {
+    panes: [PaneState; 2],
+    active_pane: usize,
+}
+
+impl TabState {
+    fn new(primary_path: PathBuf) -> Self {
+        let secondary_path = std::env::current_dir().unwrap_or_else(|_| primary_path.clone());
+        Self {
+            panes: [PaneState::new(primary_path), PaneState::new(secondary_path)],
+            active_pane: 0,
+        }
+    }
+
+    fn title(&self) -> String {
+        let p = &self.panes[0];
+        if p.in_benchmark {
+            return "50k Bench".to_string();
+        }
+        p.listing
+            .current_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| p.listing.current_path.to_string_lossy().into_owned())
+    }
+}
+
+struct AppState {
+    renderer: Renderer,
+    settings: AppSettings,
+    favorites: Vec<FavoriteItem>,
+    drives: Vec<DriveInfo>,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    search_query: String,
+    search_focused: bool,
+    settings_open: bool,
+    context_menu: Option<ContextMenuState>,
+    prompt: Option<PromptState>,
+    toast: Option<String>,
+    hover_close_btn: bool,
+    inspector_cache: Option<CachedInspector>,
+    hits: Vec<HitRegion>,
+    taskbar_hwnd: HWND,
+    shell_mode: bool,
+    force_exit: bool,
+    update_checking: bool,
+    update_label: String,
+    pending_release: Option<ReleaseInfo>,
+    width: u32,
+    height: u32,
+    dpi: f32,
+}
+
+const TIMER_TOAST_CLEAR: usize = 77;
+const TIMER_AUTO_UPDATE: usize = 78;
+const HOTKEY_WIN_E: i32 = 101;
+const HOTKEY_ROLLBACK: i32 = 102;
+const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
+const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
+
+impl AppState {
+    fn scale(&self) -> f32 {
+        self.dpi / 96.0
+    }
+
+    fn logical_width(&self) -> f32 {
+        self.width as f32 / self.scale()
+    }
+
+    fn logical_height(&self) -> f32 {
+        self.height as f32 / self.scale()
+    }
+
+    fn tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    fn tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn active_pane_idx(&self) -> usize {
+        if self.settings.view_mode == ViewMode::DualPane {
+            self.tab().active_pane
+        } else {
+            0
+        }
+    }
+
+    fn pane(&self) -> &PaneState {
+        &self.tab().panes[self.active_pane_idx()]
+    }
+
+    fn pane_mut(&mut self) -> &mut PaneState {
+        let idx = self.active_pane_idx();
+        &mut self.tab_mut().panes[idx]
+    }
+
+    fn show_toast(&mut self, hwnd: HWND, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_TOAST_CLEAR, 3200, None);
+        }
+    }
+
+    fn selected_path_and_dir(&self) -> Option<(PathBuf, bool)> {
+        let p = self.pane();
+        if p.in_benchmark {
+            return None;
+        }
+        let vi = p.selected_vis?;
+        let &ei = p.visible_indices.get(vi)?;
+        let entry = p.listing.entries.get(ei)?;
+        let full = p.listing.current_path.join(p.listing.name_of(entry));
+        Some((full, entry.is_dir))
+    }
+
+    fn viewport_height(&self) -> f32 {
+        let extra = if self.settings.view_mode == ViewMode::DualPane {
+            26.0 + COL_HEADER_H + 4.0
+        } else if self.settings.view_mode == ViewMode::List {
+            COL_HEADER_H + 4.0
+        } else {
+            10.0
+        };
+        (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
+    }
+
+    fn grid_cols(&self) -> usize {
+        let w = self.logical_width();
+        let left = if w >= 620.0 { SIDEBAR_W } else { 0.0 };
+        let right = if self.settings.show_inspector && w >= 820.0 { w - INSPECTOR_W } else { w };
+        let pw = (right - left).max(120.0);
+        (((pw - 20.0) / (GRID_CARD_W + GRID_GAP)).floor() as usize).max(1)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let vh = self.viewport_height();
+        let count = self.pane().visible_indices.len();
+        let content_h = if self.settings.view_mode == ViewMode::Grid {
+            let cols = self.grid_cols();
+            let rows = (count + cols - 1) / cols;
+            (rows as f32) * (GRID_CARD_H + GRID_GAP)
+        } else {
+            (count as f32) * ROW_H
+        };
+        (content_h - vh).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let m = self.max_scroll();
+        let cur = self.pane().scroll_y.clamp(0.0, m);
+        self.pane_mut().scroll_y = cur;
+    }
+
+    fn ensure_visible(&mut self, vis_idx: usize) {
+        let vh = self.viewport_height();
+        let (top, bot) = if self.settings.view_mode == ViewMode::Grid {
+            let cols = self.grid_cols();
+            let row = vis_idx / cols;
+            let step = GRID_CARD_H + GRID_GAP;
+            ((row as f32) * step, (row as f32 + 1.0) * step)
+        } else {
+            ((vis_idx as f32) * ROW_H, (vis_idx as f32 + 1.0) * ROW_H)
+        };
+        let cur = self.pane().scroll_y;
+        if top < cur {
+            self.pane_mut().scroll_y = top;
+        } else if bot > cur + vh {
+            self.pane_mut().scroll_y = bot - vh;
+        }
+        self.clamp_scroll();
+    }
+
+    fn refresh_inspector(&mut self) {
+        let p = self.pane();
+        let Some(vi) = p.selected_vis else {
+            self.inspector_cache = None;
+            return;
+        };
+        let Some(&ei) = p.visible_indices.get(vi) else {
+            self.inspector_cache = None;
+            return;
+        };
+        let Some(entry) = p.listing.entries.get(ei) else {
+            self.inspector_cache = None;
+            return;
+        };
+        let name = p.listing.name_of(entry).to_string();
+        let full_path = p.listing.current_path.join(&name);
+        let kind_label = if entry.is_dir {
+            "Папка с файлами".to_string()
+        } else {
+            let ext = full_path
+                .extension()
+                .map(|e| e.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "BIN".to_string());
+            format!("Файл {}", ext)
+        };
+        let mut size_str = String::new();
+        format_size(entry.size, entry.is_dir, &mut size_str);
+        let mut date_str = String::new();
+        format_date(entry.modified_secs, &mut date_str);
+        let preview_text = if p.in_benchmark {
+            "Синтетическая запись стресс-теста (50 000 элементов).".to_string()
+        } else {
+            load_quick_preview(&full_path, entry.is_dir, entry.size)
+        };
+
+        self.inspector_cache = Some(CachedInspector {
+            name,
+            kind_label,
+            is_dir: entry.is_dir,
+            size_str,
+            date_str,
+            preview_text,
+        });
+    }
+
+    fn reload_current(&mut self) {
+        let q = self.search_query.clone();
+        self.pane_mut().reload(&q);
+        self.clamp_scroll();
+        self.refresh_inspector();
+    }
+
+    fn navigate_active(&mut self, path: PathBuf, push_history: bool) {
+        self.search_query.clear();
+        self.search_focused = false;
+        self.context_menu = None;
+        self.pane_mut().navigate_to(path, push_history, "");
+        self.refresh_inspector();
+    }
+
+    fn activate_selected(&mut self, hwnd: HWND) {
+        let Some((target, is_dir)) = self.selected_path_and_dir() else { return };
+        if is_dir {
+            self.navigate_active(target, true);
+        } else {
+            let wide: Vec<u16> = target.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                ShellExecuteW(hwnd, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
+            }
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.pane_mut().back_stack.pop() {
+            let cur = self.pane().listing.current_path.clone();
+            self.pane_mut().forward_stack.push(cur);
+            self.navigate_active(prev, false);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.pane_mut().forward_stack.pop() {
+            let cur = self.pane().listing.current_path.clone();
+            self.pane_mut().back_stack.push(cur);
+            self.navigate_active(next, false);
+        }
+    }
+
+    fn go_up(&mut self) {
+        if self.pane().in_benchmark {
+            let saved = self.pane().saved_path.clone();
+            self.navigate_active(saved, false);
+            return;
+        }
+        if let Some(parent) = self.pane().listing.current_path.parent() {
+            let pbuf = parent.to_path_buf();
+            self.navigate_active(pbuf, true);
+        }
+    }
+
+    fn open_context_menu(&mut self, lx: f32, ly: f32, target: Option<(PathBuf, bool)>) {
+        let has_clip = clipboard_has_files();
+        let mut items = Vec::with_capacity(14);
+
+        if let Some((ref _path, is_dir)) = target {
+            items.push(ContextMenuItem { label: "Открыть", shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
+            if is_dir {
+                items.push(ContextMenuItem { label: "Открыть в новой вкладке", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
+            } else {
+                items.push(ContextMenuItem { label: "Открыть в Блокноте", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNotepad });
+            }
+            items.push(ContextMenuItem { label: "Открыть здесь Терминал", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenTerminal });
+
+            items.push(ContextMenuItem { label: "Копировать", shortcut: "Ctrl+C", danger: false, separator_above: true, action: ContextAction::Copy });
+            items.push(ContextMenuItem { label: "Вырезать", shortcut: "Ctrl+X", danger: false, separator_above: false, action: ContextAction::Cut });
+            if has_clip {
+                items.push(ContextMenuItem { label: "Вставить в папку", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
+            }
+            items.push(ContextMenuItem { label: "Дублировать", shortcut: "Ctrl+D", danger: false, separator_above: false, action: ContextAction::Duplicate });
+            items.push(ContextMenuItem { label: "Копировать полный путь", shortcut: "", danger: false, separator_above: true, action: ContextAction::CopyPath });
+            items.push(ContextMenuItem { label: "Копировать имя", shortcut: "", danger: false, separator_above: false, action: ContextAction::CopyName });
+            if !is_dir {
+                items.push(ContextMenuItem { label: "Вычислить SHA-256", shortcut: "", danger: false, separator_above: false, action: ContextAction::ComputeSha256 });
+            }
+
+            items.push(ContextMenuItem { label: "Переименовать…", shortcut: "F2", danger: false, separator_above: true, action: ContextAction::Rename });
+            items.push(ContextMenuItem { label: "Создать папку…", shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
+            items.push(ContextMenuItem { label: "Удалить в Корзину", shortcut: "Del", danger: true, separator_above: true, action: ContextAction::Trash });
+            items.push(ContextMenuItem { label: "Удалить навсегда", shortcut: "Shift+Del", danger: true, separator_above: false, action: ContextAction::DeletePermanent });
+
+            items.push(ContextMenuItem { label: "Показать в Проводнике Win", shortcut: "", danger: false, separator_above: true, action: ContextAction::RevealWinExplorer });
+            items.push(ContextMenuItem { label: "Свойства Windows", shortcut: "Alt+Enter", danger: false, separator_above: false, action: ContextAction::Properties });
+        } else {
+            // Empty space right-click
+            if has_clip {
+                items.push(ContextMenuItem { label: "Вставить", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
+            }
+            items.push(ContextMenuItem { label: "Создать папку…", shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
+            items.push(ContextMenuItem { label: "Создать текстовый файл…", shortcut: "", danger: false, separator_above: false, action: ContextAction::NewTextFile });
+            items.push(ContextMenuItem { label: "Открыть здесь Терминал", shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenTerminal });
+            items.push(ContextMenuItem { label: "Обновить папку", shortcut: "F5", danger: false, separator_above: false, action: ContextAction::Refresh });
+            items.push(ContextMenuItem { label: "Свойства папки", shortcut: "", danger: false, separator_above: true, action: ContextAction::Properties });
+        }
+
+        self.context_menu = Some(ContextMenuState {
+            x: lx,
+            y: ly,
+            target_path: target.as_ref().map(|(p, _)| p.clone()),
+            target_is_dir: target.as_ref().map(|(_, d)| *d).unwrap_or(false),
+            items,
+            hover_idx: None,
+        });
+    }
+
+    fn execute_context_action(&mut self, hwnd: HWND, act: ContextAction) {
+        let cm_target = self
+            .context_menu
+            .as_ref()
+            .and_then(|c| c.target_path.clone().map(|p| (p, c.target_is_dir)))
+            .or_else(|| self.selected_path_and_dir());
+        self.context_menu = None;
+
+        let cur_dir = self.pane().listing.current_path.clone();
+
+        match act {
+            ContextAction::Open => self.activate_selected(hwnd),
+            ContextAction::OpenNewTab => {
+                if let Some((p, true)) = cm_target {
+                    self.tabs.push(TabState::new(p));
+                    self.active_tab = self.tabs.len() - 1;
+                    self.refresh_inspector();
+                }
+            }
+            ContextAction::OpenNotepad => {
+                if let Some((p, false)) = cm_target {
+                    open_in_notepad(&p);
+                }
+            }
+            ContextAction::OpenTerminal => {
+                let dir = match cm_target {
+                    Some((ref p, true)) => p.as_path(),
+                    _ => cur_dir.as_path(),
+                };
+                open_terminal_at(dir);
+            }
+            ContextAction::Copy => {
+                if let Some((p, _)) = cm_target {
+                    if clipboard_copy_file(hwnd, &p, false) {
+                        self.show_toast(hwnd, "Скопировано в буфер обмена");
+                    }
+                }
+            }
+            ContextAction::Cut => {
+                if let Some((p, _)) = cm_target {
+                    if clipboard_copy_file(hwnd, &p, true) {
+                        self.show_toast(hwnd, "Вырезано в буфер обмена");
+                    }
+                }
+            }
+            ContextAction::Paste => {
+                if let Ok(n) = clipboard_paste_files(hwnd, &cur_dir) {
+                    if n > 0 {
+                        self.reload_current();
+                        self.show_toast(hwnd, format!("Вставлено объектов: {}", n));
+                    }
+                }
+            }
+            ContextAction::Duplicate => {
+                if let Some((p, _)) = cm_target {
+                    if duplicate_entry(&p).is_ok() {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Создана копия");
+                    }
+                }
+            }
+            ContextAction::CopyPath => {
+                let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
+                if clipboard_set_text(hwnd, &p.to_string_lossy()) {
+                    self.show_toast(hwnd, "Путь скопирован в буфер");
+                }
+            }
+            ContextAction::CopyName => {
+                if let Some((p, _)) = cm_target {
+                    if let Some(n) = p.file_name() {
+                        if clipboard_set_text(hwnd, &n.to_string_lossy()) {
+                            self.show_toast(hwnd, "Имя файла скопировано");
+                        }
+                    }
+                }
+            }
+            ContextAction::ComputeSha256 => {
+                if let Some((p, false)) = cm_target {
+                    match compute_sha256_hex(&p) {
+                        Ok(hex) => {
+                            let _ = clipboard_set_text(hwnd, &hex);
+                            let short = &hex[..16];
+                            self.show_toast(hwnd, format!("SHA-256: {}… (скопирован)", short));
+                        }
+                        Err(_) => self.show_toast(hwnd, "Не удалось прочитать файл"),
+                    }
+                }
+            }
+            ContextAction::Rename => {
+                if let Some((p, _)) = cm_target {
+                    let cur_name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.prompt = Some(PromptState {
+                        kind: PromptKind::Rename(p),
+                        title: "Переименовать объект",
+                        input: cur_name,
+                    });
+                }
+            }
+            ContextAction::NewFolder => {
+                self.prompt = Some(PromptState {
+                    kind: PromptKind::NewFolder,
+                    title: "Создать новую папку",
+                    input: "Новая папка".to_string(),
+                });
+            }
+            ContextAction::NewTextFile => {
+                self.prompt = Some(PromptState {
+                    kind: PromptKind::NewTextFile,
+                    title: "Создать текстовый файл",
+                    input: "заметка.txt".to_string(),
+                });
+            }
+            ContextAction::Refresh => {
+                self.drives = scan_drives();
+                self.reload_current();
+                self.show_toast(hwnd, "Папка обновлена");
+            }
+            ContextAction::Trash => {
+                if let Some((p, _)) = cm_target {
+                    if trash_or_delete(hwnd, &p, false) {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Перемещено в Корзину");
+                    }
+                }
+            }
+            ContextAction::DeletePermanent => {
+                if let Some((p, _)) = cm_target {
+                    if trash_or_delete(hwnd, &p, true) {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Удалено безвозвратно");
+                    }
+                }
+            }
+            ContextAction::RevealWinExplorer => {
+                let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
+                reveal_in_win_explorer(&p);
+            }
+            ContextAction::Properties => {
+                let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
+                show_windows_properties(hwnd, &p);
+            }
+        }
+    }
+
+    fn confirm_prompt(&mut self, hwnd: HWND) {
+        let Some(pr) = self.prompt.take() else { return };
+        let name = pr.input.trim();
+        if name.is_empty() {
+            return;
+        }
+        let cur_dir = self.pane().listing.current_path.clone();
+        match pr.kind {
+            PromptKind::Rename(old_path) => {
+                if let Some(parent) = old_path.parent() {
+                    let dst = parent.join(name);
+                    if std::fs::rename(&old_path, &dst).is_ok() {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Переименовано");
+                    } else {
+                        self.show_toast(hwnd, "Ошибка переименования");
+                    }
+                }
+            }
+            PromptKind::NewFolder => {
+                let dst = cur_dir.join(name);
+                if std::fs::create_dir_all(&dst).is_ok() {
+                    self.reload_current();
+                    self.show_toast(hwnd, "Папка создана");
+                } else {
+                    self.show_toast(hwnd, "Не удалось создать папку");
+                }
+            }
+            PromptKind::NewTextFile => {
+                let dst = cur_dir.join(name);
+                if std::fs::File::create(&dst).is_ok() {
+                    self.reload_current();
+                    self.show_toast(hwnd, "Файл создан");
+                } else {
+                    self.show_toast(hwnd, "Не удалось создать файл");
+                }
+            }
+        }
+    }
+
+    fn sync_settings(&mut self, hwnd: HWND) {
+        self.settings.save();
+        apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
+        update_taskbar_settings(self.taskbar_hwnd, &self.settings);
+        set_windows_taskbar_visible(!self.settings.hide_windows_taskbar);
+    }
+
+    fn start_update_check(&mut self, hwnd: HWND, silent: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.update_label = "Проверка обновлений на GitHub...".to_string();
+        }
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = check_latest_release();
+            let boxed = Box::new((silent, res));
+            let ptr = Box::into_raw(boxed) as isize;
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut c_void), WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(ptr));
+            }
+        });
+    }
+
+    fn start_update_download(&mut self, hwnd: HWND) {
+        let Some(info) = self.pending_release.clone() else {
+            return;
+        };
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_label = format!("Скачивание v{}...", info.version);
+        let shell_mode = self.shell_mode;
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = download_and_apply_update(&info, shell_mode);
+            let boxed = Box::new(res);
+            let ptr = Box::into_raw(boxed) as isize;
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut c_void), WM_APP_UPDATE_APPLIED, WPARAM(0), LPARAM(ptr));
+            }
+        });
+    }
+}
+
+pub fn run(shell_mode: bool) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let mut settings = AppSettings::load();
+    if shell_mode {
+        settings.taskbar_enabled = true;
+        settings.hide_windows_taskbar = true;
+    }
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let class_name = w!("RustExplorerV2WindowClass");
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: instance.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+
+    let start_dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\"));
+
+    let mut state = Box::new(AppState {
+        renderer: Renderer::new()?,
+        settings: settings.clone(),
+        favorites: default_favorites(),
+        drives: scan_drives(),
+        tabs: vec![TabState::new(start_dir)],
+        active_tab: 0,
+        search_query: String::new(),
+        search_focused: false,
+        settings_open: false,
+        context_menu: None,
+        prompt: None,
+        toast: None,
+        hover_close_btn: false,
+        inspector_cache: None,
+        hits: Vec::with_capacity(128),
+        taskbar_hwnd: HWND::default(),
+        shell_mode,
+        force_exit: false,
+        update_checking: false,
+        update_label: format!("Проверить обновления на GitHub (v{})", CURRENT_VERSION),
+        pending_release: None,
+        width: 1140,
+        height: 700,
+        dpi: 96.0,
+    });
+    state.refresh_inspector();
+    let state_ptr = Box::into_raw(state);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("Rust Explorer"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1140,
+            700,
+            None,
+            None,
+            instance,
+            Some(state_ptr as *const c_void),
+        )?
+    };
+
+    apply_dwm_backdrop(hwnd, settings.theme, settings.backdrop);
+
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        let st = &mut *state_ptr;
+        st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
+        if st.settings.hide_windows_taskbar {
+            set_windows_taskbar_visible(false);
+        }
+        // Global hotkeys: Win+E opens Explorer, Ctrl+Alt+Shift+R triggers instant rollback
+        let _ = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32);
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_ROLLBACK,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+            b'R' as u32,
+        );
+        if st.settings.auto_check_updates {
+            let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    Ok(())
+}
+
+pub fn trigger_rollback_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        rollback_shell();
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.hide_windows_taskbar = false;
+            st.settings.save();
+            rollback_shell();
+            if st.shell_mode {
+                st.force_exit = true;
+                let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            } else {
+                st.settings_open = false;
+                let _ = InvalidateRect(main_hwnd, None, false);
+            }
+        } else {
+            rollback_shell();
+        }
+    }
+}
+
+pub fn toggle_settings_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(main_hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(main_hwnd);
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            (*ptr).settings_open = true;
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
+}
+
+pub fn cycle_theme_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.theme = st.settings.theme.next();
+            st.sync_settings(main_hwnd);
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
+}
+
+pub fn navigate_from_taskbar(main_hwnd: HWND, path: PathBuf) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(main_hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(main_hwnd);
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            (*ptr).settings_open = false;
+            (*ptr).navigate_active(path, true);
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
+}
+
+fn apply_dwm_backdrop(hwnd: HWND, theme: ThemeId, mode: BackdropMode) {
+    unsafe {
+        let dark: BOOL = if theme.is_light() { FALSE } else { TRUE };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let corner: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let backdrop_val: u32 = mode as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop_val as *const _ as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+        if IsZoomed(hwnd).as_bool() {
+            let pad = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            params.rgrc[0].left += pad;
+            params.rgrc[0].top += pad;
+            params.rgrc[0].right -= pad;
+            params.rgrc[0].bottom -= pad;
+        }
+        return LRESULT(0);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_CREATE => {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi > 0 {
+                state.dpi = dpi as f32;
+            }
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            state.width = (rect.right - rect.left).max(1) as u32;
+            state.height = (rect.bottom - rect.top).max(1) as u32;
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_TOAST_CLEAR {
+                let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+                state.toast = None;
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == TIMER_AUTO_UPDATE {
+                let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
+                state.start_update_check(hwnd, true);
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_WIN_E {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            } else if wparam.0 as i32 == HOTKEY_ROLLBACK {
+                trigger_rollback_from_taskbar(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_CHECKED => {
+            state.update_checking = false;
+            let boxed = Box::from_raw(lparam.0 as *mut (bool, std::result::Result<Option<ReleaseInfo>, String>));
+            let (silent, result) = *boxed;
+            match result {
+                Ok(Some(info)) => {
+                    state.update_label = format!("Скачать и установить v{} (GitHub)", info.version);
+                    state.show_toast(hwnd, format!("Доступно обновление v{} — откройте Настройки", info.version));
+                    state.pending_release = Some(info);
+                }
+                Ok(None) => {
+                    state.update_label = format!("Актуальная версия v{} (проверить снова)", CURRENT_VERSION);
+                    if !silent {
+                        state.show_toast(hwnd, format!("Установлена последняя версия v{}", CURRENT_VERSION));
+                    }
+                }
+                Err(err) => {
+                    state.update_label = format!("Проверить обновления на GitHub (v{})", CURRENT_VERSION);
+                    if !silent {
+                        state.show_toast(hwnd, err);
+                    }
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_APPLIED => {
+            state.update_checking = false;
+            let boxed = Box::from_raw(lparam.0 as *mut std::result::Result<(), String>);
+            match *boxed {
+                Ok(()) => {
+                    state.force_exit = true;
+                    let _ = DestroyWindow(hwnd);
+                }
+                Err(err) => {
+                    state.update_label = format!("Ошибка обновления — повторить (v{})", CURRENT_VERSION);
+                    state.show_toast(hwnd, err);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !state.force_exit && (state.shell_mode || (state.settings.taskbar_enabled && state.settings.hide_windows_taskbar)) {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+
+            if !IsZoomed(hwnd).as_bool() {
+                let b = (6.0 * state.scale()) as i32;
+                let w = state.width as i32;
+                let h = state.height as i32;
+                let left = pt.x < b;
+                let right = pt.x >= w - b;
+                let top = pt.y < b;
+                let bottom = pt.y >= h - b;
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+
+            let lx = pt.x as f32 / state.scale();
+            let ly = pt.y as f32 / state.scale();
+            if ly < TITLEBAR_H && !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() {
+                for hit in &state.hits {
+                    if hit.is_titlebar_control && hit.contains(lx, ly) {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                }
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            state.width = (lparam.0 & 0xFFFF) as u32;
+            state.height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            state.clamp_scroll();
+            state.renderer.resize(state.width, state.height, state.dpi);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            if new_dpi > 0.0 {
+                state.dpi = new_dpi;
+            }
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            state.renderer.resize(state.width, state.height, state.dpi);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let tab_views: Vec<TabViewInfo> = state
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| TabViewInfo {
+                    title: t.title(),
+                    active: i == state.active_tab,
+                })
+                .collect();
+
+            let active_tab = &state.tabs[state.active_tab];
+            let dual = state.settings.view_mode == ViewMode::DualPane;
+            let p0 = &active_tab.panes[0];
+            let p1 = &active_tab.panes[1];
+
+            let primary_data = PaneRenderData {
+                listing: &p0.listing,
+                visible_indices: &p0.visible_indices,
+                scroll_y: p0.scroll_y,
+                selected_vis: p0.selected_vis,
+                hover_vis: p0.hover_vis,
+                active_pane: !dual || active_tab.active_pane == 0,
+            };
+            let secondary_data = if dual {
+                Some(PaneRenderData {
+                    listing: &p1.listing,
+                    visible_indices: &p1.visible_indices,
+                    scroll_y: p1.scroll_y,
+                    selected_vis: p1.selected_vis,
+                    hover_vis: p1.hover_vis,
+                    active_pane: active_tab.active_pane == 1,
+                })
+            } else {
+                None
+            };
+
+            let insp_data = state.inspector_cache.as_ref().map(|c| InspectorData {
+                name: &c.name,
+                kind_label: &c.kind_label,
+                is_dir: c.is_dir,
+                size_str: &c.size_str,
+                date_str: &c.date_str,
+                preview_text: &c.preview_text,
+            });
+
+            let cm_view = state.context_menu.as_ref().map(|cm| ContextMenuView {
+                x: cm.x,
+                y: cm.y,
+                items: &cm.items,
+                hover_idx: cm.hover_idx,
+            });
+
+            let pr_view = state.prompt.as_ref().map(|pr| PromptView {
+                title: pr.title,
+                input: &pr.input,
+            });
+
+            let cur_pane = &active_tab.panes[if dual { active_tab.active_pane } else { 0 }];
+            let frame = RenderFrame {
+                settings: &state.settings,
+                tabs: &tab_views,
+                favorites: &state.favorites,
+                drives: &state.drives,
+                primary: primary_data,
+                secondary: secondary_data,
+                inspector: insp_data,
+                context_menu: cm_view,
+                prompt: pr_view,
+                toast: state.toast.as_deref(),
+                search_query: &state.search_query,
+                search_focused: state.search_focused,
+                can_back: !cur_pane.back_stack.is_empty(),
+                can_forward: !cur_pane.forward_stack.is_empty(),
+                settings_open: state.settings_open,
+                hover_close_btn: state.hover_close_btn,
+                update_btn_label: &state.update_label,
+                update_available: state.pending_release.is_some(),
+            };
+
+            let _ = state.renderer.render(
+                hwnd,
+                state.width,
+                state.height,
+                state.dpi,
+                &frame,
+                &mut state.hits,
+            );
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !state.settings_open && state.prompt.is_none() {
+                state.context_menu = None;
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                let step = if state.settings.view_mode == ViewMode::Grid { 96.0 } else { ROW_H * 3.0 };
+                state.pane_mut().scroll_y -= (delta / 120.0) * step;
+                state.clamp_scroll();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let lx = phys_x / state.scale();
+            let ly = phys_y / state.scale();
+
+            let mut over_close = false;
+            let mut hovered_entry: Option<(usize, usize)> = None;
+            let mut hovered_cm_act: Option<ContextAction> = None;
+
+            for h in state.hits.iter().rev() {
+                if h.contains(lx, ly) {
+                    match h.action {
+                        ClickAction::WinClose => over_close = true,
+                        ClickAction::ContextItem(act) => hovered_cm_act = Some(act),
+                        ClickAction::SelectEntry { pane, visible_idx }
+                            if !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() =>
+                        {
+                            hovered_entry = Some((pane, visible_idx));
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+
+            let mut dirty = false;
+            if let Some(ref mut cm) = state.context_menu {
+                let new_cm_h = hovered_cm_act.and_then(|act| cm.items.iter().position(|i| i.action == act));
+                if cm.hover_idx != new_cm_h {
+                    cm.hover_idx = new_cm_h;
+                    dirty = true;
+                }
+            }
+            if over_close != state.hover_close_btn {
+                state.hover_close_btn = over_close;
+                dirty = true;
+            }
+            for p_idx in 0..2 {
+                let new_h = hovered_entry.and_then(|(p, vi)| if p == p_idx { Some(vi) } else { None });
+                if state.tab().panes[p_idx].hover_vis != new_h {
+                    state.tab_mut().panes[p_idx].hover_vis = new_h;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            if state.settings_open || state.prompt.is_some() {
+                return LRESULT(0);
+            }
+            let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let lx = phys_x / state.scale();
+            let ly = phys_y / state.scale();
+
+            if ly < HEADER_TOTAL_H {
+                return LRESULT(0);
+            }
+
+            let mut target_item = None;
+            for h in state.hits.iter().rev() {
+                if h.contains(lx, ly) {
+                    if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
+                        state.tab_mut().active_pane = pane.min(1);
+                        state.pane_mut().selected_vis = Some(visible_idx);
+                        state.refresh_inspector();
+                        target_item = state.selected_path_and_dir();
+                        break;
+                    }
+                }
+            }
+
+            state.open_context_menu(lx, ly, target_item);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let lx = phys_x / state.scale();
+            let ly = phys_y / state.scale();
+
+            let mut clicked = None;
+            for h in state.hits.iter().rev() {
+                if h.contains(lx, ly) {
+                    clicked = Some(h.action.clone());
+                    break;
+                }
+            }
+
+            // If context menu is open and user clicked outside it, simply close the context menu
+            if state.context_menu.is_some() {
+                if let Some(ClickAction::ContextItem(act)) = clicked {
+                    state.execute_context_action(hwnd, act);
+                } else {
+                    state.context_menu = None;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            // If prompt modal is open, only process prompt buttons
+            if state.prompt.is_some() {
+                match clicked {
+                    Some(ClickAction::PromptConfirm) => state.confirm_prompt(hwnd),
+                    Some(ClickAction::PromptCancel) => state.prompt = None,
+                    _ => {}
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            state.search_focused = false;
+
+            if let Some(action) = clicked {
+                match action {
+                    ClickAction::SelectTab(i) => {
+                        if i < state.tabs.len() {
+                            state.active_tab = i;
+                            let q = state.search_query.clone();
+                            state.pane_mut().apply_filter(&q);
+                            state.refresh_inspector();
+                        }
+                    }
+                    ClickAction::CloseTab(i) => {
+                        if state.tabs.len() > 1 && i < state.tabs.len() {
+                            state.tabs.remove(i);
+                            if state.active_tab >= state.tabs.len() {
+                                state.active_tab = state.tabs.len() - 1;
+                            }
+                            state.refresh_inspector();
+                        }
+                    }
+                    ClickAction::NewTab => {
+                        let p = state.pane().saved_path.clone();
+                        state.tabs.push(TabState::new(p));
+                        state.active_tab = state.tabs.len() - 1;
+                        state.search_query.clear();
+                        state.refresh_inspector();
+                    }
+                    ClickAction::ToggleSettings => {
+                        state.settings_open = !state.settings_open;
+                    }
+                    ClickAction::WinMinimize => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    ClickAction::WinMaximize => {
+                        let cmd = if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                        let _ = ShowWindow(hwnd, cmd);
+                    }
+                    ClickAction::WinClose => {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    ClickAction::NavBack => state.go_back(),
+                    ClickAction::NavForward => state.go_forward(),
+                    ClickAction::NavUp => state.go_up(),
+                    ClickAction::NavPath(p) => state.navigate_active(p, true),
+                    ClickAction::FocusSearch => {
+                        state.search_focused = true;
+                    }
+                    ClickAction::ClearSearch => {
+                        state.search_query.clear();
+                        state.pane_mut().apply_filter("");
+                        state.refresh_inspector();
+                    }
+                    ClickAction::SetViewMode(vm) => {
+                        state.settings.view_mode = vm;
+                        state.settings.save();
+                        state.clamp_scroll();
+                        state.refresh_inspector();
+                    }
+                    ClickAction::ToggleInspector => {
+                        state.settings.show_inspector = !state.settings.show_inspector;
+                        state.settings.save();
+                    }
+                    ClickAction::OpenSelected => state.activate_selected(hwnd),
+                    ClickAction::OpenTerminalHere => {
+                        let dir = state.pane().listing.current_path.clone();
+                        open_terminal_at(&dir);
+                    }
+                    ClickAction::NewFolderBtn => {
+                        state.execute_context_action(hwnd, ContextAction::NewFolder);
+                    }
+                    ClickAction::FocusPane(p) => {
+                        state.tab_mut().active_pane = p.min(1);
+                        state.refresh_inspector();
+                    }
+                    ClickAction::SelectEntry { pane, visible_idx } => {
+                        if !state.settings_open {
+                            state.tab_mut().active_pane = pane.min(1);
+                            state.pane_mut().selected_vis = Some(visible_idx);
+                            state.refresh_inspector();
+                        }
+                    }
+                    ClickAction::ContextItem(act) => state.execute_context_action(hwnd, act),
+                    ClickAction::PromptConfirm => state.confirm_prompt(hwnd),
+                    ClickAction::PromptCancel => state.prompt = None,
+                    ClickAction::SetTheme(th) => {
+                        state.settings.theme = th;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::SetBackdrop(bd) => {
+                        state.settings.backdrop = bd;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleTaskbarEnabled => {
+                        state.settings.taskbar_enabled = !state.settings.taskbar_enabled;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::SetTaskbarStyle(st) => {
+                        state.settings.taskbar_style = st;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleTaskbarCompact => {
+                        state.settings.taskbar_compact = !state.settings.taskbar_compact;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::ToggleHideWinTaskbar => {
+                        state.settings.hide_windows_taskbar = !state.settings.hide_windows_taskbar;
+                        state.sync_settings(hwnd);
+                    }
+                    ClickAction::CheckOrApplyUpdate => {
+                        if state.pending_release.is_some() {
+                            state.start_update_download(hwnd);
+                        } else {
+                            state.start_update_check(hwnd, false);
+                        }
+                    }
+                    ClickAction::RollbackShell => {
+                        trigger_rollback_from_taskbar(hwnd);
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() {
+                let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let lx = phys_x / state.scale();
+                let ly = phys_y / state.scale();
+                for h in state.hits.iter().rev() {
+                    if h.contains(lx, ly) {
+                        if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
+                            state.tab_mut().active_pane = pane.min(1);
+                            state.pane_mut().selected_vis = Some(visible_idx);
+                            state.activate_selected(hwnd);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        break;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch_code = wparam.0 as u32;
+            if let Some(ref mut pr) = state.prompt {
+                if ch_code == 8 {
+                    pr.input.pop();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if ch_code >= 32 {
+                    if let Some(ch) = char::from_u32(ch_code) {
+                        if !ch.is_control() {
+                            pr.input.push(ch);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+
+            if state.search_focused && !state.settings_open {
+                if ch_code == 8 {
+                    state.search_query.pop();
+                    let q = state.search_query.clone();
+                    state.pane_mut().apply_filter(&q);
+                    state.refresh_inspector();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if ch_code >= 32 {
+                    if let Some(ch) = char::from_u32(ch_code) {
+                        if !ch.is_control() {
+                            state.search_query.push(ch);
+                            let q = state.search_query.clone();
+                            state.pane_mut().apply_filter(&q);
+                            state.refresh_inspector();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+
+            if state.prompt.is_some() {
+                if vk == VK_ESCAPE.0 {
+                    state.prompt = None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if vk == VK_RETURN.0 {
+                    state.confirm_prompt(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+
+            if vk == VK_ESCAPE.0 {
+                if state.context_menu.is_some() {
+                    state.context_menu = None;
+                } else if state.settings_open {
+                    state.settings_open = false;
+                } else if state.search_focused || !state.search_query.is_empty() {
+                    state.search_focused = false;
+                    state.search_query.clear();
+                    state.pane_mut().apply_filter("");
+                    state.refresh_inspector();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            if ctrl && vk == VK_F.0 {
+                state.search_focused = true;
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
+            if state.search_focused && vk != VK_RETURN.0 && vk != VK_DOWN.0 && vk != VK_UP.0 {
+                return LRESULT(0);
+            }
+
+            // Standard File Manager Hotkeys!
+            if ctrl && vk == VK_C.0 {
+                state.execute_context_action(hwnd, if shift { ContextAction::CopyPath } else { ContextAction::Copy });
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_X.0 {
+                state.execute_context_action(hwnd, ContextAction::Cut);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_V.0 {
+                state.execute_context_action(hwnd, ContextAction::Paste);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_D.0 {
+                state.execute_context_action(hwnd, ContextAction::Duplicate);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_N.0 {
+                state.execute_context_action(hwnd, ContextAction::NewFolder);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if vk == VK_DELETE.0 {
+                state.execute_context_action(
+                    hwnd,
+                    if shift { ContextAction::DeletePermanent } else { ContextAction::Trash },
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if vk == VK_F2.0 && !ctrl {
+                state.execute_context_action(hwnd, ContextAction::Rename);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if vk == VK_F5.0 {
+                state.execute_context_action(hwnd, ContextAction::Refresh);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if alt && vk == VK_RETURN.0 {
+                state.execute_context_action(hwnd, ContextAction::Properties);
+                return LRESULT(0);
+            }
+
+            let total = state.pane().visible_indices.len();
+
+            if ctrl && vk == VK_OEM_COMMA.0 {
+                state.settings_open = !state.settings_open;
+            } else if ctrl && vk == VK_T.0 {
+                let p = state.pane().saved_path.clone();
+                state.tabs.push(TabState::new(p));
+                state.active_tab = state.tabs.len() - 1;
+                state.refresh_inspector();
+            } else if ctrl && vk == VK_W.0 {
+                if state.tabs.len() > 1 {
+                    state.tabs.remove(state.active_tab);
+                    if state.active_tab >= state.tabs.len() {
+                        state.active_tab = state.tabs.len() - 1;
+                    }
+                    state.refresh_inspector();
+                }
+            } else if vk == VK_TAB.0 && state.settings.view_mode == ViewMode::DualPane {
+                state.tab_mut().active_pane = 1 - state.tab().active_pane;
+                state.refresh_inspector();
+            } else if vk == VK_F1.0 {
+                state.settings.backdrop = state.settings.backdrop.next();
+                state.sync_settings(hwnd);
+            } else if vk == VK_F3.0 {
+                state.settings.theme = state.settings.theme.next();
+                state.sync_settings(hwnd);
+            } else if ctrl && vk == VK_F2.0 {
+                if state.pane().in_benchmark {
+                    let p = state.pane().saved_path.clone();
+                    state.navigate_active(p, false);
+                } else {
+                    let p = state.pane_mut();
+                    p.in_benchmark = true;
+                    p.listing = DirListing::load_benchmark(50_000);
+                    p.apply_filter("");
+                    state.refresh_inspector();
+                }
+            } else if vk == VK_BACK.0 {
+                state.go_up();
+            } else if vk == VK_RETURN.0 {
+                state.search_focused = false;
+                state.activate_selected(hwnd);
+            } else if vk == VK_DOWN.0 && total > 0 {
+                let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
+                let next = state.pane().selected_vis.map(|i| (i + step).min(total - 1)).unwrap_or(0);
+                state.pane_mut().selected_vis = Some(next);
+                state.ensure_visible(next);
+                state.refresh_inspector();
+            } else if vk == VK_UP.0 && total > 0 {
+                let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
+                let prev = state.pane().selected_vis.map(|i| i.saturating_sub(step)).unwrap_or(0);
+                state.pane_mut().selected_vis = Some(prev);
+                state.ensure_visible(prev);
+                state.refresh_inspector();
+            } else if vk == VK_NEXT.0 && total > 0 {
+                let next = state.pane().selected_vis.map(|i| (i + 18).min(total - 1)).unwrap_or(0);
+                state.pane_mut().selected_vis = Some(next);
+                state.ensure_visible(next);
+                state.refresh_inspector();
+            } else if vk == VK_PRIOR.0 && total > 0 {
+                let prev = state.pane().selected_vis.map(|i| i.saturating_sub(18)).unwrap_or(0);
+                state.pane_mut().selected_vis = Some(prev);
+                state.ensure_visible(prev);
+                state.refresh_inspector();
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_E);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ROLLBACK);
+            if state.settings.hide_windows_taskbar && !state.force_exit {
+                set_windows_taskbar_visible(true);
+            }
+            if !state.taskbar_hwnd.0.is_null() {
+                let _ = DestroyWindow(state.taskbar_hwnd);
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

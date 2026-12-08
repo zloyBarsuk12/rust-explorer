@@ -1,0 +1,353 @@
+use std::path::PathBuf;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMode {
+    Mica = 2,
+    Acrylic = 3,
+    MicaAlt = 4,
+}
+
+impl BackdropMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Mica => Self::Acrylic,
+            Self::Acrylic => Self::MicaAlt,
+            Self::MicaAlt => Self::Mica,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mica => "Mica",
+            Self::Acrylic => "Acrylic",
+            Self::MicaAlt => "Mica Alt",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mica => "mica",
+            Self::Acrylic => "acrylic",
+            Self::MicaAlt => "mica_alt",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "mica" => Self::Mica,
+            "mica_alt" => Self::MicaAlt,
+            _ => Self::Acrylic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ThemeId {
+    CosmicGlass,
+    Win11Mica,
+    NordFrost,
+    ObsidianEmerald,
+    FrostedLight,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 5] = [
+        Self::CosmicGlass,
+        Self::Win11Mica,
+        Self::NordFrost,
+        Self::ObsidianEmerald,
+        Self::FrostedLight,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::CosmicGlass => Self::Win11Mica,
+            Self::Win11Mica => Self::NordFrost,
+            Self::NordFrost => Self::ObsidianEmerald,
+            Self::ObsidianEmerald => Self::FrostedLight,
+            Self::FrostedLight => Self::CosmicGlass,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CosmicGlass => "Cosmic Glass",
+            Self::Win11Mica => "Win 11 Mica",
+            Self::NordFrost => "Nord Frost",
+            Self::ObsidianEmerald => "Emerald",
+            Self::FrostedLight => "Frosted Day",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CosmicGlass => "cosmic_glass",
+            Self::Win11Mica => "win11_mica",
+            Self::NordFrost => "nord_frost",
+            Self::ObsidianEmerald => "obsidian_emerald",
+            Self::FrostedLight => "frosted_light",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "win11_mica" => Self::Win11Mica,
+            "nord_frost" => Self::NordFrost,
+            "obsidian_emerald" => Self::ObsidianEmerald,
+            "frosted_light" => Self::FrostedLight,
+            _ => Self::CosmicGlass,
+        }
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::FrostedLight)
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            Self::CosmicGlass => ThemePalette {
+                clear: c(0.08, 0.08, 0.15, 0.42),
+                bar: c(0.05, 0.06, 0.11, 0.56),
+                sidebar: c(0.06, 0.07, 0.13, 0.40),
+                dock: c(0.07, 0.08, 0.14, 0.72),
+                card: c(0.10, 0.11, 0.19, 0.94),
+                pill: c(1.0, 1.0, 1.0, 0.06),
+                border: c(1.0, 1.0, 1.0, 0.11),
+                text: c(0.97, 0.98, 1.0, 1.0),
+                muted: c(0.68, 0.72, 0.84, 0.88),
+                accent: c(0.51, 0.55, 0.98, 1.0),
+                accent_soft: c(0.51, 0.55, 0.98, 0.22),
+                folder_front: c(0.98, 0.75, 0.16, 1.0),
+                folder_back: c(0.88, 0.58, 0.08, 0.92),
+                hover: c(1.0, 1.0, 1.0, 0.07),
+                danger: c(0.94, 0.27, 0.35, 0.90),
+                success: c(0.20, 0.83, 0.60, 1.0),
+            },
+            Self::Win11Mica => ThemePalette {
+                clear: c(0.09, 0.10, 0.13, 0.44),
+                bar: c(0.06, 0.07, 0.09, 0.58),
+                sidebar: c(0.07, 0.08, 0.11, 0.42),
+                dock: c(0.08, 0.09, 0.12, 0.76),
+                card: c(0.12, 0.13, 0.17, 0.95),
+                pill: c(1.0, 1.0, 1.0, 0.06),
+                border: c(1.0, 1.0, 1.0, 0.10),
+                text: c(0.95, 0.96, 0.98, 1.0),
+                muted: c(0.64, 0.69, 0.76, 0.88),
+                accent: c(0.22, 0.74, 0.97, 1.0),
+                accent_soft: c(0.22, 0.74, 0.97, 0.20),
+                folder_front: c(0.99, 0.78, 0.22, 1.0),
+                folder_back: c(0.90, 0.62, 0.10, 0.92),
+                hover: c(1.0, 1.0, 1.0, 0.06),
+                danger: c(0.94, 0.27, 0.35, 0.90),
+                success: c(0.20, 0.83, 0.60, 1.0),
+            },
+            Self::NordFrost => ThemePalette {
+                clear: c(0.15, 0.18, 0.23, 0.48),
+                bar: c(0.12, 0.14, 0.18, 0.62),
+                sidebar: c(0.13, 0.16, 0.20, 0.45),
+                dock: c(0.15, 0.18, 0.23, 0.78),
+                card: c(0.18, 0.21, 0.26, 0.95),
+                pill: c(0.90, 0.93, 0.96, 0.07),
+                border: c(0.85, 0.88, 0.92, 0.13),
+                text: c(0.93, 0.94, 0.96, 1.0),
+                muted: c(0.68, 0.74, 0.81, 0.88),
+                accent: c(0.53, 0.75, 0.82, 1.0),
+                accent_soft: c(0.53, 0.75, 0.82, 0.22),
+                folder_front: c(0.92, 0.80, 0.55, 1.0),
+                folder_back: c(0.80, 0.66, 0.42, 0.92),
+                hover: c(0.90, 0.93, 0.96, 0.07),
+                danger: c(0.75, 0.38, 0.42, 0.92),
+                success: c(0.64, 0.75, 0.55, 1.0),
+            },
+            Self::ObsidianEmerald => ThemePalette {
+                clear: c(0.04, 0.10, 0.08, 0.46),
+                bar: c(0.03, 0.07, 0.06, 0.60),
+                sidebar: c(0.03, 0.08, 0.07, 0.44),
+                dock: c(0.04, 0.09, 0.07, 0.78),
+                card: c(0.06, 0.13, 0.10, 0.95),
+                pill: c(0.20, 0.83, 0.60, 0.07),
+                border: c(0.20, 0.83, 0.60, 0.15),
+                text: c(0.93, 0.99, 0.96, 1.0),
+                muted: c(0.58, 0.78, 0.70, 0.88),
+                accent: c(0.20, 0.83, 0.60, 1.0),
+                accent_soft: c(0.20, 0.83, 0.60, 0.20),
+                folder_front: c(0.26, 0.86, 0.64, 1.0),
+                folder_back: c(0.14, 0.65, 0.48, 0.92),
+                hover: c(0.20, 0.83, 0.60, 0.08),
+                danger: c(0.94, 0.27, 0.35, 0.90),
+                success: c(0.20, 0.83, 0.60, 1.0),
+            },
+            Self::FrostedLight => ThemePalette {
+                clear: c(0.96, 0.97, 0.99, 0.55),
+                bar: c(0.94, 0.96, 0.99, 0.70),
+                sidebar: c(0.95, 0.97, 0.99, 0.52),
+                dock: c(0.96, 0.97, 0.99, 0.80),
+                card: c(0.98, 0.99, 1.0, 0.96),
+                pill: c(0.06, 0.09, 0.16, 0.05),
+                border: c(0.06, 0.09, 0.16, 0.11),
+                text: c(0.06, 0.09, 0.16, 1.0),
+                muted: c(0.36, 0.42, 0.52, 0.92),
+                accent: c(0.01, 0.52, 0.78, 1.0),
+                accent_soft: c(0.01, 0.52, 0.78, 0.15),
+                folder_front: c(0.96, 0.66, 0.10, 1.0),
+                folder_back: c(0.86, 0.54, 0.05, 0.92),
+                hover: c(0.06, 0.09, 0.16, 0.06),
+                danger: c(0.88, 0.22, 0.30, 0.90),
+                success: c(0.05, 0.60, 0.42, 1.0),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ThemePalette {
+    pub clear: D2D1_COLOR_F,
+    pub bar: D2D1_COLOR_F,
+    pub sidebar: D2D1_COLOR_F,
+    pub dock: D2D1_COLOR_F,
+    pub card: D2D1_COLOR_F,
+    pub pill: D2D1_COLOR_F,
+    pub border: D2D1_COLOR_F,
+    pub text: D2D1_COLOR_F,
+    pub muted: D2D1_COLOR_F,
+    pub accent: D2D1_COLOR_F,
+    pub accent_soft: D2D1_COLOR_F,
+    pub folder_front: D2D1_COLOR_F,
+    pub folder_back: D2D1_COLOR_F,
+    pub hover: D2D1_COLOR_F,
+    pub danger: D2D1_COLOR_F,
+    pub success: D2D1_COLOR_F,
+}
+
+const fn c(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarStyle {
+    FullWidth,
+    FloatingDock,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    List,
+    Grid,
+    DualPane,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Grid => "grid",
+            Self::DualPane => "dual",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "grid" => Self::Grid,
+            "dual" => Self::DualPane,
+            _ => Self::List,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppSettings {
+    pub theme: ThemeId,
+    pub backdrop: BackdropMode,
+    pub view_mode: ViewMode,
+    pub show_inspector: bool,
+    pub taskbar_style: TaskbarStyle,
+    pub taskbar_compact: bool,
+    pub taskbar_enabled: bool,
+    pub hide_windows_taskbar: bool,
+    pub auto_check_updates: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::CosmicGlass,
+            backdrop: BackdropMode::Acrylic,
+            view_mode: ViewMode::List,
+            show_inspector: true,
+            taskbar_style: TaskbarStyle::FullWidth,
+            taskbar_compact: true,
+            taskbar_enabled: true,
+            hide_windows_taskbar: false,
+            auto_check_updates: true,
+        }
+    }
+}
+
+impl AppSettings {
+    fn config_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join("rust-explorer").join("config_v2.ini"))
+    }
+
+    pub fn load() -> Self {
+        let mut s = Self::default();
+        let Some(path) = Self::config_path() else {
+            return s;
+        };
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return s;
+        };
+        for line in content.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "theme" => s.theme = ThemeId::from_str(v),
+                    "backdrop" => s.backdrop = BackdropMode::from_str(v),
+                    "view_mode" => s.view_mode = ViewMode::from_str(v),
+                    "show_inspector" => s.show_inspector = v == "true",
+                    "taskbar_style" => {
+                        s.taskbar_style = if v == "dock" {
+                            TaskbarStyle::FloatingDock
+                        } else {
+                            TaskbarStyle::FullWidth
+                        };
+                    }
+                    "taskbar_compact" => s.taskbar_compact = v == "true",
+                    "taskbar_enabled" => s.taskbar_enabled = v == "true",
+                    "hide_windows_taskbar" => s.hide_windows_taskbar = v == "true",
+                    "auto_check_updates" => s.auto_check_updates = v != "false",
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let style = match self.taskbar_style {
+            TaskbarStyle::FullWidth => "full",
+            TaskbarStyle::FloatingDock => "dock",
+        };
+        let data = format!(
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\n",
+            self.theme.as_str(),
+            self.backdrop.as_str(),
+            self.view_mode.as_str(),
+            self.show_inspector,
+            style,
+            self.taskbar_compact,
+            self.taskbar_enabled,
+            self.hide_windows_taskbar,
+            self.auto_check_updates
+        );
+        let _ = std::fs::write(path, data);
+    }
+}

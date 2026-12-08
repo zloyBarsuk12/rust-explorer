@@ -1,0 +1,2208 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    REG_SZ,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::icons::{
+    draw_file_icon, draw_folder_icon, draw_gear_icon, draw_search_icon, draw_speaker_icon,
+    draw_wifi_icon, hicon_to_d2d_bitmap,
+};
+use crate::renderer::current_private_or_ws_mb;
+use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
+use crate::sys_controls::*;
+use crate::window::{
+    cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
+    trigger_rollback_from_taskbar,
+};
+
+#[derive(Clone)]
+struct TaskGroup {
+    primary_hwnd: HWND,
+    pid: u32,
+    count: usize,
+    title: String,
+    active: bool,
+    hicon: isize,
+    is_self: bool,
+}
+
+#[derive(Clone)]
+enum TaskAction {
+    ToggleStart,
+    ActivateWindow(HWND),
+    OpenSettings,
+    SwitchLanguage,
+    ToggleControlCenter,
+    ToggleCalendar,
+}
+
+#[derive(Clone)]
+struct TaskHit {
+    left: f32,
+    right: f32,
+    action: TaskAction,
+}
+
+// ---------------- START MENU V2 ----------------
+
+#[derive(Clone)]
+enum StartAction {
+    LaunchApp(PathBuf),
+    OpenDir(PathBuf),
+    OpenUri(&'static str),
+    LaunchPowerShell,
+    OpenSettings,
+    PowerLock,
+    PowerSleep,
+    PowerRestart,
+    PowerShutdown,
+    Rollback,
+}
+
+#[derive(Clone)]
+struct StartHit {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    action: StartAction,
+}
+
+struct StartMenuState {
+    hwnd: HWND,
+    main_hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    loaded_theme: Option<ThemeId>,
+    icon_cache: HashMap<isize, ID2D1Bitmap>,
+    apps: Vec<StartAppEntry>,
+    filtered: Vec<usize>,
+    query: String,
+    scroll_y: f32,
+    selected_idx: usize,
+    hover_hit: Option<usize>,
+    pending_power: Option<u8>, // 1 = restart confirm, 2 = shutdown confirm
+    username: String,
+    bold_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    center_fmt: IDWriteTextFormat,
+    tiny_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    b_ffront: Option<ID2D1SolidColorBrush>,
+    b_fback: Option<ID2D1SolidColorBrush>,
+    b_danger: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    hits: Vec<StartHit>,
+    utf16_buf: Vec<u16>,
+}
+
+// ---------------- CONTROL CENTER (Wi-Fi / Audio / Quick Tiles) ----------------
+
+#[derive(Clone)]
+enum CcAction {
+    ToggleMute,
+    SetVolumeSlider,
+    OpenUri(&'static str),
+    CycleTheme,
+}
+
+#[derive(Clone)]
+struct CcHit {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    action: CcAction,
+}
+
+struct ControlCenterState {
+    hwnd: HWND,
+    main_hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    loaded_theme: Option<ThemeId>,
+    volume: f32,
+    muted: bool,
+    dragging_vol: bool,
+    hover_hit: Option<usize>,
+    bold_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    center_fmt: IDWriteTextFormat,
+    right_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    b_danger: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    hits: Vec<CcHit>,
+    utf16_buf: Vec<u16>,
+}
+
+// ---------------- CALENDAR FLYOUT ----------------
+
+struct CalendarState {
+    hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    loaded_theme: Option<ThemeId>,
+    view_year: i32,
+    view_month: u32,
+    big_clock_fmt: IDWriteTextFormat,
+    bold_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    center_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    utf16_buf: Vec<u16>,
+}
+
+// ---------------- MAIN TASKBAR ----------------
+
+pub struct TaskbarState {
+    pub hwnd: HWND,
+    main_hwnd: HWND,
+    start_hwnd: HWND,
+    cc_hwnd: HWND,
+    cal_hwnd: HWND,
+    last_external_fg: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    loaded_theme: Option<ThemeId>,
+    icon_cache: HashMap<isize, ID2D1Bitmap>,
+    text_fmt: IDWriteTextFormat,
+    small_fmt: IDWriteTextFormat,
+    tiny_center_fmt: IDWriteTextFormat,
+    right_time_fmt: IDWriteTextFormat,
+    right_date_fmt: IDWriteTextFormat,
+    b_dock: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_hover: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    b_ffront: Option<ID2D1SolidColorBrush>,
+    b_fback: Option<ID2D1SolidColorBrush>,
+    b_danger: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    groups: Vec<TaskGroup>,
+    hits: Vec<TaskHit>,
+    hover_hit: Option<usize>,
+    tray_rect_x: (f32, f32),
+    vol_pct: u32,
+    vol_muted: bool,
+    lang_code: &'static str,
+    width: u32,
+    height: u32,
+    utf16_buf: Vec<u16>,
+}
+
+pub fn set_windows_taskbar_visible(visible: bool) {
+    unsafe {
+        let cmd = if visible { SW_SHOW } else { SW_HIDE };
+        if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+        }
+        if let Ok(hwnd2) = FindWindowW(w!("Shell_SecondaryTrayWnd"), None) {
+            if !hwnd2.0.is_null() {
+                let _ = ShowWindow(hwnd2, cmd);
+            }
+        }
+        if !visible {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - 48 };
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+    }
+}
+
+pub fn rollback_shell() {
+    set_windows_taskbar_visible(true);
+    unsafe {
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, w!("Shell"));
+            let _ = RegCloseKey(hkey);
+        }
+        let tray_exists = FindWindowW(w!("Shell_TrayWnd"), None)
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false);
+        if !tray_exists {
+            let _ = std::process::Command::new("explorer.exe").spawn();
+        }
+    }
+}
+
+pub fn enable_shell_replacement() {
+    if let Ok(exe) = std::env::current_exe() {
+        let cmd_str = format!("\"{}\" --shell-mode", exe.to_string_lossy());
+        let wide: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(hkey, w!("Shell"), 0, REG_SZ, Some(bytes));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+}
+
+const START_W: i32 = 480;
+const START_H: i32 = 450;
+const CC_W: i32 = 340;
+const CC_H: i32 = 368;
+const CAL_W: i32 = 304;
+const CAL_H: i32 = 316;
+
+pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let tb_class = w!("RustShellTaskbarV3Class");
+    let sm_class = w!("RustShellStartV3Class");
+    let cc_class = w!("RustShellControlCenterClass");
+    let cal_class = w!("RustShellCalendarClass");
+
+    unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW)?;
+        for (cls, proc_fn) in [
+            (tb_class, taskbar_proc as WNDPROC_FN),
+            (sm_class, start_proc as WNDPROC_FN),
+            (cc_class, cc_proc as WNDPROC_FN),
+            (cal_class, cal_proc as WNDPROC_FN),
+        ] {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(proc_fn),
+                hInstance: instance.into(),
+                hCursor: cursor,
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        }
+    }
+
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+
+    let mk_fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
+        let fmt = unsafe {
+            dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("ru-ru"),
+            )?
+        };
+        unsafe {
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetTextAlignment(align)?;
+        }
+        Ok(fmt)
+    };
+
+    // 1. Start Menu V2 Window
+    let apps = scan_start_menu_apps();
+    let filtered: Vec<usize> = (0..apps.len()).collect();
+    let username = std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string());
+    let sm_state = Box::new(StartMenuState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        factory: factory.clone(),
+        target: None,
+        loaded_theme: None,
+        icon_cache: HashMap::with_capacity(48),
+        apps,
+        filtered,
+        query: String::new(),
+        scroll_y: 0.0,
+        selected_idx: 0,
+        hover_hit: None,
+        pending_power: None,
+        username,
+        bold_fmt: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        small_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        center_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        tiny_fmt: mk_fmt(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        b_card: None,
+        b_pill: None,
+        b_soft: None,
+        b_border: None,
+        b_text: None,
+        b_muted: None,
+        b_accent: None,
+        b_ffront: None,
+        b_fback: None,
+        b_danger: None,
+        settings: settings.clone(),
+        hits: Vec::with_capacity(32),
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let sm_ptr = Box::into_raw(sm_state);
+    let start_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            sm_class,
+            w!("Rust Start Menu"),
+            WS_POPUP,
+            12,
+            100,
+            START_W,
+            START_H,
+            None,
+            None,
+            instance,
+            Some(sm_ptr as *const c_void),
+        )?
+    };
+    apply_popup_backdrop(start_hwnd, settings, true);
+
+    // 2. Control Center Flyout Window
+    let (vol, muted) = get_master_audio();
+    let cc_state = Box::new(ControlCenterState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        factory: factory.clone(),
+        target: None,
+        loaded_theme: None,
+        volume: vol,
+        muted,
+        dragging_vol: false,
+        hover_hit: None,
+        bold_fmt: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        center_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        right_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        b_card: None,
+        b_pill: None,
+        b_soft: None,
+        b_border: None,
+        b_text: None,
+        b_muted: None,
+        b_accent: None,
+        b_danger: None,
+        settings: settings.clone(),
+        hits: Vec::with_capacity(16),
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let cc_ptr = Box::into_raw(cc_state);
+    let cc_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cc_class,
+            w!("Rust Control Center"),
+            WS_POPUP,
+            100,
+            100,
+            CC_W,
+            CC_H,
+            None,
+            None,
+            instance,
+            Some(cc_ptr as *const c_void),
+        )?
+    };
+    apply_popup_backdrop(cc_hwnd, settings, true);
+
+    // 3. Calendar Flyout Window
+    let now = unsafe { GetLocalTime() };
+    let cal_state = Box::new(CalendarState {
+        hwnd: HWND::default(),
+        factory: factory.clone(),
+        target: None,
+        loaded_theme: None,
+        view_year: now.wYear as i32,
+        view_month: now.wMonth as u32,
+        big_clock_fmt: mk_fmt(26.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        bold_fmt: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        center_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        b_card: None,
+        b_pill: None,
+        b_soft: None,
+        b_border: None,
+        b_text: None,
+        b_muted: None,
+        b_accent: None,
+        settings: settings.clone(),
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let cal_ptr = Box::into_raw(cal_state);
+    let cal_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cal_class,
+            w!("Rust Calendar"),
+            WS_POPUP,
+            100,
+            100,
+            CAL_W,
+            CAL_H,
+            None,
+            None,
+            instance,
+            Some(cal_ptr as *const c_void),
+        )?
+    };
+    apply_popup_backdrop(cal_hwnd, settings, true);
+
+    // 4. Taskbar Window
+    let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar);
+    let state = Box::new(TaskbarState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        start_hwnd,
+        cc_hwnd,
+        cal_hwnd,
+        last_external_fg: main_hwnd,
+        factory,
+        target: None,
+        loaded_theme: None,
+        icon_cache: HashMap::with_capacity(32),
+        text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        tiny_center_fmt: mk_fmt(10.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        right_time_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        right_date_fmt: mk_fmt(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        b_dock: None,
+        b_pill: None,
+        b_border: None,
+        b_text: None,
+        b_muted: None,
+        b_soft: None,
+        b_hover: None,
+        b_accent: None,
+        b_ffront: None,
+        b_fback: None,
+        b_danger: None,
+        settings: settings.clone(),
+        groups: Vec::new(),
+        hits: Vec::new(),
+        hover_hit: None,
+        tray_rect_x: (0.0, 0.0),
+        vol_pct: (vol * 100.0).round() as u32,
+        vol_muted: muted,
+        lang_code: "RU",
+        width: w.max(1) as u32,
+        height: h.max(1) as u32,
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let state_ptr = Box::into_raw(state);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            tb_class,
+            w!("Rust Shell Taskbar"),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            instance,
+            Some(state_ptr as *const c_void),
+        )?
+    };
+
+    apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
+    unsafe {
+        refresh_windows(&mut *state_ptr);
+        let _ = SetTimer(hwnd, 1, 800, None);
+        if settings.taskbar_enabled {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    Ok(hwnd)
+}
+
+type WNDPROC_FN = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        state.settings = settings.clone();
+        state.loaded_theme = None;
+
+        if !state.start_hwnd.0.is_null() {
+            let sptr = GetWindowLongPtrW(state.start_hwnd, GWLP_USERDATA) as *mut StartMenuState;
+            if !sptr.is_null() {
+                (*sptr).settings = settings.clone();
+                (*sptr).loaded_theme = None;
+                apply_popup_backdrop(state.start_hwnd, settings, true);
+                let _ = InvalidateRect(state.start_hwnd, None, false);
+            }
+        }
+        if !state.cc_hwnd.0.is_null() {
+            let cptr = GetWindowLongPtrW(state.cc_hwnd, GWLP_USERDATA) as *mut ControlCenterState;
+            if !cptr.is_null() {
+                (*cptr).settings = settings.clone();
+                (*cptr).loaded_theme = None;
+                apply_popup_backdrop(state.cc_hwnd, settings, true);
+                let _ = InvalidateRect(state.cc_hwnd, None, false);
+            }
+        }
+        if !state.cal_hwnd.0.is_null() {
+            let kptr = GetWindowLongPtrW(state.cal_hwnd, GWLP_USERDATA) as *mut CalendarState;
+            if !kptr.is_null() {
+                (*kptr).settings = settings.clone();
+                (*kptr).loaded_theme = None;
+                apply_popup_backdrop(state.cal_hwnd, settings, true);
+                let _ = InvalidateRect(state.cal_hwnd, None, false);
+            }
+        }
+
+        let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar);
+        state.width = w.max(1) as u32;
+        state.height = h.max(1) as u32;
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        if let Some(ref target) = state.target {
+            let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
+        }
+        apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
+        let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn compute_taskbar_rect(style: TaskbarStyle, win_taskbar_hidden: bool) -> (i32, i32, i32, i32) {
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh };
+    if !win_taskbar_hidden {
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+    }
+    let base_bottom = if win_taskbar_hidden { sh } else { work.bottom };
+
+    match style {
+        TaskbarStyle::FullWidth => (0, base_bottom - 48, sw, 48),
+        TaskbarStyle::FloatingDock => {
+            let w = (sw - 260).clamp(620, 960);
+            let h = 48;
+            let x = (sw - w) / 2;
+            let y = base_bottom - h - 10;
+            (x, y, w, h)
+        }
+    }
+}
+
+fn apply_popup_backdrop(hwnd: HWND, settings: &AppSettings, rounded: bool) {
+    unsafe {
+        let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let corner: u32 = if rounded { 2 } else { 1 };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let val: u32 = settings.backdrop as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &val as *const _ as *const c_void, 4);
+    }
+}
+
+unsafe fn get_window_hicon(hwnd: HWND) -> isize {
+    let mut res: usize = 0;
+    let ok = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 30, Some(&mut res));
+    if ok.0 != 0 && res != 0 {
+        return res as isize;
+    }
+    let cls_icon = GetClassLongPtrW(hwnd, GCLP_HICON);
+    if cls_icon != 0 {
+        return cls_icon as isize;
+    }
+    let ok2 = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_SMALL2 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 30, Some(&mut res));
+    if ok2.0 != 0 && res != 0 {
+        return res as isize;
+    }
+    GetClassLongPtrW(hwnd, GCLP_HICONSM) as isize
+}
+
+unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
+    if hwnd == state.hwnd
+        || hwnd == state.start_hwnd
+        || hwnd == state.cc_hwnd
+        || hwnd == state.cal_hwnd
+        || !IsWindowVisible(hwnd).as_bool()
+    {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4);
+    if cloaked != 0 {
+        return false;
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !is_app {
+        return false;
+    }
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if !owner.0.is_null() && !is_app {
+            return false;
+        }
+    }
+    true
+}
+
+fn refresh_windows(state: &mut TaskbarState) {
+    state.groups.clear();
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null()
+        && fg != state.hwnd
+        && fg != state.start_hwnd
+        && fg != state.cc_hwnd
+        && fg != state.cal_hwnd
+    {
+        state.last_external_fg = fg;
+    }
+
+    unsafe {
+        let tid = GetWindowThreadProcessId(state.last_external_fg, None);
+        let hkl = GetKeyboardLayout(tid);
+        let lang_id = (hkl.0 as usize) & 0xFFFF;
+        state.lang_code = if lang_id == 0x0419 { "RU" } else { "EN" };
+    }
+
+    let (vol, muted) = get_master_audio();
+    state.vol_pct = (vol * 100.0).round() as u32;
+    state.vol_muted = muted;
+
+    struct EnumCtx<'a> {
+        state_ptr: *const TaskbarState,
+        groups: &'a mut Vec<TaskGroup>,
+        fg: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        let st = &*ctx.state_ptr;
+        if !is_real_taskbar_window(hwnd, st) {
+            return TRUE;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return TRUE;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title == "Program Manager" || title == "Windows Input Experience" {
+            return TRUE;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let is_self = hwnd == st.main_hwnd;
+        let is_active = hwnd == ctx.fg;
+        let hicon = if is_self { 0 } else { get_window_hicon(hwnd) };
+
+        if let Some(existing) = ctx.groups.iter_mut().find(|g| g.pid == pid && pid != 0) {
+            existing.count += 1;
+            if is_active {
+                existing.active = true;
+                existing.primary_hwnd = hwnd;
+                existing.title = title;
+            }
+            if existing.hicon == 0 && hicon != 0 {
+                existing.hicon = hicon;
+            }
+        } else {
+            ctx.groups.push(TaskGroup {
+                primary_hwnd: hwnd,
+                pid,
+                count: 1,
+                title,
+                active: is_active,
+                hicon,
+                is_self,
+            });
+        }
+        TRUE
+    }
+
+    let mut local_groups = Vec::with_capacity(16);
+    let mut ctx = EnumCtx {
+        state_ptr: state as *const TaskbarState,
+        groups: &mut local_groups,
+        fg,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    if !local_groups.iter().any(|g| g.is_self) && !state.main_hwnd.0.is_null() {
+        local_groups.insert(
+            0,
+            TaskGroup {
+                primary_hwnd: state.main_hwnd,
+                pid: 0,
+                count: 1,
+                title: "Rust Explorer".to_string(),
+                active: false,
+                hicon: 0,
+                is_self: true,
+            },
+        );
+    }
+    local_groups.sort_by_key(|g| if g.is_self { 0 } else { 1 });
+    state.groups = local_groups;
+}
+
+impl TaskbarState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+            self.icon_cache.clear();
+        }
+
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_dock = Some(mk(p.dock)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_hover = Some(mk(p.hover)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.b_ffront = Some(mk(p.folder_front)?);
+            self.b_fback = Some(mk(p.folder_back)?);
+            self.b_danger = Some(mk(p.danger)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(&self.utf16_buf, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.hits.clear();
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let w = self.width as f32;
+        let h = self.height as f32;
+
+        let b_dock = self.b_dock.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_hover = self.b_hover.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let b_ffront = self.b_ffront.as_ref().unwrap().clone();
+        let b_fback = self.b_fback.as_ref().unwrap().clone();
+        let b_danger = self.b_danger.as_ref().unwrap().clone();
+
+        let text_fmt = self.text_fmt.clone();
+        let small_fmt = self.small_fmt.clone();
+        let tiny_fmt = self.tiny_center_fmt.clone();
+        let time_fmt = self.right_time_fmt.clone();
+        let date_fmt = self.right_date_fmt.clone();
+
+        if self.icon_cache.len() > 64 {
+            self.icon_cache.clear();
+        }
+        let groups = self.groups.clone();
+        for g in &groups {
+            if !g.is_self && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
+                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, g.hicon) } {
+                    self.icon_cache.insert(g.hicon, bmp);
+                }
+            }
+        }
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_dock);
+            target.DrawLine(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D_POINT_2F { x: w, y: 0.5 }, &b_border, 1.0, None);
+        }
+
+        let start_w = if self.settings.taskbar_compact { 40.0 } else { 82.0 };
+        let item_w = if self.settings.taskbar_compact { 40.0 } else { 142.0 };
+        let max_apps_space = (w - 310.0 - start_w).max(80.0);
+        let visible_count = ((max_apps_space / (item_w + 6.0)).floor() as usize).min(groups.len());
+        let total_strip_w = start_w + 10.0 + (visible_count as f32) * (item_w + 6.0);
+
+        let mut x = if self.settings.taskbar_style == TaskbarStyle::FullWidth {
+            ((w - total_strip_w) * 0.5).max(14.0)
+        } else {
+            12.0
+        };
+
+        // 1. Start Button
+        let start_r = D2D_RECT_F { left: x, top: 5.0, right: x + start_w, bottom: h - 5.0 };
+        let start_vis = unsafe { IsWindowVisible(self.start_hwnd).as_bool() };
+        let start_idx = self.hits.len();
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: start_r, radiusX: 9.0, radiusY: 9.0 },
+                if start_vis || self.hover_hit == Some(start_idx) { &b_soft } else { &b_pill },
+            );
+            let gx = if self.settings.taskbar_compact { x + 12.0 } else { x + 11.0 };
+            let gy = h * 0.5 - 8.0;
+            for (dx, dy) in [(0.0, 0.0), (9.0, 0.0), (0.0, 9.0), (9.0, 9.0)] {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: gx + dx, top: gy + dy, right: gx + dx + 7.0, bottom: gy + dy + 7.0 },
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    &b_accent,
+                );
+            }
+        }
+        if !self.settings.taskbar_compact {
+            self.draw_str(&target, "Пуск", &small_fmt, D2D_RECT_F { left: x + 30.0, top: 5.0, right: x + start_w - 6.0, bottom: h - 5.0 }, &b_text);
+        }
+        self.hits.push(TaskHit { left: start_r.left, right: start_r.right, action: TaskAction::ToggleStart });
+        x += start_w + 10.0;
+
+        unsafe {
+            target.DrawLine(D2D_POINT_2F { x: x - 5.0, y: 12.0 }, D2D_POINT_2F { x: x - 5.0, y: h - 12.0 }, &b_border, 1.0, None);
+        }
+
+        // 2. App Icons
+        for g in groups.iter().take(visible_count) {
+            let hit_i = self.hits.len();
+            let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
+            unsafe {
+                if g.active {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_pill);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
+                } else if self.hover_hit == Some(hit_i) {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
+                }
+
+                let ix = if self.settings.taskbar_compact { x + (item_w - 22.0) * 0.5 } else { x + 10.0 };
+                let iy = (h - 22.0) * 0.5 - 1.0;
+
+                if g.is_self {
+                    draw_folder_icon(&target, ix, iy + 3.0, 1.1, &b_fback, &b_ffront);
+                } else if let Some(bmp) = self.icon_cache.get(&g.hicon) {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + 22.0, bottom: iy + 22.0 }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    draw_folder_icon(&target, ix, iy + 3.0, 1.05, &b_muted, &b_accent);
+                }
+
+                let ind_w = if g.active { 16.0 } else { 6.0 };
+                let ind_l = x + (item_w - ind_w) * 0.5;
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    if g.active { &b_accent } else { &b_muted },
+                );
+
+                if g.count > 1 {
+                    let bx0 = x + item_w - 15.0;
+                    let badge_r = D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 };
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 6.5, radiusY: 6.5 }, &b_accent);
+                }
+            }
+
+            if g.count > 1 {
+                let bx0 = x + item_w - 15.0;
+                let badge_txt = format!("{}", g.count.min(9));
+                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 }, &b_dock);
+            }
+
+            if !self.settings.taskbar_compact {
+                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: x + 38.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
+            }
+
+            self.hits.push(TaskHit { left: r.left, right: r.right, action: TaskAction::ActivateWindow(g.primary_hwnd) });
+            x += item_w + 6.0;
+        }
+
+        // 3. RIGHT SYSTEM AREA: RAM Pill + Language Switcher + Control Center Capsule (Wi-Fi + Audio%) + Clock/Calendar
+        let cal_vis = unsafe { IsWindowVisible(self.cal_hwnd).as_bool() };
+        let cc_vis = unsafe { IsWindowVisible(self.cc_hwnd).as_bool() };
+
+        // Clock & Date Button (opens Calendar)
+        let clk_r = D2D_RECT_F { left: w - 88.0, top: 5.0, right: w - 8.0, bottom: h - 5.0 };
+        let clk_idx = self.hits.len();
+        if cal_vis || self.hover_hit == Some(clk_idx) {
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: clk_r, radiusX: 8.0, radiusY: 8.0 }, if cal_vis { &b_soft } else { &b_hover });
+            }
+        }
+        let st = unsafe { GetLocalTime() };
+        let time_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
+        let date_str = format!("{:02}.{:02}.{:04}", st.wDay, st.wMonth, st.wYear);
+        self.draw_str(&target, &time_str, &time_fmt, D2D_RECT_F { left: clk_r.left, top: 6.0, right: clk_r.right - 6.0, bottom: 25.0 }, &b_text);
+        self.draw_str(&target, &date_str, &date_fmt, D2D_RECT_F { left: clk_r.left, top: 24.0, right: clk_r.right - 6.0, bottom: h - 6.0 }, &b_muted);
+        self.hits.push(TaskHit { left: clk_r.left, right: clk_r.right, action: TaskAction::ToggleCalendar });
+
+        // Control Center Capsule (Wi-Fi + Volume % — opens Control Center; mouse wheel adjusts volume!)
+        let tray_r = D2D_RECT_F { left: clk_r.left - 96.0, top: 7.0, right: clk_r.left - 6.0, bottom: h - 7.0 };
+        self.tray_rect_x = (tray_r.left, tray_r.right);
+        let cc_idx = self.hits.len();
+        let cy = h * 0.5;
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: tray_r, radiusX: 8.5, radiusY: 8.5 },
+                if cc_vis || self.hover_hit == Some(cc_idx) { &b_soft } else { &b_pill },
+            );
+        }
+        draw_wifi_icon(&target, tray_r.left + 16.0, cy, &b_text);
+        draw_speaker_icon(&target, tray_r.left + 38.0, cy, if self.vol_muted { &b_danger } else { &b_text });
+        let vol_lbl = if self.vol_muted { "Mute".to_string() } else { format!("{}%", self.vol_pct) };
+        self.draw_str(
+            &target,
+            &vol_lbl,
+            &small_fmt,
+            D2D_RECT_F { left: tray_r.left + 48.0, top: tray_r.top, right: tray_r.right - 4.0, bottom: tray_r.bottom },
+            if self.vol_muted { &b_danger } else { &b_muted },
+        );
+        self.hits.push(TaskHit { left: tray_r.left, right: tray_r.right, action: TaskAction::ToggleControlCenter });
+
+        // Language Switcher Button (RU / EN)
+        let lang_r = D2D_RECT_F { left: tray_r.left - 40.0, top: 7.0, right: tray_r.left - 6.0, bottom: h - 7.0 };
+        let lang_idx = self.hits.len();
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: lang_r, radiusX: 8.0, radiusY: 8.0 },
+                if self.hover_hit == Some(lang_idx) { &b_soft } else { &b_pill },
+            );
+        }
+        let lang = self.lang_code;
+        self.draw_str(&target, lang, &small_fmt, lang_r, &b_text);
+        self.hits.push(TaskHit { left: lang_r.left, right: lang_r.right, action: TaskAction::SwitchLanguage });
+
+        // Shell RAM Pill (opens Settings)
+        let ram_r = D2D_RECT_F { left: lang_r.left - 70.0, top: 7.0, right: lang_r.left - 6.0, bottom: h - 7.0 };
+        if ram_r.left > x + 6.0 {
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ram_r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
+            }
+            let ram_txt = format!("{:.0} MB", current_private_or_ws_mb());
+            self.draw_str(&target, &ram_txt, &small_fmt, ram_r, &b_accent);
+            self.hits.push(TaskHit { left: ram_r.left, right: ram_r.right, action: TaskAction::OpenSettings });
+        }
+
+        let hr = unsafe { target.EndDraw(None, None) };
+        if hr.is_err() {
+            self.target = None;
+            self.icon_cache.clear();
+        }
+        Ok(())
+    }
+}
+
+// ---------------- CONTROL CENTER RENDER ----------------
+
+impl ControlCenterState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: CC_W as u32, height: CC_H as u32 },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.b_danger = Some(mk(p.danger)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(&self.utf16_buf, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn slider_bounds() -> (f32, f32) {
+        (56.0, CC_W as f32 - 58.0)
+    }
+
+    fn set_vol_from_x(&mut self, x: f32) {
+        let (x0, x1) = Self::slider_bounds();
+        let ratio = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        self.volume = ratio;
+        self.muted = false;
+        set_master_volume(ratio);
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.hits.clear();
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let w = CC_W as f32;
+        let h = CC_H as f32;
+
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let b_danger = self.b_danger.as_ref().unwrap().clone();
+
+        let bold_fmt = self.bold_fmt.clone();
+        let small_fmt = self.small_fmt.clone();
+        let center_fmt = self.center_fmt.clone();
+        let right_fmt = self.right_fmt.clone();
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+        }
+
+        self.draw_str(&target, "Быстрые настройки", &bold_fmt, D2D_RECT_F { left: 16.0, top: 12.0, right: w - 16.0, bottom: 36.0 }, &b_text);
+
+        // Quick Action Tiles (2x4 Grid)
+        let tiles: [(&str, CcAction, bool); 8] = [
+            ("Wi-Fi сети", CcAction::OpenUri("ms-availablenetworks:"), true),
+            ("Bluetooth", CcAction::OpenUri("ms-settings:bluetooth"), true),
+            ("Ночной свет", CcAction::OpenUri("ms-settings:nightlight"), false),
+            ("Скриншот", CcAction::OpenUri("ms-screenclip:"), false),
+            ("Микшер звука", CcAction::OpenUri("ms-settings:sound"), false),
+            ("Статус сети", CcAction::OpenUri("ms-settings:network-status"), false),
+            ("Диспетчер задач", CcAction::OpenUri("taskmgr.exe"), false),
+            ("Сменить тему", CcAction::CycleTheme, true),
+        ];
+
+        let tw = (w - 40.0) * 0.5;
+        let th = 40.0;
+        for (i, (label, act, highlighted)) in tiles.into_iter().enumerate() {
+            let row = i / 2;
+            let col = i % 2;
+            let tx = 16.0 + (col as f32) * (tw + 8.0);
+            let ty = 46.0 + (row as f32) * (th + 8.0);
+            let r = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
+            let hit_i = self.hits.len();
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 },
+                    if self.hover_hit == Some(hit_i) || highlighted { &b_soft } else { &b_pill },
+                );
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 }, &b_border, 1.0, None);
+            }
+            self.draw_str(&target, label, &center_fmt, r, &b_text);
+            self.hits.push(CcHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
+        }
+
+        // Real Master Audio Volume Card
+        let vol_y = 246.0;
+        let vol_card = D2D_RECT_F { left: 16.0, top: vol_y, right: w - 16.0, bottom: vol_y + 52.0 };
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: vol_card, radiusX: 11.0, radiusY: 11.0 }, &b_pill);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: vol_card, radiusX: 11.0, radiusY: 11.0 }, &b_border, 1.0, None);
+        }
+
+        // Mute toggle icon button
+        let mute_r = D2D_RECT_F { left: 22.0, top: vol_y + 10.0, right: 50.0, bottom: vol_y + 42.0 };
+        draw_speaker_icon(&target, 36.0, vol_y + 26.0, if self.muted { &b_danger } else { &b_accent });
+        self.hits.push(CcHit { left: mute_r.left, top: mute_r.top, right: mute_r.right, bottom: mute_r.bottom, action: CcAction::ToggleMute });
+
+        // Slider Track & Thumb
+        let (sx0, sx1) = Self::slider_bounds();
+        let sy = vol_y + 26.0;
+        let cur_x = sx0 + (sx1 - sx0) * self.volume.clamp(0.0, 1.0);
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: sx0, top: sy - 3.0, right: sx1, bottom: sy + 3.0 }, radiusX: 3.0, radiusY: 3.0 },
+                &b_border,
+            );
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: sx0, top: sy - 3.0, right: cur_x, bottom: sy + 3.0 }, radiusX: 3.0, radiusY: 3.0 },
+                if self.muted { &b_danger } else { &b_accent },
+            );
+            target.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cur_x, y: sy }, radiusX: 7.0, radiusY: 7.0 },
+                &b_text,
+            );
+        }
+        self.hits.push(CcHit { left: sx0 - 6.0, top: vol_y + 6.0, right: sx1 + 6.0, bottom: vol_y + 46.0, action: CcAction::SetVolumeSlider });
+
+        let pct_txt = if self.muted { "Mute".to_string() } else { format!("{:.0}%", self.volume * 100.0) };
+        self.draw_str(&target, &pct_txt, &right_fmt, D2D_RECT_F { left: sx1 + 4.0, top: vol_y, right: w - 24.0, bottom: vol_y + 52.0 }, &b_text);
+
+        // System Memory Telemetry Footer
+        let (used_gb, total_gb, pct) = get_system_ram_info();
+        let mem_y = 308.0;
+        let mem_card = D2D_RECT_F { left: 16.0, top: mem_y, right: w - 16.0, bottom: h - 12.0 };
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mem_card, radiusX: 10.0, radiusY: 10.0 }, &b_pill);
+        }
+        let mem_str = format!("ОЗУ ПК: {:.1} / {:.1} ГБ ({}%)", used_gb, total_gb, pct);
+        self.draw_str(&target, &mem_str, &small_fmt, D2D_RECT_F { left: 26.0, top: mem_y + 4.0, right: w - 26.0, bottom: mem_y + 24.0 }, &b_muted);
+
+        let bar_l = 26.0;
+        let bar_r = w - 26.0;
+        let fill_r = bar_l + (bar_r - bar_l) * (pct as f32 / 100.0).clamp(0.02, 1.0);
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: bar_l, top: mem_y + 30.0, right: bar_r, bottom: mem_y + 36.0 }, radiusX: 3.0, radiusY: 3.0 }, &b_border);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: bar_l, top: mem_y + 30.0, right: fill_r, bottom: mem_y + 36.0 }, radiusX: 3.0, radiusY: 3.0 }, &b_accent);
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+// ---------------- CALENDAR FLYOUT RENDER ----------------
+
+impl CalendarState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: CAL_W as u32, height: CAL_H as u32 },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(&self.utf16_buf, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let w = CAL_W as f32;
+        let h = CAL_H as f32;
+
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+
+        let big_fmt = self.big_clock_fmt.clone();
+        let bold_fmt = self.bold_fmt.clone();
+        let small_fmt = self.small_fmt.clone();
+        let center_fmt = self.center_fmt.clone();
+
+        let now = unsafe { GetLocalTime() };
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+        }
+
+        let clock_txt = format!("{:02}:{:02}:{:02}", now.wHour, now.wMinute, now.wSecond);
+        self.draw_str(&target, &clock_txt, &big_fmt, D2D_RECT_F { left: 18.0, top: 10.0, right: w - 18.0, bottom: 44.0 }, &b_text);
+
+        let up_txt = get_uptime_string();
+        self.draw_str(&target, &up_txt, &small_fmt, D2D_RECT_F { left: 18.0, top: 44.0, right: w - 18.0, bottom: 64.0 }, &b_muted);
+
+        unsafe {
+            target.DrawLine(D2D_POINT_2F { x: 16.0, y: 70.0 }, D2D_POINT_2F { x: w - 16.0, y: 70.0 }, &b_border, 1.0, None);
+        }
+
+        // Month Bar (< Month Year >)
+        let m_title = format!("{} {}", month_name_ru(self.view_month), self.view_year);
+        self.draw_str(&target, &m_title, &bold_fmt, D2D_RECT_F { left: 18.0, top: 76.0, right: w - 80.0, bottom: 104.0 }, &b_text);
+
+        let prev_r = D2D_RECT_F { left: w - 72.0, top: 78.0, right: w - 46.0, bottom: 102.0 };
+        let next_r = D2D_RECT_F { left: w - 42.0, top: 78.0, right: w - 16.0, bottom: 102.0 };
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_r, radiusX: 6.0, radiusY: 6.0 }, &b_pill);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: next_r, radiusX: 6.0, radiusY: 6.0 }, &b_pill);
+        }
+        self.draw_str(&target, "‹", &center_fmt, prev_r, &b_text);
+        self.draw_str(&target, "›", &center_fmt, next_r, &b_text);
+
+        // Weekday headers
+        let cell_w = (w - 28.0) / 7.0;
+        for (i, wd) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
+            let cx = 14.0 + (i as f32) * cell_w;
+            self.draw_str(&target, wd, &center_fmt, D2D_RECT_F { left: cx, top: 108.0, right: cx + cell_w, bottom: 128.0 }, &b_muted);
+        }
+
+        let (first_wd, days_count) = calendar_month_layout(self.view_year, self.view_month);
+        let is_current_month = self.view_year == now.wYear as i32 && self.view_month == now.wMonth as u32;
+
+        for day in 1..=days_count {
+            let slot = first_wd + (day as usize - 1);
+            let row = slot / 7;
+            let col = slot % 7;
+            let cx = 14.0 + (col as f32) * cell_w;
+            let cy = 132.0 + (row as f32) * 29.0;
+            let r = D2D_RECT_F { left: cx + 2.0, top: cy + 1.0, right: cx + cell_w - 2.0, bottom: cy + 27.0 };
+
+            let is_today = is_current_month && day == now.wDay as u32;
+            if is_today {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_accent, 1.2, None);
+                }
+            }
+            let d_str = format!("{}", day);
+            self.draw_str(&target, &d_str, &center_fmt, r, if is_today { &b_accent } else { &b_text });
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+// ---------------- START MENU V2 RENDER ----------------
+
+impl StartMenuState {
+    fn apply_query(&mut self) {
+        self.filtered.clear();
+        if self.query.is_empty() {
+            self.filtered.extend(0..self.apps.len());
+        } else {
+            let q = self.query.to_lowercase();
+            for (i, a) in self.apps.iter().enumerate() {
+                if a.lower_name.contains(&q) {
+                    self.filtered.push(i);
+                }
+            }
+        }
+        self.scroll_y = 0.0;
+        self.selected_idx = 0;
+    }
+
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: START_W as u32, height: START_H as u32 },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+            self.icon_cache.clear();
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.b_ffront = Some(mk(p.folder_front)?);
+            self.b_fback = Some(mk(p.folder_back)?);
+            self.b_danger = Some(mk(p.danger)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(&self.utf16_buf, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.hits.clear();
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let w = START_W as f32;
+        let h = START_H as f32;
+
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let b_ffront = self.b_ffront.as_ref().unwrap().clone();
+        let b_fback = self.b_fback.as_ref().unwrap().clone();
+        let b_danger = self.b_danger.as_ref().unwrap().clone();
+
+        let bold_fmt = self.bold_fmt.clone();
+        let small_fmt = self.small_fmt.clone();
+        let center_fmt = self.center_fmt.clone();
+        let tiny_fmt = self.tiny_fmt.clone();
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+        }
+
+        // Top Search Input Bar
+        let sr = D2D_RECT_F { left: 16.0, top: 14.0, right: w - 16.0, bottom: 48.0 };
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 10.0, radiusY: 10.0 }, &b_pill);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 10.0, radiusY: 10.0 }, &b_accent, 1.1, None);
+        }
+        draw_search_icon(&target, 30.0, 31.0, &b_accent);
+        if self.query.is_empty() {
+            self.draw_str(&target, "Поиск установленных программ (начните печатать)...", &small_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_muted);
+        } else {
+            let q_caret = format!("{}|", self.query);
+            self.draw_str(&target, &q_caret, &bold_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_text);
+        }
+
+        // Two-Column Body: Left = Installed Programs, Right = Places & System
+        let body_top = 58.0;
+        let body_bot = h - 54.0;
+        let split_x = 272.0;
+
+        self.draw_str(&target, "ПРОГРАММЫ", &tiny_fmt, D2D_RECT_F { left: 18.0, top: body_top, right: split_x - 10.0, bottom: body_top + 18.0 }, &b_muted);
+        self.draw_str(&target, "МЕСТА И СИСТЕМА", &tiny_fmt, D2D_RECT_F { left: split_x + 12.0, top: body_top, right: w - 16.0, bottom: body_top + 18.0 }, &b_muted);
+
+        let list_top = body_top + 22.0;
+        let row_h = 34.0;
+
+        // Left scrollable installed apps
+        unsafe {
+            target.PushAxisAlignedClip(&D2D_RECT_F { left: 12.0, top: list_top, right: split_x - 6.0, bottom: body_bot }, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
+        let total = self.filtered.len();
+        let first = ((self.scroll_y / row_h).floor() as isize).max(0) as usize;
+        let vis_n = (((body_bot - list_top) / row_h).ceil() as usize) + 2;
+        let end = (first + vis_n).min(total);
+
+        if self.icon_cache.len() > 80 {
+            self.icon_cache.clear();
+        }
+
+        for fi in first..end {
+            let app_idx = self.filtered[fi];
+            if self.apps[app_idx].hicon == 0 {
+                self.apps[app_idx].hicon = resolve_shortcut_hicon(&self.apps[app_idx].path);
+            }
+            let hicon = self.apps[app_idx].hicon;
+            if hicon != 0 && !self.icon_cache.contains_key(&hicon) {
+                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
+                    self.icon_cache.insert(hicon, bmp);
+                }
+            }
+
+            let y = list_top + (fi as f32) * row_h - self.scroll_y;
+            let r = D2D_RECT_F { left: 14.0, top: y + 1.0, right: split_x - 10.0, bottom: y + row_h - 1.0 };
+            let hit_i = self.hits.len();
+            let is_sel = fi == self.selected_idx || self.hover_hit == Some(hit_i);
+
+            if is_sel {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
+                }
+            }
+
+            if let Some(bmp) = self.icon_cache.get(&hicon) {
+                unsafe {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: 22.0, top: y + 7.0, right: 42.0, bottom: y + 27.0 }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            } else {
+                draw_file_icon(&target, 24.0, y + 8.0, 0.9, &b_accent, &b_soft, &b_muted);
+            }
+
+            let app_name = self.apps[app_idx].name.clone();
+            let app_path = self.apps[app_idx].path.clone();
+            self.draw_str(&target, &app_name, &small_fmt, D2D_RECT_F { left: 50.0, top: y, right: r.right - 6.0, bottom: y + row_h }, &b_text);
+
+            if y + row_h > list_top && y < body_bot {
+                self.hits.push(StartHit {
+                    left: r.left,
+                    top: r.top.max(list_top),
+                    right: r.right,
+                    bottom: r.bottom.min(body_bot),
+                    action: StartAction::LaunchApp(app_path),
+                });
+            }
+        }
+
+        unsafe {
+            target.PopAxisAlignedClip();
+            target.DrawLine(D2D_POINT_2F { x: split_x, y: body_top + 4.0 }, D2D_POINT_2F { x: split_x, y: body_bot - 4.0 }, &b_border, 1.0, None);
+        }
+
+        // Right Column: Quick Places & System Tools
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
+        let places: [(&str, StartAction, bool); 8] = [
+            ("Домашняя папка", StartAction::OpenDir(home.clone()), true),
+            ("Рабочий стол", StartAction::OpenDir(home.join("Desktop")), true),
+            ("Документы", StartAction::OpenDir(home.join("Documents")), true),
+            ("Загрузки", StartAction::OpenDir(home.join("Downloads")), true),
+            ("PowerShell Терминал", StartAction::LaunchPowerShell, false),
+            ("Параметры Windows", StartAction::OpenUri("ms-settings:"), false),
+            ("Панель управления", StartAction::OpenUri("control.exe"), false),
+            ("Настройки Rust Shell", StartAction::OpenSettings, false),
+        ];
+
+        let mut py = list_top;
+        for (lbl, act, is_folder) in places {
+            let r = D2D_RECT_F { left: split_x + 10.0, top: py, right: w - 14.0, bottom: py + 32.0 };
+            let hit_i = self.hits.len();
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 },
+                    if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
+                );
+            }
+            if is_folder {
+                draw_folder_icon(&target, r.left + 8.0, py + 9.0, 0.78, &b_fback, &b_ffront);
+            } else {
+                draw_gear_icon(&target, r.left + 15.0, py + 16.0, &b_accent);
+            }
+            self.draw_str(&target, lbl, &small_fmt, D2D_RECT_F { left: r.left + 30.0, top: py, right: r.right - 6.0, bottom: py + 32.0 }, &b_text);
+            self.hits.push(StartHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
+            py += 36.0;
+        }
+
+        // Bottom Footer: User Profile + Power Controls + Rollback
+        unsafe {
+            target.DrawLine(D2D_POINT_2F { x: 14.0, y: body_bot + 4.0 }, D2D_POINT_2F { x: w - 14.0, y: body_bot + 4.0 }, &b_border, 1.0, None);
+        }
+        let fy0 = body_bot + 12.0;
+        let fy1 = h - 10.0;
+        let uname = self.username.clone();
+        self.draw_str(&target, &uname, &bold_fmt, D2D_RECT_F { left: 18.0, top: fy0, right: 135.0, bottom: fy1 }, &b_text);
+
+        let p_btns: [(&str, StartAction, bool, f32); 5] = [
+            ("Откат", StartAction::Rollback, false, 56.0),
+            ("Блок", StartAction::PowerLock, false, 52.0),
+            ("Сон", StartAction::PowerSleep, false, 48.0),
+            (if self.pending_power == Some(1) { "Точно?" } else { "Рестарт" }, StartAction::PowerRestart, self.pending_power == Some(1), 66.0),
+            (if self.pending_power == Some(2) { "Точно?" } else { "Выкл" }, StartAction::PowerShutdown, true, 56.0),
+        ];
+
+        let mut bx = w - 14.0;
+        for (lbl, act, is_danger, bw) in p_btns.into_iter().rev() {
+            let r = D2D_RECT_F { left: bx - bw, top: fy0, right: bx, bottom: fy1 };
+            let hit_i = self.hits.len();
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 },
+                    if is_danger {
+                        &b_danger
+                    } else if self.hover_hit == Some(hit_i) {
+                        &b_soft
+                    } else {
+                        &b_pill
+                    },
+                );
+            }
+            self.draw_str(&target, lbl, &center_fmt, r, &b_text);
+            self.hits.push(StartHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
+            bx -= bw + 6.0;
+        }
+
+        let hr = unsafe { target.EndDraw(None, None) };
+        if hr.is_err() {
+            self.target = None;
+            self.icon_cache.clear();
+        }
+        Ok(())
+    }
+}
+
+// ---------------- WINDOW PROCS ----------------
+
+unsafe fn hide_all_flyouts(state: &TaskbarState) {
+    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd] {
+        if !h.0.is_null() {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut TaskbarState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TaskbarState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            refresh_windows(state);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let mut h_idx = None;
+            for (i, hit) in state.hits.iter().enumerate() {
+                if x >= hit.left && x <= hit.right {
+                    h_idx = Some(i);
+                    break;
+                }
+            }
+            if h_idx != state.hover_hit {
+                state.hover_hit = h_idx;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // Scroll wheel over tray capsule adjusts real Windows master volume by ±5%!
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut tb_rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut tb_rect);
+            let rel_x = (pt.x - tb_rect.left) as f32;
+            if rel_x >= state.tray_rect_x.0 - 10.0 && rel_x <= state.tray_rect_x.1 + 10.0 {
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                let step = if delta > 0.0 { 0.05 } else { -0.05 };
+                let (v, m) = adjust_master_volume(step);
+                state.vol_pct = (v * 100.0).round() as u32;
+                state.vol_muted = m;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            // Middle-click on an app icon closes that window cleanly
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right {
+                    if let TaskAction::ActivateWindow(target) = hit.action {
+                        if target != state.main_hwnd {
+                            let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    break;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = state.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let mut chosen = None;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right {
+                    chosen = Some((hit.left, hit.right, hit.action.clone()));
+                    break;
+                }
+            }
+            if let Some((btn_left, btn_right, act)) = chosen {
+                let mut tb_rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut tb_rect);
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+
+                match act {
+                    TaskAction::ToggleStart => {
+                        let was_vis = IsWindowVisible(state.start_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis && !state.start_hwnd.0.is_null() {
+                            let sptr = GetWindowLongPtrW(state.start_hwnd, GWLP_USERDATA) as *mut StartMenuState;
+                            if !sptr.is_null() {
+                                (*sptr).query.clear();
+                                (*sptr).apply_query();
+                                (*sptr).pending_power = None;
+                            }
+                            let sx = (tb_rect.left + btn_left as i32).clamp(10, sw - START_W - 10);
+                            let sy = (tb_rect.top - START_H - 10).max(10);
+                            let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, START_W, START_H, SWP_SHOWWINDOW);
+                            let _ = SetForegroundWindow(state.start_hwnd);
+                            let _ = InvalidateRect(state.start_hwnd, None, false);
+                        }
+                    }
+                    TaskAction::ToggleControlCenter => {
+                        let was_vis = IsWindowVisible(state.cc_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis && !state.cc_hwnd.0.is_null() {
+                            let cptr = GetWindowLongPtrW(state.cc_hwnd, GWLP_USERDATA) as *mut ControlCenterState;
+                            if !cptr.is_null() {
+                                let (v, m) = get_master_audio();
+                                (*cptr).volume = v;
+                                (*cptr).muted = m;
+                            }
+                            let cx = (tb_rect.left + btn_right as i32 - CC_W).clamp(10, sw - CC_W - 10);
+                            let cy = (tb_rect.top - CC_H - 10).max(10);
+                            let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, CC_W, CC_H, SWP_SHOWWINDOW);
+                            let _ = SetForegroundWindow(state.cc_hwnd);
+                            let _ = InvalidateRect(state.cc_hwnd, None, false);
+                        }
+                    }
+                    TaskAction::ToggleCalendar => {
+                        let was_vis = IsWindowVisible(state.cal_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis && !state.cal_hwnd.0.is_null() {
+                            let cx = (tb_rect.right - CAL_W - 8).clamp(10, sw - CAL_W - 10);
+                            let cy = (tb_rect.top - CAL_H - 10).max(10);
+                            let _ = SetWindowPos(state.cal_hwnd, HWND_TOPMOST, cx, cy, CAL_W, CAL_H, SWP_SHOWWINDOW);
+                            let _ = SetForegroundWindow(state.cal_hwnd);
+                            let _ = SetTimer(state.cal_hwnd, 2, 1000, None);
+                            let _ = InvalidateRect(state.cal_hwnd, None, false);
+                        }
+                    }
+                    TaskAction::SwitchLanguage => {
+                        cycle_keyboard_layout(state.last_external_fg);
+                    }
+                    TaskAction::ActivateWindow(target) => {
+                        hide_all_flyouts(state);
+                        let fg = GetForegroundWindow();
+                        if !IsWindowVisible(target).as_bool() {
+                            let _ = ShowWindow(target, SW_SHOW);
+                            let _ = SetForegroundWindow(target);
+                        } else if target == fg && !IsIconic(target).as_bool() {
+                            if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                                let _ = ShowWindow(target, SW_HIDE);
+                            } else {
+                                let _ = ShowWindow(target, SW_MINIMIZE);
+                            }
+                        } else {
+                            if IsIconic(target).as_bool() {
+                                let _ = ShowWindow(target, SW_RESTORE);
+                            }
+                            let _ = SetForegroundWindow(target);
+                        }
+                        refresh_windows(state);
+                    }
+                    TaskAction::OpenSettings => {
+                        hide_all_flyouts(state);
+                        toggle_settings_from_taskbar(state.main_hwnd);
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd] {
+                if !h.0.is_null() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut ControlCenterState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlCenterState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                state.dragging_vol = false;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            let (v, m) = adjust_master_volume(if delta > 0.0 { 0.05 } else { -0.05 });
+            state.volume = v;
+            state.muted = m;
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if state.dragging_vol {
+                state.set_vol_from_x(x);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            let mut h_idx = None;
+            for (i, hit) in state.hits.iter().enumerate() {
+                if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
+                    h_idx = Some(i);
+                    break;
+                }
+            }
+            if h_idx != state.hover_hit {
+                state.hover_hit = h_idx;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            state.dragging_vol = false;
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut act = None;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
+                    act = Some(hit.action.clone());
+                    break;
+                }
+            }
+            if let Some(a) = act {
+                match a {
+                    CcAction::ToggleMute => {
+                        state.muted = toggle_master_mute();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    CcAction::SetVolumeSlider => {
+                        state.dragging_vol = true;
+                        state.set_vol_from_x(x);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    CcAction::OpenUri(uri) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        open_shell_target(uri);
+                    }
+                    CcAction::CycleTheme => {
+                        cycle_theme_from_taskbar(state.main_hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = state.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn cal_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut CalendarState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CalendarState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let _ = KillTimer(hwnd, 2);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let w = CAL_W as f32;
+            if (76.0..=104.0).contains(&y) {
+                if x >= w - 72.0 && x <= w - 46.0 {
+                    if state.view_month == 1 {
+                        state.view_month = 12;
+                        state.view_year -= 1;
+                    } else {
+                        state.view_month -= 1;
+                    }
+                } else if x >= w - 42.0 && x <= w - 16.0 {
+                    if state.view_month == 12 {
+                        state.view_month = 1;
+                        state.view_year += 1;
+                    } else {
+                        state.view_month += 1;
+                    }
+                } else {
+                    let now = GetLocalTime();
+                    state.view_year = now.wYear as i32;
+                    state.view_month = now.wMonth as u32;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = state.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut StartMenuState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StartMenuState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                state.pending_power = None;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            let list_h = (START_H as f32) - 134.0;
+            let max_s = ((state.filtered.len() as f32) * 34.0 - list_h).max(0.0);
+            state.scroll_y = (state.scroll_y - (delta / 120.0) * 68.0).clamp(0.0, max_s);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch_code = wparam.0 as u32;
+            if ch_code == 8 {
+                state.query.pop();
+                state.apply_query();
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if ch_code >= 32 {
+                if let Some(ch) = char::from_u32(ch_code) {
+                    if !ch.is_control() {
+                        state.query.push(ch);
+                        state.apply_query();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if vk == VK_DOWN.0 && !state.filtered.is_empty() {
+                state.selected_idx = (state.selected_idx + 1).min(state.filtered.len() - 1);
+                let item_bot = (state.selected_idx as f32 + 1.0) * 34.0;
+                let list_h = (START_H as f32) - 134.0;
+                if item_bot > state.scroll_y + list_h {
+                    state.scroll_y = item_bot - list_h;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if vk == VK_UP.0 && !state.filtered.is_empty() {
+                state.selected_idx = state.selected_idx.saturating_sub(1);
+                let item_top = (state.selected_idx as f32) * 34.0;
+                if item_top < state.scroll_y {
+                    state.scroll_y = item_top;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if vk == VK_RETURN.0 && !state.filtered.is_empty() {
+                let app_idx = state.filtered[state.selected_idx];
+                let path = state.apps[app_idx].path.clone();
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                open_shell_target(&path.to_string_lossy());
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut h = None;
+            for (i, hit) in state.hits.iter().enumerate() {
+                if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
+                    h = Some(i);
+                    break;
+                }
+            }
+            if h != state.hover_hit {
+                state.hover_hit = h;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut act = None;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right && y >= hit.top && y <= hit.bottom {
+                    act = Some(hit.action.clone());
+                    break;
+                }
+            }
+            if let Some(a) = act {
+                match a {
+                    StartAction::PowerRestart => {
+                        if state.pending_power == Some(1) {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            restart_pc();
+                        } else {
+                            state.pending_power = Some(1);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    StartAction::PowerShutdown => {
+                        if state.pending_power == Some(2) {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            shutdown_pc();
+                        } else {
+                            state.pending_power = Some(2);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+
+                state.pending_power = None;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                match a {
+                    StartAction::LaunchApp(p) => open_shell_target(&p.to_string_lossy()),
+                    StartAction::OpenDir(p) => navigate_from_taskbar(state.main_hwnd, p),
+                    StartAction::OpenUri(u) => open_shell_target(u),
+                    StartAction::LaunchPowerShell => {
+                        let _ = std::process::Command::new("powershell.exe").spawn();
+                    }
+                    StartAction::OpenSettings => toggle_settings_from_taskbar(state.main_hwnd),
+                    StartAction::PowerLock => lock_pc(),
+                    StartAction::PowerSleep => sleep_pc(),
+                    StartAction::Rollback => trigger_rollback_from_taskbar(state.main_hwnd),
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = state.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

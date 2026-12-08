@@ -1,0 +1,279 @@
+use std::path::{Path, PathBuf};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::{
+    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
+};
+
+#[derive(Clone)]
+pub struct StartAppEntry {
+    pub name: String,
+    pub lower_name: String,
+    pub path: PathBuf,
+    pub hicon: isize,
+}
+
+unsafe fn with_audio_endpoint<F, R>(f: F) -> Option<R>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Result<R>,
+{
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+    f(&volume).ok()
+}
+
+/// Returns `(volume_0_to_1, is_muted)`.
+pub fn get_master_audio() -> (f32, bool) {
+    unsafe {
+        with_audio_endpoint(|v| {
+            let level = v.GetMasterVolumeLevelScalar()?;
+            let muted = v.GetMute()?.as_bool();
+            Ok((level.clamp(0.0, 1.0), muted))
+        })
+        .unwrap_or((0.5, false))
+    }
+}
+
+pub fn set_master_volume(level: f32) {
+    let clamped = level.clamp(0.0, 1.0);
+    unsafe {
+        let _ = with_audio_endpoint(|v| {
+            v.SetMasterVolumeLevelScalar(clamped, std::ptr::null())?;
+            if clamped > 0.01 && v.GetMute()?.as_bool() {
+                let _ = v.SetMute(FALSE, std::ptr::null());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn adjust_master_volume(delta: f32) -> (f32, bool) {
+    let (cur, _) = get_master_audio();
+    let next = (cur + delta).clamp(0.0, 1.0);
+    set_master_volume(next);
+    get_master_audio()
+}
+
+pub fn toggle_master_mute() -> bool {
+    unsafe {
+        with_audio_endpoint(|v| {
+            let cur = v.GetMute()?.as_bool();
+            v.SetMute(if cur { FALSE } else { TRUE }, std::ptr::null())?;
+            Ok(!cur)
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Returns `(used_gb, total_gb, percent)`.
+pub fn get_system_ram_info() -> (f64, f64, u32) {
+    let mut ms = MEMORYSTATUSEX::default();
+    ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
+    if ok.is_ok() && ms.ullTotalPhys > 0 {
+        let total = ms.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+        let avail = ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+        let used = (total - avail).max(0.0);
+        (used, total, ms.dwMemoryLoad)
+    } else {
+        (0.0, 0.0, 0)
+    }
+}
+
+pub fn get_uptime_string() -> String {
+    let ms = unsafe { GetTickCount64() };
+    let total_mins = ms / 60_000;
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("Аптайм: {}д {}ч {}м", days, hours, mins)
+    } else {
+        format!("Аптайм: {}ч {}м", hours, mins)
+    }
+}
+
+pub fn cycle_keyboard_layout(target_hwnd: HWND) {
+    unsafe {
+        // INPUTLANGCHANGE_FORWARD = 0x0002
+        let _ = PostMessageW(
+            target_hwnd,
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0x0002),
+            LPARAM(0),
+        );
+    }
+}
+
+pub fn open_shell_target(uri_or_exe: &str) {
+    let wide: Vec<u16> = uri_or_exe.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn lock_pc() {
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+pub fn sleep_pc() {
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+        .spawn();
+}
+
+pub fn restart_pc() {
+    let _ = std::process::Command::new("shutdown.exe")
+        .args(["/r", "/t", "3"])
+        .spawn();
+}
+
+pub fn shutdown_pc() {
+    let _ = std::process::Command::new("shutdown.exe")
+        .args(["/s", "/t", "3"])
+        .spawn();
+}
+
+/// Scans Windows Start Menu folders for installed application shortcuts (.lnk).
+pub fn scan_start_menu_apps() -> Vec<StartAppEntry> {
+    let mut apps = Vec::with_capacity(96);
+    let mut roots = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
+    }
+
+    for root in roots {
+        collect_shortcuts(&root, 0, &mut apps);
+    }
+
+    apps.sort_by(|a, b| a.lower_name.cmp(&b.lower_name));
+    apps.dedup_by(|a, b| a.lower_name == b.lower_name);
+    apps
+}
+
+fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<StartAppEntry>) {
+    if depth > 3 || out.len() >= 220 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in rd.flatten() {
+        let path = item.path();
+        if path.is_dir() {
+            collect_shortcuts(&path, depth + 1, out);
+        } else if let Some(ext) = path.extension() {
+            if ext.eq_ignore_ascii_case("lnk") {
+                if let Some(stem) = path.file_stem() {
+                    let name = stem.to_string_lossy().into_owned();
+                    let lower = name.to_lowercase();
+                    if lower.contains("uninstall")
+                        || lower.contains("удалить")
+                        || lower.contains("деинсталл")
+                        || lower.contains("readme")
+                        || lower.contains("help")
+                    {
+                        continue;
+                    }
+                    out.push(StartAppEntry {
+                        name,
+                        lower_name: lower,
+                        path,
+                        hicon: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_shortcut_hicon(path: &Path) -> isize {
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if res != 0 && !sfi.hIcon.0.is_null() {
+        sfi.hIcon.0 as isize
+    } else {
+        0
+    }
+}
+
+/// Computes `(first_weekday_mon0..=6, days_in_month)` for a given `(year, month 1..=12)`.
+pub fn calendar_month_layout(year: i32, month: u32) -> (usize, u32) {
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 30,
+    };
+
+    // Sakamoto's weekday algorithm for day 1 of month (0 = Sunday .. 6 = Saturday)
+    let t = [0i32, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = year;
+    if month < 3 {
+        y -= 1;
+    }
+    let m_idx = (month.clamp(1, 12) - 1) as usize;
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + t[m_idx] + 1).rem_euclid(7) as usize;
+    // Convert Sunday=0..Saturday=6 into Monday=0..Sunday=6
+    let mon0 = if sun0 == 0 { 6 } else { sun0 - 1 };
+    (mon0, days_in_month)
+}
+
+pub fn month_name_ru(month: u32) -> &'static str {
+    match month {
+        1 => "Январь",
+        2 => "Февраль",
+        3 => "Март",
+        4 => "Апрель",
+        5 => "Май",
+        6 => "Июнь",
+        7 => "Июль",
+        8 => "Август",
+        9 => "Сентябрь",
+        10 => "Октябрь",
+        11 => "Ноябрь",
+        12 => "Декабрь",
+        _ => "",
+    }
+}

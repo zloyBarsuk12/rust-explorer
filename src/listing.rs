@@ -1,0 +1,284 @@
+use std::fmt::Write;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+
+#[derive(Clone, Copy, Debug)]
+pub struct FileEntry {
+    pub name_offset: u32,
+    pub name_len: u32,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified_secs: u64,
+}
+
+#[derive(Clone)]
+pub struct DriveInfo {
+    pub label: String,
+    pub stats: String,
+    pub path: PathBuf,
+    pub used_ratio: f32,
+}
+
+#[derive(Clone)]
+pub struct FavoriteItem {
+    pub label: &'static str,
+    pub path: PathBuf,
+}
+
+pub struct DirListing {
+    pub current_path: PathBuf,
+    names_arena: String,
+    pub entries: Vec<FileEntry>,
+}
+
+impl DirListing {
+    pub fn new_empty(path: PathBuf) -> Self {
+        Self {
+            current_path: path,
+            names_arena: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn load_dir(path: &Path) -> Self {
+        let mut listing = Self::new_empty(path.to_path_buf());
+        let Ok(read_dir) = std::fs::read_dir(path) else {
+            return listing;
+        };
+
+        listing.entries.reserve(128);
+        listing.names_arena.reserve(2048);
+
+        for item in read_dir.flatten() {
+            let file_name = item.file_name();
+            let name_str = file_name.to_string_lossy();
+            let meta = item.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = if is_dir {
+                0
+            } else {
+                meta.as_ref().map(|m| m.len()).unwrap_or(0)
+            };
+            let modified_secs = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            listing.push_entry(&name_str, size, is_dir, modified_secs);
+        }
+
+        listing.sort_default();
+        listing
+    }
+
+    pub fn load_benchmark(count: usize) -> Self {
+        let mut listing = Self::new_empty(PathBuf::from("benchmark://50k-virtual-entries"));
+        listing.entries.reserve(count);
+        listing.names_arena.reserve(count * 24);
+
+        let mut tmp = String::with_capacity(32);
+        for i in 0..count {
+            tmp.clear();
+            let is_dir = i % 7 == 0;
+            if is_dir {
+                let _ = write!(tmp, "folder_{:05}", i);
+            } else {
+                let _ = write!(tmp, "module_{:05}.rs", i);
+            }
+            let size = if is_dir { 0 } else { ((i as u64) * 137) % 10_485_760 };
+            listing.push_entry(&tmp, size, is_dir, 1_733_600_000 + (i as u64) * 60);
+        }
+        listing
+    }
+
+    fn push_entry(&mut self, name: &str, size: u64, is_dir: bool, modified_secs: u64) {
+        let offset = self.names_arena.len() as u32;
+        self.names_arena.push_str(name);
+        let len = (self.names_arena.len() as u32) - offset;
+        self.entries.push(FileEntry {
+            name_offset: offset,
+            name_len: len,
+            size,
+            is_dir,
+            modified_secs,
+        });
+    }
+
+    pub fn name_of(&self, entry: &FileEntry) -> &str {
+        let start = entry.name_offset as usize;
+        let end = start + entry.name_len as usize;
+        &self.names_arena[start..end]
+    }
+
+    pub fn arena_bytes(&self) -> usize {
+        self.names_arena.capacity() + self.entries.capacity() * std::mem::size_of::<FileEntry>()
+    }
+
+    fn sort_default(&mut self) {
+        let arena = &self.names_arena;
+        self.entries.sort_unstable_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let na = &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
+                let nb = &arena[b.name_offset as usize..(b.name_offset + b.name_len) as usize];
+                na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+            })
+        });
+    }
+}
+
+pub fn scan_drives() -> Vec<DriveInfo> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if (mask & (1 << i)) != 0 {
+            let letter = (b'A' + i as u8) as char;
+            let root_str = format!("{}:\\", letter);
+            let wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut free_avail),
+                    Some(&mut total),
+                    Some(&mut total_free),
+                )
+            };
+            if ok.is_ok() && total > 0 {
+                let used = total.saturating_sub(total_free);
+                let total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
+                let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
+                out.push(DriveInfo {
+                    label: format!("Диск ({}:)", letter),
+                    stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
+                    path: PathBuf::from(root_str),
+                    used_ratio: ratio,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn default_favorites() -> Vec<FavoriteItem> {
+    let mut favs = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        favs.push(FavoriteItem { label: "Профиль", path: home.clone() });
+        let candidates = [
+            ("Рабочий стол", "Desktop"),
+            ("Документы", "Documents"),
+            ("Загрузки", "Downloads"),
+            ("Изображения", "Pictures"),
+            ("Музыка", "Music"),
+        ];
+        for (lbl, sub) in candidates {
+            let p = home.join(sub);
+            if p.exists() {
+                favs.push(FavoriteItem { label: lbl, path: p });
+            }
+        }
+    }
+    favs
+}
+
+pub fn load_quick_preview(path: &Path, is_dir: bool, size: u64) -> String {
+    if is_dir {
+        match std::fs::read_dir(path) {
+            Ok(rd) => {
+                let mut dirs = 0usize;
+                let mut files = 0usize;
+                for item in rd.take(500).flatten() {
+                    if item.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        dirs += 1;
+                    } else {
+                        files += 1;
+                    }
+                }
+                return format!("Папок: {}\nФайлов: {}\n\nДвойной клик или Enter для открытия.", dirs, files);
+            }
+            Err(_) => return "Папка недоступна или нет прав чтения.".to_string(),
+        }
+    }
+
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_text = matches!(
+        ext.as_str(),
+        "rs" | "toml" | "txt" | "md" | "json" | "ini" | "cfg" | "yaml" | "yml"
+            | "log" | "bat" | "cmd" | "ps1" | "py" | "js" | "ts" | "html" | "css" | "xml" | "csv" | "gitignore"
+    );
+
+    if is_text && size <= 5 * 1024 * 1024 {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let mut buf = [0u8; 380];
+            if let Ok(n) = f.read(&mut buf) {
+                let s = String::from_utf8_lossy(&buf[..n]);
+                let cleaned: String = s.lines().take(9).collect::<Vec<_>>().join("\n");
+                if !cleaned.trim().is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+    }
+
+    if ext.is_empty() {
+        "Бинарный или системный файл".to_string()
+    } else {
+        format!("Тип файла: .{}\nБыстрый предпросмотр без запуска внешних программ.", ext.to_uppercase())
+    }
+}
+
+pub fn format_size(bytes: u64, is_dir: bool, buf: &mut String) {
+    buf.clear();
+    if is_dir {
+        buf.push_str("Папка");
+        return;
+    }
+    if bytes < 1024 {
+        let _ = write!(buf, "{} B", bytes);
+    } else if bytes < 1024 * 1024 {
+        let _ = write!(buf, "{:.1} KB", bytes as f64 / 1024.0);
+    } else if bytes < 1024 * 1024 * 1024 {
+        let _ = write!(buf, "{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+    } else {
+        let _ = write!(buf, "{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    }
+}
+
+pub fn format_date(unix_secs: u64, buf: &mut String) {
+    buf.clear();
+    if unix_secs == 0 {
+        buf.push_str("—");
+        return;
+    }
+    // Simple civil date conversion from Unix timestamp (UTC+3 / local approx)
+    let secs = unix_secs + 3 * 3600;
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+
+    // Howard Hinnant's civil_from_days algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let _ = write!(buf, "{:02}.{:02}.{:04} {:02}:{:02}", d, m, year, hour, min);
+}

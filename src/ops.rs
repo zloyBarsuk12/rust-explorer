@@ -1,0 +1,402 @@
+use std::ffi::c_void;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{
+    DragQueryFileW, SHFileOperationW, ShellExecuteExW, ShellExecuteW, DROPFILES, FO_DELETE,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, HDROP, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    SHFILEOPSTRUCTW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// Copies UTF-8 string into Windows Clipboard as CF_UNICODETEXT.
+pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem);
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0));
+        }
+        let _ = CloseClipboard();
+        true
+    }
+}
+
+/// Copies or cuts a file/folder path into Windows Clipboard using CF_HDROP + Preferred DropEffect.
+pub fn clipboard_copy_file(hwnd: HWND, path: &Path, is_cut: bool) -> bool {
+    let path_str = path.to_string_lossy();
+    // Double-null terminated UTF-16 list
+    let mut wide: Vec<u16> = path_str.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let dropfiles_size = std::mem::size_of::<DROPFILES>();
+    let total_bytes = dropfiles_size + wide.len() * 2;
+
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if !ptr.is_null() {
+            let df = ptr as *mut DROPFILES;
+            (*df).pFiles = dropfiles_size as u32;
+            (*df).fWide = TRUE;
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr() as *const u8,
+                ptr.add(dropfiles_size),
+                wide.len() * 2,
+            );
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0));
+        }
+
+        // Preferred DropEffect: 1 = DROPEFFECT_COPY, 2 = DROPEFFECT_MOVE
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 {
+            if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
+                let eptr = GlobalLock(heff) as *mut u32;
+                if !eptr.is_null() {
+                    *eptr = if is_cut { 2 } else { 1 };
+                    let _ = GlobalUnlock(heff);
+                    let _ = SetClipboardData(fmt, HANDLE(heff.0));
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+        true
+    }
+}
+
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
+/// Pastes files from Windows CF_HDROP clipboard into `dest_dir`. Returns count of pasted items.
+pub fn clipboard_paste_files(hwnd: HWND, dest_dir: &Path) -> Result<usize> {
+    let mut paths = Vec::new();
+    let mut is_move = false;
+
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return Ok(0);
+        }
+
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt != 0 {
+            if let Ok(h) = GetClipboardData(fmt) {
+                let p = GlobalLock(HGLOBAL(h.0)) as *const u32;
+                if !p.is_null() {
+                    let effect = *p;
+                    is_move = (effect & 2) != 0 && (effect & 1) == 0;
+                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                }
+            }
+        }
+
+        if let Ok(hdrop_handle) = GetClipboardData(CF_HDROP.0 as u32) {
+            let hdrop = HDROP(hdrop_handle.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if let Some(pos) = buf.iter().position(|&c| c == 0) {
+                        buf.truncate(pos);
+                    }
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
+                }
+            }
+        }
+
+        if is_move {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+    }
+
+    let mut done = 0usize;
+    for src in paths {
+        let Some(fname) = src.file_name() else { continue };
+        let mut dst = dest_dir.join(fname);
+        if dst == src || dst.exists() {
+            dst = unique_dest_path(dest_dir, &src);
+        }
+        if is_move && src != dst {
+            if std::fs::rename(&src, &dst).is_ok() {
+                done += 1;
+                continue;
+            }
+        }
+        if copy_path_recursive(&src, &dst).is_ok() {
+            if is_move {
+                let _ = if src.is_dir() {
+                    std::fs::remove_dir_all(&src)
+                } else {
+                    std::fs::remove_file(&src)
+                };
+            }
+            done += 1;
+        }
+    }
+    Ok(done)
+}
+
+pub fn duplicate_entry(src: &Path) -> std::io::Result<PathBuf> {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let dst = unique_dest_path(parent, src);
+    copy_path_recursive(src, &dst)?;
+    Ok(dst)
+}
+
+fn unique_dest_path(dest_dir: &Path, src: &Path) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    let ext = src
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    for i in 1..1000 {
+        let candidate = if i == 1 {
+            dest_dir.join(format!("{} - копия{}", stem, ext))
+        } else {
+            dest_dir.join(format!("{} - копия ({}){}", stem, i, ext))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!("{}_copy{}", stem, ext))
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let child_dst = dst.join(entry.file_name());
+            copy_path_recursive(&entry.path(), &child_dst)?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+/// Sends file/folder to Windows Recycle Bin (or deletes permanently if `permanent == true`).
+pub fn trash_or_delete(hwnd: HWND, path: &Path, permanent: bool) -> bool {
+    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    wide.push(0); // double-null required by SHFileOperationW
+
+    let flags = if permanent {
+        FOF_NOCONFIRMATION.0 as u16
+    } else {
+        (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0) as u16
+    };
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: flags,
+        fAnyOperationsAborted: FALSE,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    let res = unsafe { SHFileOperationW(&mut op) };
+    res == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
+/// Opens native Windows Properties dialog for a file or folder.
+pub fn show_windows_properties(hwnd: HWND, path: &Path) {
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpVerb: w!("properties"),
+        lpFile: PCWSTR(wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0 as i32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = ShellExecuteExW(&mut sei);
+    }
+}
+
+/// Opens Windows Terminal or PowerShell in the specified directory.
+pub fn open_terminal_at(dir: &Path) {
+    let target_dir = if dir.is_dir() {
+        dir
+    } else {
+        dir.parent().unwrap_or(dir)
+    };
+    // Try Windows Terminal `wt.exe -d <dir>` first, fall back to PowerShell
+    if std::process::Command::new("wt.exe")
+        .arg("-d")
+        .arg(target_dir)
+        .spawn()
+        .is_err()
+    {
+        let _ = std::process::Command::new("powershell.exe")
+            .current_dir(target_dir)
+            .spawn();
+    }
+}
+
+/// Opens file in Notepad.
+pub fn open_in_notepad(path: &Path) {
+    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+}
+
+/// Opens standard Windows Explorer highlighting the target path.
+pub fn reveal_in_win_explorer(path: &Path) {
+    let arg = format!("/select,\"{}\"", path.to_string_lossy());
+    let wide_arg: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(wide_arg.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Compact dependency-free SHA-256 implementation for quick file hashing (up to first 256 MB or full file).
+pub fn compute_sha256_hex(path: &Path) -> std::io::Result<String> {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn process_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut file = std::fs::File::open(path)?;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut total_len: u64 = 0;
+    let mut rem = Vec::with_capacity(128);
+    let mut buf = [0u8; 16384];
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_len += n as u64;
+        rem.extend_from_slice(&buf[..n]);
+        let mut offset = 0;
+        while offset + 64 <= rem.len() {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&rem[offset..offset + 64]);
+            process_block(&mut state, &blk);
+            offset += 64;
+        }
+        if offset > 0 {
+            rem.drain(..offset);
+        }
+    }
+
+    rem.push(0x80);
+    while (rem.len() % 64) != 56 {
+        rem.push(0);
+    }
+    rem.extend_from_slice(&(total_len * 8).to_be_bytes());
+    for chunk in rem.chunks_exact(64) {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(chunk);
+        process_block(&mut state, &blk);
+    }
+
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for word in state {
+        let _ = write!(out, "{:08x}", word);
+    }
+    Ok(out)
+}
