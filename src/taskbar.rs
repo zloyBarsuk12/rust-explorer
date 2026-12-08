@@ -32,8 +32,13 @@ use crate::sys_controls::*;
 use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
-use crate::tray_host::{destroy_tray_host, get_tray_icons, init_tray_host};
-use crate::tray_popup::{create_tray_popup, toggle_tray_popup, update_tray_popup_settings};
+use crate::tray_host::{
+    destroy_tray_host, get_tray_icons, init_tray_host, send_tray_icon_click, TrayIconEntry,
+    TrayIconSource, WM_APP_TRAY_REFRESH,
+};
+use crate::tray_popup::{
+    build_background_tray_menu, create_tray_popup, toggle_tray_popup, update_tray_popup_settings,
+};
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
     trigger_rollback_from_taskbar,
@@ -59,6 +64,7 @@ enum TaskAction {
     OpenTaskMgr,
     MediaKey(u8),
     RefreshWeather,
+    TrayIconClick(TrayIconEntry),
     ToggleTrayPopup,
     SwitchLanguage,
     ToggleControlCenter,
@@ -246,6 +252,7 @@ pub struct TaskbarState {
     icon_cache: HashMap<isize, ID2D1Bitmap>,
     pid_bitmap_cache: HashMap<u32, ID2D1Bitmap>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
+    tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
     dpi: f32,
     text_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
@@ -265,6 +272,7 @@ pub struct TaskbarState {
     b_danger: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     groups: Vec<TaskGroup>,
+    tray_icons: Vec<TrayIconEntry>,
     pid_order: Vec<u32>,
     pid_hicons: HashMap<u32, isize>,
     show_desktop_saved: Vec<isize>,
@@ -389,7 +397,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         ] {
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(proc_fn),
                 hInstance: instance.into(),
                 hCursor: cursor,
@@ -599,6 +607,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         icon_cache: HashMap::with_capacity(32),
         pid_bitmap_cache: HashMap::with_capacity(32),
         pinned_icon_cache: HashMap::with_capacity(16),
+        tray_icon_cache: HashMap::with_capacity(32),
         dpi: init_dpi,
         text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -618,6 +627,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_danger: None,
         settings: settings.clone(),
         groups: Vec::new(),
+        tray_icons: Vec::new(),
         pid_order: Vec::with_capacity(32),
         pid_hicons: HashMap::with_capacity(32),
         show_desktop_saved: Vec::new(),
@@ -667,8 +677,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
             (*cptr).tb_hwnd = hwnd;
         }
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
-        (*state_ptr).tp_hwnd = create_tray_popup(hwnd, settings).unwrap_or_default();
-        init_tray_host(hwnd);
+        (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
+        init_tray_host(hwnd, (*state_ptr).tp_hwnd);
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
             (*state_ptr).dpi = d as f32;
@@ -889,24 +899,58 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
             }
         }
     }
-    // Filter known Windows system phantom window classes
+    // Filter known Windows system phantom window classes & internal explorer.exe shell windows
     let mut cls_buf = [0u16; 64];
     let clen = GetClassNameW(hwnd, &mut cls_buf);
-    if clen > 0 {
-        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
-        if matches!(
-            cls.as_str(),
-            "PseudoConsoleWindow"
-                | "Windows.UI.Core.CoreWindow"
-                | "ApplicationManager_ImmersiveShellWindow"
-                | "EdgeUiInputTopWndClass"
-                | "Shell_TrayWnd"
-                | "Progman"
-                | "WorkerW"
-                | "IME"
-                | "MSCTFIME UI"
-        ) {
+    let cls = if clen > 0 {
+        String::from_utf16_lossy(&cls_buf[..clen as usize])
+    } else {
+        String::new()
+    };
+    if matches!(
+        cls.as_str(),
+        "PseudoConsoleWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationManager_ImmersiveShellWindow"
+            | "ApplicationManager_DesktopShellWindow"
+            | "EdgeUiInputTopWndClass"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "NativeHWNDHost"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "DummyDWMListenerWindow"
+            | "Progman"
+            | "WorkerW"
+            | "IME"
+            | "MSCTFIME UI"
+    ) {
+        return false;
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 {
+        // Never leak auxiliary internal windows of rust-explorer.exe onto the taskbar
+        if pid == std::process::id() && hwnd != state.main_hwnd && cls != "RustShotEditorClass" {
             return false;
+        }
+        // Windows explorer.exe hosts many invisible/XAML shell windows that look like a folder
+        // icon on the taskbar — only real File Explorer folder windows and standard dialogs belong here.
+        if let Some(exe) = get_process_exe_path(pid) {
+            if let Some(name) = exe.file_name().and_then(|s| s.to_str()) {
+                if name.eq_ignore_ascii_case("explorer.exe")
+                    && !matches!(cls.as_str(), "CabinetWClass" | "ExploreWClass" | "#32770")
+                {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -1019,7 +1063,7 @@ fn refresh_windows(state: &mut TaskbarState) {
             TaskGroup {
                 primary_hwnd: state.main_hwnd,
                 pid: 0,
-                count: 1,
+                count: 0,
                 title: "Rust Explorer".to_string(),
                 active: false,
                 hicon: 0,
@@ -1061,6 +1105,13 @@ fn refresh_windows(state: &mut TaskbarState) {
         }
     });
     state.groups = local_groups;
+    let visible_pids: Vec<u32> = state
+        .groups
+        .iter()
+        .filter(|g| !g.is_self && g.pid != 0)
+        .map(|g| g.pid)
+        .collect();
+    state.tray_icons = get_tray_icons(&visible_pids);
 }
 
 impl TaskbarState {
@@ -1084,6 +1135,7 @@ impl TaskbarState {
             self.icon_cache.clear();
             self.pid_bitmap_cache.clear();
             self.pinned_icon_cache.clear();
+            self.tray_icon_cache.clear();
         }
 
         if self.loaded_theme != Some(self.settings.theme) {
@@ -1152,6 +1204,39 @@ impl TaskbarState {
         }
         if self.pinned_icon_cache.len() > 32 {
             self.pinned_icon_cache.clear();
+        }
+        if self.tray_icon_cache.len() > 64 {
+            self.tray_icon_cache.clear();
+        }
+        let tray_icons = self.tray_icons.clone();
+        let inline_tray_max = 5usize;
+        for e in tray_icons.iter().take(inline_tray_max) {
+            let key = e.icon_cache_key();
+            if key != 0 && !self.tray_icon_cache.contains_key(&key) {
+                let mut loaded = false;
+                if e.hicon != 0 {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, e.hicon, 48) } {
+                        self.tray_icon_cache.insert(key, bmp);
+                        loaded = true;
+                    }
+                }
+                if !loaded {
+                    let exe_opt = e.exe_path.clone().or_else(|| {
+                        if e.pid != 0 { get_process_exe_path(e.pid) } else { None }
+                    });
+                    if let Some(exe) = exe_opt {
+                        let hi = extract_hires_exe_hicon(&exe, 48);
+                        if hi != 0 {
+                            if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 48) } {
+                                self.tray_icon_cache.insert(key, bmp);
+                            }
+                            unsafe {
+                                let _ = DestroyIcon(HICON(hi as *mut c_void));
+                            }
+                        }
+                    }
+                }
+            }
         }
         let groups = self.groups.clone();
         for g in &groups {
@@ -1230,7 +1315,9 @@ impl TaskbarState {
         let icon_px = (22.0 * self.settings.icon_scale).clamp(18.0, 34.0).round();
         let start_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 86.0 };
         let item_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 148.0 };
-        let max_apps_space = (w - 315.0 - start_w).max(80.0);
+        let inline_tray_cnt = tray_icons.len().min(inline_tray_max);
+        let inline_tray_reserve = (inline_tray_cnt as f32) * 30.0;
+        let max_apps_space = (w - 315.0 - inline_tray_reserve - start_w).max(80.0);
         let max_slots = (max_apps_space / (item_w + 6.0)).floor() as usize;
         let vis_pinned = unrunning_pinned.len().min(max_slots);
         let vis_running = groups.len().min(max_slots.saturating_sub(vis_pinned));
@@ -1341,19 +1428,21 @@ impl TaskbarState {
                         None,
                     );
                 } else {
-                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
+                    draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
                 }
 
-                let ind_w = if g.active { 16.0 } else { 6.0 };
-                let ind_l = x + (item_w - ind_w) * 0.5;
-                target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
-                        radiusX: 1.5,
-                        radiusY: 1.5,
-                    },
-                    if g.active { &b_accent } else { &b_muted },
-                );
+                if !g.is_self || g.count > 0 {
+                    let ind_w = if g.active { 16.0 } else { 6.0 };
+                    let ind_l = x + (item_w - ind_w) * 0.5;
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        },
+                        if g.active { &b_accent } else { &b_muted },
+                    );
+                }
 
                 if g.count > 1 {
                     let bx0 = x + item_w - 15.0;
@@ -1443,11 +1532,56 @@ impl TaskbarState {
         );
         self.hits.push(TaskHit { left: tray_r.left, right: tray_r.right, action: TaskAction::ToggleControlCenter });
 
-        // System Tray Overflow Button ("^" — shows background apps like Telegram, Steam, VPN, Shot)
-        let tray_cnt = get_tray_icons().len();
+        // Inline System Tray App Icons (up to 5 right next to Control Center) + Overflow Button ("^")
+        let mut tray_right_x = tray_r.left - 6.0;
+        let tray_slot_w = 28.0;
+        let tray_ico_px = 18.0;
+        for e in tray_icons.iter().take(inline_tray_max).rev() {
+            let slot_r = D2D_RECT_F {
+                left: tray_right_x - tray_slot_w,
+                top: 7.0,
+                right: tray_right_x,
+                bottom: h - 7.0,
+            };
+            if slot_r.left <= x + 46.0 {
+                break;
+            }
+            let hit_i = self.hits.len();
+            unsafe {
+                if self.hover_hit == Some(hit_i) {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: slot_r, radiusX: 7.0, radiusY: 7.0 },
+                        &b_hover,
+                    );
+                }
+                let ix = (slot_r.left + (tray_slot_w - tray_ico_px) * 0.5).round();
+                let iy = ((h - tray_ico_px) * 0.5).round();
+                let key = e.icon_cache_key();
+                if let Some(bmp) = self.tray_icon_cache.get(&key) {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + tray_ico_px, bottom: iy + tray_ico_px }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    draw_gear_icon(&target, ix + tray_ico_px * 0.5, iy + tray_ico_px * 0.5, &b_accent);
+                }
+            }
+            self.hits.push(TaskHit {
+                left: slot_r.left,
+                right: slot_r.right,
+                action: TaskAction::TrayIconClick(e.clone()),
+            });
+            tray_right_x = slot_r.left - 2.0;
+        }
+
+        // System Tray Overflow Button ("^" — shows all background apps like Telegram, Steam, VPN, Shot)
+        let tray_cnt = tray_icons.len();
         let tp_vis = unsafe { IsWindowVisible(self.tp_hwnd).as_bool() };
-        let tp_w = if tray_cnt > 0 { 40.0 } else { 28.0 };
-        let tp_r = D2D_RECT_F { left: tray_r.left - tp_w - 6.0, top: 7.0, right: tray_r.left - 6.0, bottom: h - 7.0 };
+        let tp_w = if tray_cnt > inline_tray_max { 40.0 } else { 28.0 };
+        let tp_r = D2D_RECT_F { left: tray_right_x - tp_w - 2.0, top: 7.0, right: tray_right_x - 2.0, bottom: h - 7.0 };
         let tp_idx = self.hits.len();
         unsafe {
             target.FillRoundedRectangle(
@@ -1455,7 +1589,11 @@ impl TaskbarState {
                 if tp_vis || self.hover_hit == Some(tp_idx) { &b_soft } else { &b_pill },
             );
         }
-        let tp_lbl = if tray_cnt > 0 { format!("^ {}", tray_cnt) } else { "^".to_string() };
+        let tp_lbl = if tray_cnt > inline_tray_max {
+            format!("^ {}", tray_cnt)
+        } else {
+            "^".to_string()
+        };
         self.draw_str(&target, &tp_lbl, &small_fmt, tp_r, &b_text);
         self.hits.push(TaskHit { left: tp_r.left, right: tp_r.right, action: TaskAction::ToggleTrayPopup });
 
@@ -2358,6 +2496,31 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             LRESULT(0)
         }
+        WM_APP_TRAY_REFRESH => {
+            let visible_pids: Vec<u32> = state
+                .groups
+                .iter()
+                .filter(|g| !g.is_self && g.pid != 0)
+                .map(|g| g.pid)
+                .collect();
+            state.tray_icons = get_tray_icons(&visible_pids);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right {
+                    if let TaskAction::TrayIconClick(ref entry) = hit.action {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        send_tray_icon_click(entry, false, true, pt.x, pt.y);
+                    }
+                    break;
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             if let Some(dpid) = state.drag_pid {
@@ -2594,6 +2757,16 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         },
                     ]
                 }
+                Some(TaskAction::TrayIconClick(entry)) => {
+                    if entry.source == TrayIconSource::BackgroundApp || entry.callback_msg == 0 {
+                        build_background_tray_menu(&entry)
+                    } else {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        send_tray_icon_click(&entry, true, false, pt.x, pt.y);
+                        return LRESULT(0);
+                    }
+                }
                 Some(TaskAction::SwitchLanguage) => {
                     vec![
                         TmItem {
@@ -2810,12 +2983,31 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         state.weather_str.clear();
                         trigger_weather_fetch(hwnd);
                     }
+                    TaskAction::TrayIconClick(entry) => {
+                        hide_all_flyouts(state);
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        send_tray_icon_click(&entry, false, false, pt.x, pt.y);
+                    }
                     TaskAction::ToggleTrayPopup => {
                         let was_vis = IsWindowVisible(state.tp_hwnd).as_bool();
                         hide_all_flyouts(state);
                         if !was_vis {
                             let cx = tb_rect.left + (((btn_left + btn_right) * 0.5) * scale) as i32;
-                            toggle_tray_popup(state.tp_hwnd, cx, tb_rect.top);
+                            let visible_pids: Vec<u32> = state
+                                .groups
+                                .iter()
+                                .filter(|g| !g.is_self && g.pid != 0)
+                                .map(|g| g.pid)
+                                .collect();
+                            state.tray_icons = get_tray_icons(&visible_pids);
+                            toggle_tray_popup(
+                                state.tp_hwnd,
+                                cx,
+                                tb_rect.top,
+                                state.tray_icons.clone(),
+                                visible_pids,
+                            );
                         }
                     }
                 }

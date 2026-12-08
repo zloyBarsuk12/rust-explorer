@@ -2,6 +2,8 @@ use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Networking::WinHttp::*;
 
+use crate::ops::sha256_bytes_hex;
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "zloyBarsuk12/rust-explorer";
 
@@ -9,6 +11,7 @@ pub const GITHUB_REPO: &str = "zloyBarsuk12/rust-explorer";
 pub struct ReleaseInfo {
     pub version: String,
     pub download_url: String,
+    pub checksums_url: Option<String>,
     pub is_installer: bool,
 }
 
@@ -28,7 +31,7 @@ pub fn check_latest_release() -> std::result::Result<Option<ReleaseInfo>, String
     let body_bytes = https_get_bytes("api.github.com", &api_path)?;
     let json = String::from_utf8_lossy(&body_bytes);
 
-    let Some(tag) = extract_json_str(&json, "\"tag_name\"") else {
+    let Some(tag) = extract_json_str(&json, "tag_name") else {
         return Ok(None);
     };
     let clean_ver = tag.trim_start_matches('v').trim().to_string();
@@ -39,10 +42,12 @@ pub fn check_latest_release() -> std::result::Result<Option<ReleaseInfo>, String
     // Prefer direct rust-explorer.exe asset for instant atomic swap, fallback to rust-explorer-setup.exe
     let urls = extract_all_download_urls(&json);
     let mut chosen: Option<(String, bool)> = None;
+    let mut checksums_url: Option<String> = None;
     for u in &urls {
-        if u.ends_with("/rust-explorer.exe") {
+        if u.ends_with("/SHA256SUMS.txt") {
+            checksums_url = Some(u.clone());
+        } else if u.ends_with("/rust-explorer.exe") && chosen.is_none() {
             chosen = Some((u.clone(), false));
-            break;
         }
     }
     if chosen.is_none() {
@@ -61,11 +66,13 @@ pub fn check_latest_release() -> std::result::Result<Option<ReleaseInfo>, String
     Ok(Some(ReleaseInfo {
         version: clean_ver,
         download_url,
+        checksums_url,
         is_installer,
     }))
 }
 
-/// Downloads the release binary over HTTPS and performs atomic self-replacement or silent setup update.
+/// Downloads the release binary over HTTPS, verifies optional SHA-256 checksum,
+/// and performs atomic self-replacement or silent setup update.
 pub fn download_and_apply_update(info: &ReleaseInfo, shell_mode: bool) -> std::result::Result<(), String> {
     let (host, path) = split_https_url(&info.download_url)
         .ok_or_else(|| "Некорректный URL релиза".to_string())?;
@@ -74,6 +81,26 @@ pub fn download_and_apply_update(info: &ReleaseInfo, shell_mode: bool) -> std::r
     // Sanity check PE header ("MZ") and minimum size (> 100 KB)
     if bytes.len() < 100_000 || &bytes[0..2] != b"MZ" {
         return Err("Скачанный файл повреждён или не является исполняемым PE".to_string());
+    }
+
+    // Verify SHA-256 against release SHA256SUMS.txt when present
+    if let Some(ref sums_url) = info.checksums_url {
+        if let Some((s_host, s_path)) = split_https_url(sums_url) {
+            if let Ok(sums_bytes) = https_get_bytes(&s_host, &s_path) {
+                let sums_txt = String::from_utf8_lossy(&sums_bytes);
+                let target_name = if info.is_installer {
+                    "rust-explorer-setup.exe"
+                } else {
+                    "rust-explorer.exe"
+                };
+                if let Some(expected) = find_expected_sha256(&sums_txt, target_name) {
+                    let actual = sha256_bytes_hex(&bytes);
+                    if !actual.eq_ignore_ascii_case(&expected) {
+                        return Err("Ошибка проверки SHA-256 контрольной суммы обновления".to_string());
+                    }
+                }
+            }
+        }
     }
 
     if info.is_installer {
@@ -119,7 +146,7 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
 
     unsafe {
         let hsession = WinHttpOpen(
-            w!("RustExplorer-Updater/0.1 (zloyBarsuk12)"),
+            w!("RustExplorer-Updater/0.3 (zloyBarsuk12)"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -128,6 +155,7 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
         if hsession.is_null() {
             return Err("WinHttpOpen не удался".to_string());
         }
+        let _ = WinHttpSetTimeouts(hsession, 8000, 8000, 15000, 30000);
 
         let hconnect = WinHttpConnect(hsession, PCWSTR(host_w.as_ptr()), 443, 0);
         if hconnect.is_null() {
@@ -163,6 +191,25 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
             let _ = WinHttpCloseHandle(hconnect);
             let _ = WinHttpCloseHandle(hsession);
             return Err("Ошибка HTTPS-запроса к GitHub".to_string());
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            hreq,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut _ as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && !(200..300).contains(&status)
+        {
+            let _ = WinHttpCloseHandle(hreq);
+            let _ = WinHttpCloseHandle(hconnect);
+            let _ = WinHttpCloseHandle(hsession);
+            return Err(format!("GitHub вернул HTTP {status}"));
         }
 
         let mut out = Vec::with_capacity(16384);
@@ -203,34 +250,99 @@ fn split_https_url(url: &str) -> Option<(String, String)> {
     let slash = rest.find('/')?;
     let host = rest[..slash].to_string();
     let path = rest[slash..].to_string();
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
     Some((host, path))
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let pos = json.find(key)?;
-    let after_key = &json[pos + key.len()..];
-    let colon = after_key.find(':')?;
-    let after_colon = after_key[colon + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
+/// Parses a JSON string starting right after the opening `"`, handling common escape sequences.
+fn parse_json_quoted(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, idx + 1)),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
     }
-    let inner = &after_colon[1..];
-    let end_q = inner.find('"')?;
-    Some(inner[..end_q].to_string())
+    None
+}
+
+/// Finds a JSON `"key": "value"` pair while skipping over unrelated string values properly.
+fn extract_json_str(json: &str, key_name: &str) -> Option<String> {
+    let mut rest = json;
+    while let Some(q) = rest.find('"') {
+        let after_q = &rest[q + 1..];
+        let (tok, consumed) = parse_json_quoted(after_q)?;
+        let after_tok = &after_q[consumed..];
+        let trimmed = after_tok.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_area = after_colon.trim_start();
+            if tok == key_name {
+                if let Some(after_val_q) = val_area.strip_prefix('"') {
+                    let (val, _) = parse_json_quoted(after_val_q)?;
+                    return Some(val);
+                }
+            }
+        }
+        rest = after_tok;
+    }
+    None
 }
 
 fn extract_all_download_urls(json: &str) -> Vec<String> {
     let mut res = Vec::new();
-    let needle = "\"browser_download_url\"";
     let mut rest = json;
-    while let Some(pos) = rest.find(needle) {
-        let sub = &rest[pos..];
-        if let Some(val) = extract_json_str(sub, needle) {
-            res.push(val);
+    while let Some(q) = rest.find('"') {
+        let after_q = &rest[q + 1..];
+        let Some((tok, consumed)) = parse_json_quoted(after_q) else {
+            break;
+        };
+        let after_tok = &after_q[consumed..];
+        let trimmed = after_tok.trim_start();
+        if tok == "browser_download_url" {
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                if let Some(after_val_q) = after_colon.trim_start().strip_prefix('"') {
+                    if let Some((val, val_consumed)) = parse_json_quoted(after_val_q) {
+                        res.push(val);
+                        rest = &after_val_q[val_consumed..];
+                        continue;
+                    }
+                }
+            }
         }
-        rest = &rest[pos + needle.len()..];
+        rest = after_tok;
     }
     res
+}
+
+fn find_expected_sha256(sums_txt: &str, filename: &str) -> Option<String> {
+    for line in sums_txt.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        let clean_name = name.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+            && clean_name.eq_ignore_ascii_case(filename)
+        {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
 }
 
 fn parse_semver(v: &str) -> (u32, u32, u32) {
@@ -245,4 +357,55 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
 
 fn is_newer_version(remote: &str, current: &str) -> bool {
     parse_semver(remote) > parse_semver(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer_version("0.3.7", "0.3.6"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.3.6", "0.3.6"));
+        assert!(!is_newer_version("0.3.5", "0.3.6"));
+        assert!(!is_newer_version("0.3.6-rc1", "0.3.6"));
+    }
+
+    #[test]
+    fn splits_https_urls_safely() {
+        assert_eq!(
+            split_https_url("https://github.com/zloyBarsuk12/rust-explorer/releases/download/v0.3.7/rust-explorer.exe"),
+            Some((
+                "github.com".to_string(),
+                "/zloyBarsuk12/rust-explorer/releases/download/v0.3.7/rust-explorer.exe".to_string()
+            ))
+        );
+        assert_eq!(split_https_url("http://insecure.example/a"), None);
+        assert_eq!(split_https_url("https://github.com"), None);
+    }
+
+    #[test]
+    fn extracts_json_fields_even_with_escapes_and_mentions() {
+        let sample = r#"{"body":"Mentioned \"tag_name\": \"v9.9.9\" in notes","tag_name":"v0.3.7","assets":[{"browser_download_url":"https://github.com/a/b/rust-explorer.exe"},{"browser_download_url":"https://github.com/a/b/SHA256SUMS.txt"}]}"#;
+        assert_eq!(extract_json_str(sample, "tag_name").as_deref(), Some("v0.3.7"));
+        let urls = extract_all_download_urls(sample);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].ends_with("/rust-explorer.exe"));
+        assert!(urls[1].ends_with("/SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn parses_sha256sums_file() {
+        let txt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  rust-explorer.exe\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *rust-explorer-setup.exe\n";
+        assert_eq!(
+            find_expected_sha256(txt, "rust-explorer.exe").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            find_expected_sha256(txt, "rust-explorer-setup.exe").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(find_expected_sha256(txt, "missing.exe"), None);
+    }
 }

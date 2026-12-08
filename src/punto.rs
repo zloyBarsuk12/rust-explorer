@@ -644,3 +644,16 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_en_to_ru_and_back() {
+        assert_eq!(en_to_ru("ghbdtn"), "привет");
+        assert_eq!(ru_to_en("привет"), "ghbdtn");
+        assert_eq!(en_to_ru("Ghbdtn"), "Привет");
+        assert_eq!(ru_to_en("руддщ"), "hello");
+    }
+}

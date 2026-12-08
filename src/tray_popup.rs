@@ -16,17 +16,22 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::icons::{draw_gear_icon, hicon_to_d2d_bitmap_sized};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
+use crate::task_menu::{show_task_menu, TmAction, TmItem};
 use crate::tray_host::{
     get_tray_icons, rebroadcast_taskbar_created, send_tray_icon_click, TrayIconEntry,
+    TrayIconSource, WM_APP_TRAY_REFRESH,
 };
 
-const TP_W: i32 = 286;
+const TP_W: i32 = 296;
 const TP_HDR_H: i32 = 34;
 const TP_ROW_H: i32 = 34;
+const TP_MAX_VISIBLE: usize = 12;
+const TP_REFRESH_TIMER: usize = 91;
 
 struct TrayPopupState {
     hwnd: HWND,
     tb_hwnd: HWND,
+    tm_hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
@@ -44,14 +49,18 @@ struct TrayPopupState {
     b_accent: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     entries: Vec<TrayIconEntry>,
+    visible_pids: Vec<u32>,
+    scroll_offset: usize,
     hover_idx: Option<usize>,
     hover_refresh: bool,
+    anchor_x: i32,
+    anchor_tb_top: i32,
     width: u32,
     height: u32,
     utf16_buf: Vec<u16>,
 }
 
-pub fn create_tray_popup(tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
+pub fn create_tray_popup(tb_hwnd: HWND, tm_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     let instance = unsafe { GetModuleHandleW(None)? };
     let cls = w!("RustShellTrayPopupClass");
     unsafe {
@@ -99,11 +108,12 @@ pub fn create_tray_popup(tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> 
     let state = Box::new(TrayPopupState {
         hwnd: HWND::default(),
         tb_hwnd,
+        tm_hwnd,
         factory,
         target: None,
         dpi: init_dpi,
         loaded_theme: None,
-        icon_cache: HashMap::with_capacity(32),
+        icon_cache: HashMap::with_capacity(48),
         bold_fmt: mk_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         small_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         center_fmt: mk_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -116,8 +126,12 @@ pub fn create_tray_popup(tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> 
         b_accent: None,
         settings: settings.clone(),
         entries: Vec::new(),
+        visible_pids: Vec::new(),
+        scroll_offset: 0,
         hover_idx: None,
         hover_refresh: false,
+        anchor_x: 200,
+        anchor_tb_top: 600,
         width: TP_W as u32,
         height: 120,
         utf16_buf: Vec::with_capacity(128),
@@ -157,7 +171,36 @@ pub fn update_tray_popup_settings(tp_hwnd: HWND, settings: &AppSettings) {
     }
 }
 
-pub fn toggle_tray_popup(tp_hwnd: HWND, screen_x: i32, tb_top: i32) {
+unsafe fn resize_and_position_popup(st: &mut TrayPopupState, show: bool) {
+    let scale = (st.dpi / 96.0).max(1.0);
+    let rows = st.entries.len().clamp(1, TP_MAX_VISIBLE) as i32;
+    let log_h = TP_HDR_H + 10 + rows * TP_ROW_H;
+    let phys_w = ((TP_W as f32) * scale).round() as i32;
+    let phys_h = ((log_h as f32) * scale).round() as i32;
+    st.width = phys_w.max(1) as u32;
+    st.height = phys_h.max(1) as u32;
+    if let Some(ref target) = st.target {
+        target.SetDpi(st.dpi, st.dpi);
+        let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+    }
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+    let x = (st.anchor_x - phys_w / 2).clamp(8, sw - phys_w - 8);
+    let y = (st.anchor_tb_top - phys_h - 8).max(8);
+    let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
+    let _ = SetWindowPos(st.hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, flags);
+    if show {
+        let _ = SetForegroundWindow(st.hwnd);
+    }
+    let _ = InvalidateRect(st.hwnd, None, false);
+}
+
+pub fn toggle_tray_popup(
+    tp_hwnd: HWND,
+    screen_x: i32,
+    tb_top: i32,
+    entries: Vec<TrayIconEntry>,
+    visible_pids: Vec<u32>,
+) {
     if tp_hwnd.0.is_null() {
         return;
     }
@@ -175,32 +218,20 @@ pub fn toggle_tray_popup(tp_hwnd: HWND, screen_x: i32, tb_top: i32) {
         if d > 0 {
             st.dpi = d as f32;
         }
-        let scale = (st.dpi / 96.0).max(1.0);
-        st.entries = get_tray_icons();
-        if st.entries.is_empty() {
+        st.anchor_x = screen_x;
+        st.anchor_tb_top = tb_top;
+        st.visible_pids = visible_pids;
+        st.entries = if entries.is_empty() {
             rebroadcast_taskbar_created();
-            st.entries = get_tray_icons();
-        }
+            let _ = SetTimer(tp_hwnd, TP_REFRESH_TIMER, 350, None);
+            get_tray_icons(&st.visible_pids)
+        } else {
+            entries
+        };
+        st.scroll_offset = 0;
         st.hover_idx = None;
         st.hover_refresh = false;
-
-        let rows = st.entries.len().max(1).min(12) as i32;
-        let log_h = TP_HDR_H + 10 + rows * TP_ROW_H;
-        let phys_w = ((TP_W as f32) * scale).round() as i32;
-        let phys_h = ((log_h as f32) * scale).round() as i32;
-        st.width = phys_w.max(1) as u32;
-        st.height = phys_h.max(1) as u32;
-        if let Some(ref target) = st.target {
-            target.SetDpi(st.dpi, st.dpi);
-            let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
-        }
-
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (screen_x - phys_w / 2).clamp(8, sw - phys_w - 8);
-        let y = (tb_top - phys_h - 8).max(8);
-        let _ = SetWindowPos(tp_hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
-        let _ = SetForegroundWindow(tp_hwnd);
-        let _ = InvalidateRect(tp_hwnd, None, false);
+        resize_and_position_popup(st, true);
     }
 }
 
@@ -282,19 +313,25 @@ impl TrayPopupState {
         let small_fmt = self.small_fmt.clone();
         let center_fmt = self.center_fmt.clone();
 
-        if self.icon_cache.len() > 48 {
+        if self.icon_cache.len() > 64 {
             self.icon_cache.clear();
         }
         let entries = self.entries.clone();
         for e in &entries {
-            let key = if e.hicon != 0 { e.hicon } else { e.pid as isize };
+            let key = e.icon_cache_key();
             if key != 0 && !self.icon_cache.contains_key(&key) {
+                let mut loaded = false;
                 if e.hicon != 0 {
                     if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, e.hicon, 48) } {
                         self.icon_cache.insert(key, bmp);
+                        loaded = true;
                     }
-                } else if e.pid != 0 {
-                    if let Some(exe) = get_process_exe_path(e.pid) {
+                }
+                if !loaded {
+                    let exe_opt = e.exe_path.clone().or_else(|| {
+                        if e.pid != 0 { get_process_exe_path(e.pid) } else { None }
+                    });
+                    if let Some(exe) = exe_opt {
                         let hi = extract_hires_exe_hicon(&exe, 48);
                         if hi != 0 {
                             if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 48) } {
@@ -317,7 +354,12 @@ impl TrayPopupState {
         }
 
         // Header
-        self.draw_str(&target, "Фоновые программы (Трей)", &bold_fmt, D2D_RECT_F { left: 12.0, top: 4.0, right: w - 76.0, bottom: TP_HDR_H as f32 }, &b_text);
+        let hdr_lbl = if entries.is_empty() {
+            "Фоновые программы (Трей)".to_string()
+        } else {
+            format!("Трей ({})", entries.len())
+        };
+        self.draw_str(&target, &hdr_lbl, &bold_fmt, D2D_RECT_F { left: 12.0, top: 4.0, right: w - 76.0, bottom: TP_HDR_H as f32 }, &b_text);
         let ref_r = D2D_RECT_F { left: w - 72.0, top: 7.0, right: w - 10.0, bottom: 28.0 };
         unsafe {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ref_r, radiusX: 6.0, radiusY: 6.0 }, if self.hover_refresh { &b_soft } else { &b_pill });
@@ -331,21 +373,23 @@ impl TrayPopupState {
         if entries.is_empty() {
             self.draw_str(
                 &target,
-                "Нет скрытых значков (ЛКМ / ПКМ)",
+                "Нет фоновых программ в трее",
                 &small_fmt,
                 D2D_RECT_F { left: 14.0, top: (TP_HDR_H + 6) as f32, right: w - 14.0, bottom: h - 6.0 },
                 &b_muted,
             );
         } else {
-            for (i, e) in entries.iter().take(12).enumerate() {
-                let y = (TP_HDR_H + 5) as f32 + (i as f32) * (TP_ROW_H as f32);
+            let max_off = entries.len().saturating_sub(TP_MAX_VISIBLE);
+            let off = self.scroll_offset.min(max_off);
+            for (vis_i, e) in entries.iter().skip(off).take(TP_MAX_VISIBLE).enumerate() {
+                let y = (TP_HDR_H + 5) as f32 + (vis_i as f32) * (TP_ROW_H as f32);
                 let r = D2D_RECT_F { left: 8.0, top: y + 1.0, right: w - 8.0, bottom: y + (TP_ROW_H as f32) - 1.0 };
-                if self.hover_idx == Some(i) {
+                if self.hover_idx == Some(vis_i) {
                     unsafe {
                         target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, &b_soft);
                     }
                 }
-                let key = if e.hicon != 0 { e.hicon } else { e.pid as isize };
+                let key = e.icon_cache_key();
                 if let Some(bmp) = self.icon_cache.get(&key) {
                     unsafe {
                         target.DrawBitmap(
@@ -369,6 +413,46 @@ impl TrayPopupState {
     }
 }
 
+pub fn build_background_tray_menu(entry: &TrayIconEntry) -> Vec<TmItem> {
+    let mut items = Vec::new();
+    let title: String = entry.tooltip.chars().take(26).collect();
+    if let Some(ref exe) = entry.exe_path {
+        items.push(TmItem {
+            label: format!("• {}", if title.is_empty() { "Фоновое приложение" } else { &title }),
+            danger: false,
+            action: TmAction::LaunchExe(exe.clone()),
+        });
+        items.push(TmItem {
+            label: "Открыть / Показать".to_string(),
+            danger: false,
+            action: if !entry.hwnd().0.is_null() {
+                TmAction::Restore(entry.hwnd())
+            } else {
+                TmAction::LaunchExe(exe.clone())
+            },
+        });
+        items.push(TmItem {
+            label: "Открыть папку программы".to_string(),
+            danger: false,
+            action: TmAction::OpenExeFolder(exe.clone()),
+        });
+    } else if !entry.hwnd().0.is_null() {
+        items.push(TmItem {
+            label: "Открыть / Показать".to_string(),
+            danger: false,
+            action: TmAction::Restore(entry.hwnd()),
+        });
+    }
+    if entry.pid != 0 {
+        items.push(TmItem {
+            label: "Завершить процесс (Kill)".to_string(),
+            danger: true,
+            action: TmAction::KillProcess(entry.pid),
+        });
+    }
+    items
+}
+
 unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
@@ -390,7 +474,38 @@ unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
+                let _ = KillTimer(hwnd, TP_REFRESH_TIMER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_REFRESH => {
+            if IsWindowVisible(hwnd).as_bool() {
+                st.entries = get_tray_icons(&st.visible_pids);
+                resize_and_position_popup(st, false);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TP_REFRESH_TIMER {
+                let _ = KillTimer(hwnd, TP_REFRESH_TIMER);
+                if IsWindowVisible(hwnd).as_bool() {
+                    st.entries = get_tray_icons(&st.visible_pids);
+                    resize_and_position_popup(st, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if st.entries.len() > TP_MAX_VISIBLE {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                let max_off = st.entries.len().saturating_sub(TP_MAX_VISIBLE);
+                if delta > 0 {
+                    st.scroll_offset = st.scroll_offset.saturating_sub(1);
+                } else if delta < 0 {
+                    st.scroll_offset = (st.scroll_offset + 1).min(max_off);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -398,9 +513,10 @@ unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let hr = y >= 4.0 && y <= 30.0 && x >= w - 74.0 && x <= w - 8.0;
+            let vis_cnt = st.entries.len().min(TP_MAX_VISIBLE);
             let idx = if y > (TP_HDR_H + 5) as f32 {
                 let i = ((y - (TP_HDR_H + 5) as f32) / TP_ROW_H as f32).floor() as isize;
-                if i >= 0 && (i as usize) < st.entries.len().min(12) {
+                if i >= 0 && (i as usize) < vis_cnt {
                     Some(i as usize)
                 } else {
                     None
@@ -420,24 +536,34 @@ unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             if msg == WM_LBUTTONDOWN && y >= 4.0 && y <= 30.0 && x >= w - 74.0 && x <= w - 8.0 {
                 rebroadcast_taskbar_created();
-                st.entries = get_tray_icons();
-                let _ = InvalidateRect(hwnd, None, false);
+                st.entries = get_tray_icons(&st.visible_pids);
+                let _ = SetTimer(hwnd, TP_REFRESH_TIMER, 350, None);
+                resize_and_position_popup(st, false);
                 return LRESULT(0);
             }
             if y > (TP_HDR_H + 5) as f32 {
-                let i = ((y - (TP_HDR_H + 5) as f32) / TP_ROW_H as f32).floor() as isize;
-                if i >= 0 && (i as usize) < st.entries.len().min(12) {
-                    let entry = st.entries[i as usize].clone();
+                let vis_i = ((y - (TP_HDR_H + 5) as f32) / TP_ROW_H as f32).floor() as isize;
+                let max_off = st.entries.len().saturating_sub(TP_MAX_VISIBLE);
+                let idx = st.scroll_offset.min(max_off) + vis_i.max(0) as usize;
+                if vis_i >= 0 && (vis_i as usize) < TP_MAX_VISIBLE && idx < st.entries.len() {
+                    let entry = st.entries[idx].clone();
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                    send_tray_icon_click(
-                        &entry,
-                        msg == WM_RBUTTONDOWN,
-                        msg == WM_LBUTTONDBLCLK,
-                        pt.x,
-                        pt.y,
-                    );
+                    if msg == WM_RBUTTONDOWN
+                        && (entry.source == TrayIconSource::BackgroundApp || entry.callback_msg == 0)
+                    {
+                        let items = build_background_tray_menu(&entry);
+                        show_task_menu(st.tm_hwnd, pt.x, st.anchor_tb_top, items);
+                    } else {
+                        send_tray_icon_click(
+                            &entry,
+                            msg == WM_RBUTTONDOWN,
+                            msg == WM_LBUTTONDBLCLK,
+                            pt.x,
+                            pt.y,
+                        );
+                    }
                 }
             }
             LRESULT(0)
@@ -448,6 +574,7 @@ unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TP_REFRESH_TIMER);
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)

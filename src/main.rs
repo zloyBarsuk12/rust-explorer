@@ -15,9 +15,12 @@ mod tray_popup;
 mod updater;
 mod window;
 
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use windows::core::w;
 use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn perform_uninstall() {
     taskbar::rollback_shell();
@@ -51,6 +54,7 @@ fn perform_uninstall() {
             );
             let _ = std::process::Command::new("cmd.exe")
                 .args(["/C", &cmd])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
     }

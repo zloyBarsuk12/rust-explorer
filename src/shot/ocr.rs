@@ -18,12 +18,21 @@ pub struct OcrResult {
 /// Runs Windows 10/11 built-in `Windows.Media.Ocr.OcrEngine` on the captured image (zero external models!)
 /// and scans the extracted text for potential passwords, tokens, or card numbers.
 pub fn recognize_text_windows_ocr(img: &CapturedImage) -> Result<OcrResult, String> {
-    let tmp_path = std::env::temp_dir().join("rust_shot_ocr_tmp.png");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rust_shot_ocr_{}_{}.png",
+        std::process::id(),
+        stamp
+    ));
     img.save_png(&tmp_path)
         .map_err(|_| "Не удалось подготовить PNG для OCR".to_string())?;
 
-    let text = run_winrt_ocr_ps(&tmp_path)?;
+    let ocr_res = run_winrt_ocr_ps(&tmp_path);
     let _ = std::fs::remove_file(&tmp_path);
+    let text = ocr_res?;
 
     let sensitive_warning = detect_sensitive_data(&text);
     if !text.is_empty() {
@@ -104,5 +113,18 @@ fn copy_text_to_clipboard(text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_passwords_tokens_and_cards() {
+        assert!(detect_sensitive_data("Hello world").is_none());
+        assert!(detect_sensitive_data("Ваш пароль: qwerty").unwrap().contains("пароль"));
+        assert!(detect_sensitive_data("Token ghp_1234567890abcdef").unwrap().contains("API-токен"));
+        assert!(detect_sensitive_data("Карта 4276 1234 5678 9012").unwrap().contains("номер карты"));
     }
 }
