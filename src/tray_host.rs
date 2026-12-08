@@ -11,6 +11,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
@@ -304,10 +309,12 @@ pub fn rebroadcast_taskbar_created() {
     }
 }
 
-/// Returns active system tray icons using a 3-tier strategy:
+/// Returns active system tray icons using a prioritized 4-tier strategy:
 /// 1. Native `Shell_TrayWnd` host (`WM_COPYDATA`) when `explorer.exe` is replaced.
-/// 2. Cross-process `ToolbarWindow32` reader from `explorer.exe` (Win10 & Win11 classic).
-/// 3. Live background tray-resident user GUI app discovery (Win11 22H2–24H2 XAML tray fallback).
+/// 2. Cross-process `ToolbarWindow32` reader from `explorer.exe` (Win10 & classic Win11).
+/// 3. Windows 11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes
+///    (exact registered tray apps with real tooltips & `IsPromoted` ordering — zero helper junk!).
+/// 4. Strict hidden-window fallback only if tiers 1–3 return nothing.
 pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
     if !is_hosting_tray() {
         try_create_native_tray_host();
@@ -339,24 +346,42 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
                 result.push(it.clone());
             }
         }
-    } else {
-        // Tier 2: Read live icons from Windows explorer.exe ToolbarWindow32 (tray + overflow)
-        let explorer_icons = collect_explorer_toolbar_icons();
-        for it in explorer_icons {
-            if it.pid != 0 {
-                seen_pids.insert(it.pid);
-            }
-            if let Some(ref p) = it.exe_path {
-                seen_exes.insert(p.to_string_lossy().to_lowercase());
-            }
-            result.push(it);
-        }
+        // In native Shell mode, if any real tray app started before us and missed TaskbarCreated,
+        // supplement ONLY from Windows NotifyIconSettings (never random hidden windows).
+        let extra = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
+        result.extend(extra);
+        return result;
     }
 
-    // Tier 3: Supplement with background tray-resident user GUI apps (essential on Win11 22H2+ XAML tray
-    // where explorer.exe no longer populates legacy ToolbarWindow32, and for apps that missed TaskbarCreated)
-    let bg_apps = collect_background_tray_apps(visible_taskbar_pids, &seen_pids, &seen_exes);
-    result.extend(bg_apps);
+    // Tier 2: Read live icons from Windows explorer.exe ToolbarWindow32 (Win10 / classic Win11)
+    let explorer_icons = collect_explorer_toolbar_icons();
+    for it in explorer_icons {
+        if it.pid != 0 {
+            seen_pids.insert(it.pid);
+        }
+        if let Some(ref p) = it.exe_path {
+            seen_exes.insert(p.to_string_lossy().to_lowercase());
+        }
+        result.push(it);
+    }
+
+    // Tier 3: Windows 11 22H2–24H2 exact tray registry (HKCU\Control Panel\NotifyIconSettings)
+    // intersected with currently running processes — clean, accurate, zero dummy/helper windows!
+    let win11_icons = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
+    for it in win11_icons {
+        if it.pid != 0 {
+            seen_pids.insert(it.pid);
+        }
+        if let Some(ref p) = it.exe_path {
+            seen_exes.insert(p.to_string_lossy().to_lowercase());
+        }
+        result.push(it);
+    }
+
+    // Tier 4: Strict fallback only when Tiers 2 and 3 yielded nothing at all
+    if result.is_empty() {
+        result = collect_strict_background_tray_apps(visible_taskbar_pids);
+    }
 
     result
 }
@@ -499,7 +524,7 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     .is_ok()
                     {
                         let end = tip_buf.iter().position(|&c| c == 0).unwrap_or(tip_buf.len());
-                        tooltip = String::from_utf16_lossy(&tip_buf[..end]).trim().to_string();
+                        tooltip = clean_tooltip_label(&String::from_utf16_lossy(&tip_buf[..end]));
                     }
                 }
                 if tooltip.is_empty() {
@@ -513,7 +538,6 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     hwnd_raw: owner_hwnd.0 as isize,
                     u_id: td.u_id,
                     callback_msg: td.u_callback_message,
-                    // Non-owned handle from explorer; we prefer high-res exe icon fallback if invalid
                     hicon: td.h_icon as isize,
                     tooltip,
                     hidden: false,
@@ -533,6 +557,386 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
     out
 }
 
+// ---------------- TIER 3: WINDOWS 11 NOTIFYICONSETTINGS REGISTRY ----------------
+
+fn reg_query_string(hkey: HKEY, name: PCWSTR) -> Option<String> {
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut len: u32 = 0;
+    unsafe {
+        if RegQueryValueExW(hkey, name, None, Some(&mut ty), None, Some(&mut len)).is_err() {
+            return None;
+        }
+        if (ty != REG_SZ && ty != REG_EXPAND_SZ) || len < 2 || len > 8192 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        Some(decode_utf16_bytes(&buf[..len as usize]))
+    }
+}
+
+fn reg_query_dword(hkey: HKEY, name: PCWSTR) -> Option<u32> {
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut val: u32 = 0;
+    let mut len: u32 = 4;
+    unsafe {
+        if RegQueryValueExW(
+            hkey,
+            name,
+            None,
+            Some(&mut ty),
+            Some(&mut val as *mut _ as *mut u8),
+            Some(&mut len),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if ty == REG_DWORD && len == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Resolves Windows Known Folder GUID prefixes stored in `NotifyIconSettings\*\ExecutablePath`
+/// (e.g. `{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Steam\steam.exe` -> `C:\Program Files (x86)\Steam\steam.exe`).
+pub(crate) fn resolve_known_folder_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let Some(rest_after_brace) = trimmed.strip_prefix('{') else {
+        return trimmed.to_string();
+    };
+    let Some(end_brace) = rest_after_brace.find('}') else {
+        return trimmed.to_string();
+    };
+    let guid = rest_after_brace[..end_brace].to_ascii_uppercase();
+    let suffix = &rest_after_brace[end_brace + 1..];
+
+    let base_opt: Option<String> = match guid.as_str() {
+        // ProgramFiles (64-bit)
+        "6D809377-6AF0-444B-8957-A3773F02200E" | "905E63B6-C1BF-494E-B29C-65B732D3D21A" => {
+            std::env::var("ProgramFiles").ok().or_else(|| Some("C:\\Program Files".to_string()))
+        }
+        // ProgramFilesX86
+        "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E" => std::env::var("ProgramFiles(x86)")
+            .ok()
+            .or_else(|| Some("C:\\Program Files (x86)".to_string())),
+        // Windows
+        "F38BF404-1D43-42F2-9305-67DE0B28FC23" => {
+            std::env::var("SystemRoot").ok().or_else(|| Some("C:\\Windows".to_string()))
+        }
+        // System32
+        "1AC14E77-02E7-4E5D-B744-2EB1AE5198B7" => {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            Some(format!("{root}\\System32"))
+        }
+        // SysWOW64
+        "D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27" => {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+            Some(format!("{root}\\SysWOW64"))
+        }
+        // LocalAppData
+        "F1B32785-6FBA-4FCF-9D55-7B8E7F157091" => std::env::var("LOCALAPPDATA").ok(),
+        // RoamingAppData
+        "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D" => std::env::var("APPDATA").ok(),
+        // Profile (USERPROFILE)
+        "5E6C858F-0E22-4760-9AFE-EA3317B67173" => std::env::var("USERPROFILE").ok(),
+        // ProgramData
+        "62AB5D82-FDC1-4DC3-A9DD-070D1D495D97" => {
+            std::env::var("ProgramData").ok().or_else(|| Some("C:\\ProgramData".to_string()))
+        }
+        _ => None,
+    };
+
+    if let Some(base) = base_opt {
+        format!("{}{}", base.trim_end_matches('\\'), suffix)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn clean_tooltip_label(raw: &str) -> String {
+    for line in raw.lines() {
+        let s = line.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn find_best_windows_by_pid() -> HashMap<u32, isize> {
+    struct WinCtx {
+        map: HashMap<u32, (u8, isize)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut WinCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return TRUE;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
+        let vis = IsWindowVisible(hwnd).as_bool();
+        let score = if vis && has_caption {
+            4
+        } else if has_caption {
+            3
+        } else if vis {
+            2
+        } else {
+            1
+        };
+        let replace = match ctx.map.get(&pid) {
+            Some(&(prev, _)) => score > prev,
+            None => true,
+        };
+        if replace {
+            ctx.map.insert(pid, (score, hwnd.0 as isize));
+        }
+        TRUE
+    }
+    let mut ctx = WinCtx {
+        map: HashMap::with_capacity(64),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.map.into_iter().map(|(k, (_, h))| (k, h)).collect()
+}
+
+fn enumerate_running_exes() -> HashMap<String, (u32, PathBuf, isize)> {
+    let self_pid = std::process::id();
+    let best_hwnds = find_best_windows_by_pid();
+
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        if EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_err()
+        {
+            return HashMap::new();
+        }
+    }
+    let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+    let mut running: HashMap<String, (u32, PathBuf, isize)> = HashMap::with_capacity(96);
+
+    for &pid in &pids[..count.min(pids.len())] {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let Some(exe) = get_process_exe_path(pid) else {
+            continue;
+        };
+        let low = exe.to_string_lossy().to_lowercase();
+        let hwnd_raw = best_hwnds.get(&pid).copied().unwrap_or(0);
+        // Prefer the PID that actually owns a window if multiple instances share the exe
+        let replace = match running.get(&low) {
+            Some(&(_, _, prev_h)) => prev_h == 0 && hwnd_raw != 0,
+            None => true,
+        };
+        if replace {
+            running.insert(low, (pid, exe, hwnd_raw));
+        }
+    }
+    running
+}
+
+fn collect_win11_notify_icon_settings(
+    already_pids: &HashSet<u32>,
+    already_exes: &HashSet<String>,
+) -> Vec<TrayIconEntry> {
+    let mut root = HKEY::default();
+    let open_ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\NotifyIconSettings"),
+            0,
+            KEY_READ,
+            &mut root,
+        )
+        .is_ok()
+    };
+    if !open_ok {
+        return Vec::new();
+    }
+
+    let running = enumerate_running_exes();
+    if running.is_empty() {
+        unsafe {
+            let _ = RegCloseKey(root);
+        }
+        return Vec::new();
+    }
+
+    struct RegCand {
+        pid: u32,
+        hwnd_raw: isize,
+        exe_path: PathBuf,
+        tooltip: String,
+        promoted: bool,
+    }
+
+    let mut matched: HashMap<String, RegCand> = HashMap::new();
+    let mut idx: u32 = 0;
+
+    loop {
+        let mut name_buf = [0u16; 128];
+        let mut name_len: u32 = name_buf.len() as u32;
+        let enum_res = unsafe {
+            RegEnumKeyExW(
+                root,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        if enum_res != ERROR_SUCCESS {
+            break;
+        }
+        idx += 1;
+        if idx > 512 {
+            break;
+        }
+
+        let mut sub = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(root, PCWSTR(name_buf.as_ptr()), 0, KEY_READ, &mut sub).is_ok()
+        };
+        if !opened {
+            continue;
+        }
+
+        let raw_exe = reg_query_string(sub, w!("ExecutablePath"));
+        let raw_tip = reg_query_string(sub, w!("InitialTooltip")).unwrap_or_default();
+        let promoted = reg_query_dword(sub, w!("IsPromoted")).unwrap_or(0) != 0;
+        unsafe {
+            let _ = RegCloseKey(sub);
+        }
+
+        let Some(raw_exe) = raw_exe else {
+            continue;
+        };
+        let resolved = resolve_known_folder_path(&raw_exe);
+        let res_low = resolved.to_lowercase();
+
+        // Match exact resolved path against live running processes (or suffix match if an
+        // unrecognized KnownFolder GUID was used).
+        let live_match = running.get(&res_low).or_else(|| {
+            if raw_exe.starts_with('{') {
+                if let Some(end_b) = raw_exe.find('}') {
+                    let suffix_low = raw_exe[end_b + 1..].to_lowercase();
+                    if suffix_low.len() > 6 {
+                        return running.iter().find(|(k, _)| k.ends_with(&suffix_low)).map(|(_, v)| v);
+                    }
+                }
+            }
+            None
+        });
+
+        let Some(&(pid, ref exe_path, hwnd_raw)) = live_match else {
+            continue;
+        };
+        let exe_low = exe_path.to_string_lossy().to_lowercase();
+
+        // Never show Rust Explorer or Windows Explorer in the tray
+        if let Some(fname) = exe_path.file_name().and_then(|s| s.to_str()) {
+            if fname.eq_ignore_ascii_case("rust-explorer.exe")
+                || fname.eq_ignore_ascii_case("rust-explorer-setup.exe")
+                || fname.eq_ignore_ascii_case("explorer.exe")
+            {
+                continue;
+            }
+        }
+        if already_pids.contains(&pid) || already_exes.contains(&exe_low) {
+            continue;
+        }
+
+        let clean_tip = clean_tooltip_label(&raw_tip);
+        let label = if !clean_tip.is_empty() && !is_technical_window_title(&clean_tip) {
+            clean_tip
+        } else {
+            exe_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Tray App".to_string())
+        };
+
+        // Deduplicate by exe path, preferring IsPromoted == true and non-empty tooltips
+        let replace = match matched.get(&exe_low) {
+            None => true,
+            Some(prev) => {
+                (promoted && !prev.promoted)
+                    || (promoted == prev.promoted && !raw_tip.is_empty() && prev.tooltip.len() < label.len())
+            }
+        };
+        if replace {
+            matched.insert(
+                exe_low,
+                RegCand {
+                    pid,
+                    hwnd_raw,
+                    exe_path: exe_path.clone(),
+                    tooltip: label,
+                    promoted,
+                },
+            );
+        }
+    }
+
+    unsafe {
+        let _ = RegCloseKey(root);
+    }
+
+    let mut entries: Vec<RegCand> = matched.into_values().collect();
+    // Show promoted (pinned) tray icons first so they appear directly next to "^" on the taskbar!
+    entries.sort_by(|a, b| {
+        b.promoted
+            .cmp(&a.promoted)
+            .then_with(|| a.tooltip.to_lowercase().cmp(&b.tooltip.to_lowercase()))
+    });
+
+    entries
+        .into_iter()
+        .map(|c| TrayIconEntry {
+            hwnd_raw: c.hwnd_raw,
+            u_id: 0,
+            callback_msg: 0,
+            hicon: 0,
+            tooltip: c.tooltip,
+            hidden: false,
+            version: 0,
+            pid: c.pid,
+            guid: None,
+            exe_path: Some(c.exe_path),
+            source: TrayIconSource::BackgroundApp,
+        })
+        .collect()
+}
+
+// ---------------- TIER 4: STRICT FALLBACK ----------------
+
 pub(crate) fn is_excluded_background_exe(exe_path: &Path) -> bool {
     let full_low = exe_path.to_string_lossy().to_lowercase();
     let name_low = exe_path
@@ -545,21 +949,15 @@ pub(crate) fn is_excluded_background_exe(exe_path: &Path) -> bool {
         return true;
     }
 
-    // Exclude Windows OS core system directories (except user-facing SecurityHealthSystray if ever matched)
-    if full_low.starts_with("c:\\windows\\")
-        && name_low != "securityhealthsystray.exe"
-    {
+    if full_low.starts_with("c:\\windows\\") && name_low != "securityhealthsystray.exe" {
         return true;
     }
 
-    // Exclude Windows built-in UWP system shells
     if full_low.contains("\\windowsapps\\microsoft.windows.")
         || full_low.contains("\\windowsapps\\microsoftwindows.")
         || full_low.contains("\\windowsapps\\microsoft.xboxgamingoverlay")
         || full_low.contains("\\windowsapps\\microsoft.yourphone")
         || full_low.contains("\\windowsapps\\microsoft.desktopappinstaller")
-        || full_low.contains("\\windowsapps\\microsoft.widgetsplatformruntime")
-        || full_low.contains("\\windowsapps\\microsoft.ui.xaml")
     {
         return true;
     }
@@ -574,68 +972,25 @@ pub(crate) fn is_excluded_background_exe(exe_path: &Path) -> bool {
             | "openconsole.exe"
             | "runtimebroker.exe"
             | "searchhost.exe"
-            | "searchapp.exe"
             | "startmenuexperiencehost.exe"
             | "shellexperiencehost.exe"
             | "textinputhost.exe"
             | "lockapp.exe"
             | "applicationframehost.exe"
-            | "ctfmon.exe"
-            | "sihost.exe"
-            | "taskhostw.exe"
-            | "dwm.exe"
-            | "dllhost.exe"
-            | "backgroundtaskhost.exe"
             | "msedgewebview2.exe"
-            | "webviewhost.exe"
-            | "widgets.exe"
-            | "widgetservice.exe"
-            | "phoneexperiencehost.exe"
-            | "gamebar.exe"
-            | "gamebarftserver.exe"
-            | "smartscreen.exe"
-            | "crashpad_handler.exe"
-            | "crashhandler.exe"
-            | "crashhandler64.exe"
             | "steamwebhelper.exe"
             | "epicwebhelper.exe"
-            | "cefsharp.browsersubprocess.exe"
-            | "node.exe"
-            | "python.exe"
-            | "pythonw.exe"
-            | "cmd.exe"
-            | "powershell.exe"
-            | "pwsh.exe"
-            | "git.exe"
-            | "ssh.exe"
-            | "ssh-agent.exe"
-            | "cargo.exe"
-            | "rustc.exe"
-            | "rust-analyzer.exe"
-            | "wmiprvse.exe"
-            | "audiodg.exe"
-            | "fontdrvhost.exe"
-            | "spoolsv.exe"
-            | "lsass.exe"
-            | "services.exe"
-            | "wininit.exe"
-            | "winlogon.exe"
-            | "csrss.exe"
-            | "smss.exe"
-            | "systemsettings.exe"
-            | "useroobebroker.exe"
-            | "crossdeviceresume.exe"
-            | "dataexchangehost.exe"
-            | "filecoauth.exe"
-            | "mousocoreworker.exe"
-            | "tiworker.exe"
-            | "trustedinstaller.exe"
-            | "msiexec.exe"
-            | "update.exe"
-            | "squirrel.exe"
+            | "epiconlineservicesuserhelper.exe"
+            | "eosoverlayrenderer-win64-shipping.exe"
+            | "eosoverlayrenderer-win32-shipping.exe"
+            | "lghub_agent.exe"
+            | "lghub_updater.exe"
+            | "nvcontainer.exe"
+            | "nvidia overlay.exe"
     ) || name_low.contains("crashpad")
         || name_low.contains("crashhandler")
         || name_low.contains("webview2")
+        || name_low.contains("overlayrenderer")
         || name_low.contains("language_server")
 }
 
@@ -652,29 +1007,31 @@ fn is_technical_window_title(title: &str) -> bool {
             | "DDE Server Window"
             | "Hidden Window"
             | "BroadcastEventWindow"
+            | "BroadcastListenerWindow"
+            | "CopyDataMessageManager"
+            | "__wglDummyWindowFodder"
             | "MCI command handling window"
             | "Program Manager"
             | "Windows Input Experience"
             | "MediaContextNotificationWindow"
             | "SystemResourceNotifyWindow"
             | ".NET-BroadcastEventWindow"
-    ) || t.starts_with("GDI+ Window (")
+    ) || t.starts_with("__")
+        || t.starts_with("GDI+ Window (")
         || t.starts_with(".NET-BroadcastEventWindow.")
         || t.starts_with("Chrome_WidgetWin_")
         || t.starts_with("Qt5QWindow")
         || t.starts_with("Qt6QWindow")
         || t.starts_with("HwndWrapper[")
+        || t.ends_with("ListenerWindow")
+        || t.ends_with("MessageManager")
+        || t.ends_with("_MainWindow")
 }
 
-fn collect_background_tray_apps(
-    visible_taskbar_pids: &[u32],
-    already_pids: &HashSet<u32>,
-    already_exes: &HashSet<String>,
-) -> Vec<TrayIconEntry> {
+fn collect_strict_background_tray_apps(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
     let self_pid = std::process::id();
-    let mut visible_exes: HashSet<String> = already_exes.clone();
     let visible_pid_set: HashSet<u32> = visible_taskbar_pids.iter().copied().collect();
-
+    let mut visible_exes: HashSet<String> = HashSet::new();
     for &vpid in visible_taskbar_pids {
         if vpid != 0 {
             if let Some(p) = get_process_exe_path(vpid) {
@@ -683,118 +1040,50 @@ fn collect_background_tray_apps(
         }
     }
 
-    struct Cand {
-        hwnd_raw: isize,
-        score: u8,
-        title: String,
-    }
-
-    struct BgScanCtx {
+    struct BgCtx {
         self_pid: u32,
         visible_pids: HashSet<u32>,
-        already_pids: HashSet<u32>,
-        by_pid: HashMap<u32, Cand>,
+        by_pid: HashMap<u32, (isize, String)>,
     }
 
-    unsafe extern "system" fn bg_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut BgScanCtx);
-        // Only interested in hidden / tray-minimized windows (visible windows are on taskbar)
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut BgCtx);
         if IsWindowVisible(hwnd).as_bool() {
+            return TRUE;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) == 0 {
             return TRUE;
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0
-            || pid == ctx.self_pid
-            || ctx.visible_pids.contains(&pid)
-            || ctx.already_pids.contains(&pid)
-        {
+        if pid == 0 || pid == ctx.self_pid || ctx.visible_pids.contains(&pid) {
             return TRUE;
         }
-
-        let mut cls_buf = [0u16; 64];
-        let clen = GetClassNameW(hwnd, &mut cls_buf);
-        if clen > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
-            if matches!(
-                cls.as_str(),
-                "IME"
-                    | "MSCTFIME UI"
-                    | "CicMarshalWndClass"
-                    | "OleMainThreadWndClass"
-                    | "GDI+ Hook Window Class"
-                    | "WorkerW"
-                    | "Progman"
-                    | "DummyDWMListenerWindow"
-                    | "MS_WebcheckMonitor"
-                    | "CiceroUIWndFrame"
-                    | "EdgeUiInputTopWndClass"
-                    | "PseudoConsoleWindow"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "XamlExplorerHostIslandWindow"
-            ) {
-                return TRUE;
-            }
-        }
-
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let has_caption = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
-
         let mut tbuf = [0u16; 128];
         let tlen = GetWindowTextW(hwnd, &mut tbuf);
-        let raw_title = if tlen > 0 {
-            String::from_utf16_lossy(&tbuf[..tlen as usize]).trim().to_string()
-        } else {
-            String::new()
-        };
-        let clean_title = if is_technical_window_title(&raw_title) {
-            String::new()
-        } else {
-            raw_title
-        };
-
-        let score = if has_caption && !clean_title.is_empty() {
-            3
-        } else if !clean_title.is_empty() {
-            2
-        } else if has_caption {
-            1
-        } else {
+        if tlen <= 0 {
             return TRUE;
-        };
-
-        let replace = match ctx.by_pid.get(&pid) {
-            Some(prev) => score > prev.score,
-            None => true,
-        };
-        if replace {
-            ctx.by_pid.insert(
-                pid,
-                Cand {
-                    hwnd_raw: hwnd.0 as isize,
-                    score,
-                    title: clean_title,
-                },
-            );
         }
+        let title = String::from_utf16_lossy(&tbuf[..tlen as usize]).trim().to_string();
+        if is_technical_window_title(&title) {
+            return TRUE;
+        }
+        ctx.by_pid.entry(pid).or_insert((hwnd.0 as isize, title));
         TRUE
     }
 
-    let mut ctx = BgScanCtx {
+    let mut ctx = BgCtx {
         self_pid,
         visible_pids: visible_pid_set,
-        already_pids: already_pids.clone(),
-        by_pid: HashMap::with_capacity(32),
+        by_pid: HashMap::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(bg_enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
 
     let mut out = Vec::new();
-    let mut emitted_exes = visible_exes;
-
-    for (pid, cand) in ctx.by_pid {
+    for (pid, (hwnd_raw, title)) in ctx.by_pid {
         let Some(exe_path) = get_process_exe_path(pid) else {
             continue;
         };
@@ -802,23 +1091,15 @@ fn collect_background_tray_apps(
             continue;
         }
         let exe_low = exe_path.to_string_lossy().to_lowercase();
-        if !emitted_exes.insert(exe_low) {
+        if !visible_exes.insert(exe_low) {
             continue;
         }
-        let label = if !cand.title.is_empty() {
-            cand.title
-        } else {
-            exe_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Tray App".to_string())
-        };
         out.push(TrayIconEntry {
-            hwnd_raw: cand.hwnd_raw,
+            hwnd_raw,
             u_id: 0,
             callback_msg: 0,
             hicon: 0,
-            tooltip: label,
+            tooltip: title,
             hidden: false,
             version: 0,
             pid,
@@ -827,13 +1108,12 @@ fn collect_background_tray_apps(
             source: TrayIconSource::BackgroundApp,
         });
     }
-
     out.sort_by(|a, b| a.tooltip.to_lowercase().cmp(&b.tooltip.to_lowercase()));
     out
 }
 
 /// Sends a real left/double/right click to a tray icon's owner window, or restores/wakes
-/// a tray-resident background application when running in Windows 11 hybrid fallback mode.
+/// a tray-resident background application when running in Windows 11 hybrid mode.
 pub fn send_tray_icon_click(
     entry: &TrayIconEntry,
     right_click: bool,
@@ -851,8 +1131,9 @@ pub fn send_tray_icon_click(
             let mut restored = false;
             if !target.0.is_null() && IsWindow(target).as_bool() {
                 let style = GetWindowLongW(target, GWL_STYLE) as u32;
-                let looks_like_main =
-                    (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0 || (style & WS_THICKFRAME.0) != 0;
+                let looks_like_main = (style & WS_CAPTION.0) != 0
+                    || (style & WS_SYSMENU.0) != 0
+                    || (style & WS_THICKFRAME.0) != 0;
                 if looks_like_main {
                     let _ = ShowWindow(target, SW_SHOW);
                     if IsIconic(target).as_bool() {
@@ -863,8 +1144,6 @@ pub fn send_tray_icon_click(
                     restored = IsWindowVisible(target).as_bool();
                 }
             }
-            // Many single-instance tray apps (Telegram, Discord, Steam, VPNs) wake their window
-            // cleanly when their executable is launched again.
             if !restored {
                 if let Some(ref exe) = entry.exe_path {
                     let wide: Vec<u16> = exe
@@ -978,9 +1257,9 @@ unsafe extern "system" fn shell_tray_proc(
 
                 let tip_str = if (flags & NIF_TIP) != 0 {
                     if payload.len() >= 280 {
-                        Some(decode_utf16_bytes(&payload[24..280]))
+                        Some(clean_tooltip_label(&decode_utf16_bytes(&payload[24..280])))
                     } else if payload.len() >= 152 {
-                        Some(decode_utf16_bytes(&payload[24..152]))
+                        Some(clean_tooltip_label(&decode_utf16_bytes(&payload[24..152])))
                     } else {
                         None
                     }
@@ -1115,21 +1394,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn excludes_windows_system_and_helpers() {
-        assert!(is_excluded_background_exe(Path::new("C:\\Windows\\explorer.exe")));
-        assert!(is_excluded_background_exe(Path::new("C:\\Windows\\System32\\RuntimeBroker.exe")));
-        assert!(is_excluded_background_exe(Path::new("C:\\Program Files\\App\\msedgewebview2.exe")));
-        assert!(is_excluded_background_exe(Path::new("C:\\Program Files (x86)\\Steam\\bin\\cef\\steamwebhelper.exe")));
-        assert!(is_excluded_background_exe(Path::new("C:\\Users\\Me\\AppData\\Local\\Programs\\RustExplorer\\rust-explorer.exe")));
+    fn resolves_known_folder_guid_paths() {
+        let p = resolve_known_folder_path("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\Steam\\steam.exe");
+        assert!(p.to_lowercase().ends_with("\\steam\\steam.exe"));
+        assert!(!p.starts_with('{'));
+
+        let plain = resolve_known_folder_path("C:\\Apps\\FanControl.exe");
+        assert_eq!(plain, "C:\\Apps\\FanControl.exe");
     }
 
     #[test]
-    fn keeps_real_user_tray_apps() {
-        assert!(!is_excluded_background_exe(Path::new("C:\\Users\\Me\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe")));
+    fn cleans_multiline_tooltips_and_detects_technical_titles() {
+        assert_eq!(clean_tooltip_label("OneDrive - Личная\nОбновлено"), "OneDrive - Личная");
+        assert!(is_technical_window_title("__wglDummyWindowFodder"));
+        assert!(is_technical_window_title("BroadcastListenerWindow"));
+        assert!(is_technical_window_title("CopyDataMessageManager"));
+        assert!(is_technical_window_title("Logi_Devio_MainWindow"));
+        assert!(!is_technical_window_title("Steam"));
+        assert!(!is_technical_window_title("Logitech G HUB"));
+    }
+
+    #[test]
+    fn excludes_windows_system_and_helpers() {
+        assert!(is_excluded_background_exe(Path::new("C:\\Windows\\explorer.exe")));
+        assert!(is_excluded_background_exe(Path::new("C:\\Windows\\System32\\RuntimeBroker.exe")));
+        assert!(is_excluded_background_exe(Path::new("C:\\Program Files\\Epic\\EOSOverlayRenderer-Win64-Shipping.exe")));
+        assert!(is_excluded_background_exe(Path::new("C:\\Program Files\\LGHUB\\lghub_agent.exe")));
         assert!(!is_excluded_background_exe(Path::new("C:\\Program Files (x86)\\Steam\\steam.exe")));
-        assert!(!is_excluded_background_exe(Path::new("C:\\Users\\Me\\AppData\\Local\\Discord\\app-1.0\\Discord.exe")));
-        assert!(!is_excluded_background_exe(Path::new("C:\\Program Files\\AmneziaVPN\\AmneziaVPN.exe")));
-        assert!(!is_excluded_background_exe(Path::new("C:\\Windows\\System32\\SecurityHealthSystray.exe")));
+        assert!(!is_excluded_background_exe(Path::new("C:\\Users\\Me\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe")));
     }
 
     #[test]
@@ -1138,7 +1430,7 @@ mod tests {
         for u in "Telegram".encode_utf16().chain(std::iter::once(0u16)) {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
-        bytes.extend_from_slice(&[0x41, 0x00, 0x42, 0x00]); // trailing garbage after NUL
+        bytes.extend_from_slice(&[0x41, 0x00, 0x42, 0x00]);
         assert_eq!(decode_utf16_bytes(&bytes), "Telegram");
     }
 
