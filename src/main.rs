@@ -6,6 +6,7 @@ mod ops;
 mod renderer;
 mod settings;
 mod sys_controls;
+mod task_menu;
 mod taskbar;
 mod updater;
 mod window;

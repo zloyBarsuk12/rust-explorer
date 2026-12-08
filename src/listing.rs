@@ -1,9 +1,17 @@
 use std::fmt::Write;
 use std::io::Read;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortColumn {
+    Name,
+    Date,
+    Size,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileEntry {
@@ -11,6 +19,7 @@ pub struct FileEntry {
     pub name_len: u32,
     pub size: u64,
     pub is_dir: bool,
+    pub is_hidden: bool,
     pub modified_secs: u64,
 }
 
@@ -57,6 +66,8 @@ impl DirListing {
             let name_str = file_name.to_string_lossy();
             let meta = item.metadata().ok();
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let attrs = meta.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
+            let is_hidden = (attrs & 0x2) != 0 || (attrs & 0x4) != 0;
             let size = if is_dir {
                 0
             } else {
@@ -69,10 +80,10 @@ impl DirListing {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
 
-            listing.push_entry(&name_str, size, is_dir, modified_secs);
+            listing.push_entry(&name_str, size, is_dir, is_hidden, modified_secs);
         }
 
-        listing.sort_default();
+        listing.sort_by(SortColumn::Name, true);
         listing
     }
 
@@ -91,12 +102,12 @@ impl DirListing {
                 let _ = write!(tmp, "module_{:05}.rs", i);
             }
             let size = if is_dir { 0 } else { ((i as u64) * 137) % 10_485_760 };
-            listing.push_entry(&tmp, size, is_dir, 1_733_600_000 + (i as u64) * 60);
+            listing.push_entry(&tmp, size, is_dir, false, 1_733_600_000 + (i as u64) * 60);
         }
         listing
     }
 
-    fn push_entry(&mut self, name: &str, size: u64, is_dir: bool, modified_secs: u64) {
+    fn push_entry(&mut self, name: &str, size: u64, is_dir: bool, is_hidden: bool, modified_secs: u64) {
         let offset = self.names_arena.len() as u32;
         self.names_arena.push_str(name);
         let len = (self.names_arena.len() as u32) - offset;
@@ -105,6 +116,7 @@ impl DirListing {
             name_len: len,
             size,
             is_dir,
+            is_hidden,
             modified_secs,
         });
     }
@@ -119,13 +131,20 @@ impl DirListing {
         self.names_arena.capacity() + self.entries.capacity() * std::mem::size_of::<FileEntry>()
     }
 
-    fn sort_default(&mut self) {
+    pub fn sort_by(&mut self, col: SortColumn, asc: bool) {
         let arena = &self.names_arena;
         self.entries.sort_unstable_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
-                let na = &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
-                let nb = &arena[b.name_offset as usize..(b.name_offset + b.name_len) as usize];
-                na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+                let ord = match col {
+                    SortColumn::Name => {
+                        let na = &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
+                        let nb = &arena[b.name_offset as usize..(b.name_offset + b.name_len) as usize];
+                        na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+                    }
+                    SortColumn::Date => a.modified_secs.cmp(&b.modified_secs),
+                    SortColumn::Size => a.size.cmp(&b.size),
+                };
+                if asc { ord } else { ord.reverse() }
             })
         });
     }

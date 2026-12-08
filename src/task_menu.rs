@@ -1,0 +1,412 @@
+use std::ffi::c_void;
+use std::path::PathBuf;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::settings::{AppSettings, ThemeId};
+use crate::sys_controls::{kill_process_by_pid, open_shell_target};
+use crate::taskbar::toggle_show_desktop;
+use crate::window::{
+    navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_settings_from_taskbar,
+    toggle_taskbar_compact_from_taskbar, toggle_taskbar_style_from_taskbar,
+    trigger_rollback_from_taskbar,
+};
+
+#[derive(Clone)]
+pub enum TmAction {
+    Restore(HWND),
+    Minimize(HWND),
+    ToggleTopMost(HWND),
+    TogglePin(String),
+    OpenExeFolder(PathBuf),
+    CloseWindow(HWND),
+    KillProcess(u32),
+    LaunchExe(PathBuf),
+    OpenTaskManager,
+    ShowDesktop,
+    ToggleDockStyle,
+    ToggleCompact,
+    OpenSettings,
+    Rollback,
+}
+
+#[derive(Clone)]
+pub struct TmItem {
+    pub label: String,
+    pub danger: bool,
+    pub action: TmAction,
+}
+
+struct TaskMenuState {
+    hwnd: HWND,
+    main_hwnd: HWND,
+    tb_hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    loaded_theme: Option<ThemeId>,
+    small_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_danger: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    items: Vec<TmItem>,
+    hover_idx: Option<usize>,
+    width: u32,
+    height: u32,
+    utf16_buf: Vec<u16>,
+}
+
+const TM_W: i32 = 248;
+const TM_ROW_H: i32 = 30;
+
+pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let cls = w!("RustShellTaskMenuClass");
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tm_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    let small_fmt = unsafe {
+        let f = dwrite.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.5,
+            w!("ru-ru"),
+        )?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        f
+    };
+
+    let state = Box::new(TaskMenuState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        tb_hwnd,
+        factory,
+        target: None,
+        loaded_theme: None,
+        small_fmt,
+        b_card: None,
+        b_soft: None,
+        b_border: None,
+        b_text: None,
+        b_danger: None,
+        settings: settings.clone(),
+        items: Vec::new(),
+        hover_idx: None,
+        width: TM_W as u32,
+        height: 180,
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let ptr = Box::into_raw(state);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls,
+            w!("Rust Taskbar Menu"),
+            WS_POPUP,
+            0,
+            0,
+            TM_W,
+            180,
+            None,
+            None,
+            instance,
+            Some(ptr as *const c_void),
+        )?
+    };
+    apply_tm_backdrop(hwnd, settings);
+    Ok(hwnd)
+}
+
+pub fn update_task_menu_settings(tm_hwnd: HWND, settings: &AppSettings) {
+    if tm_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tm_hwnd, GWLP_USERDATA) as *mut TaskMenuState;
+        if !ptr.is_null() {
+            (*ptr).settings = settings.clone();
+            (*ptr).loaded_theme = None;
+            apply_tm_backdrop(tm_hwnd, settings);
+        }
+    }
+}
+
+pub fn show_task_menu(tm_hwnd: HWND, screen_x: i32, tb_top: i32, items: Vec<TmItem>) {
+    if tm_hwnd.0.is_null() || items.is_empty() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tm_hwnd, GWLP_USERDATA) as *mut TaskMenuState;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        let h = 14 + (items.len() as i32) * TM_ROW_H;
+        st.items = items;
+        st.hover_idx = None;
+        st.width = TM_W as u32;
+        st.height = h as u32;
+        if let Some(ref target) = st.target {
+            let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+        }
+
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let x = (screen_x - TM_W / 2).clamp(8, sw - TM_W - 8);
+        let y = (tb_top - h - 8).max(8);
+        let _ = SetWindowPos(tm_hwnd, HWND_TOPMOST, x, y, TM_W, h, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(tm_hwnd);
+        let _ = InvalidateRect(tm_hwnd, None, false);
+    }
+}
+
+fn apply_tm_backdrop(hwnd: HWND, settings: &AppSettings) {
+    unsafe {
+        let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let corner: u32 = 2;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let val: u32 = settings.backdrop as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &val as *const _ as *const c_void, 4);
+    }
+}
+
+impl TaskMenuState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_danger = Some(mk(p.danger)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_danger = self.b_danger.as_ref().unwrap().clone();
+        let fmt = self.small_fmt.clone();
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+            target.DrawRectangle(&D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, &b_border, 1.0, None);
+        }
+
+        let items = self.items.clone();
+        for (i, it) in items.iter().enumerate() {
+            let y = 7.0 + (i as f32) * (TM_ROW_H as f32);
+            let r = D2D_RECT_F { left: 6.0, top: y, right: w - 6.0, bottom: y + TM_ROW_H as f32 };
+            if self.hover_idx == Some(i) {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, &b_soft);
+                }
+            }
+            self.utf16_buf.clear();
+            self.utf16_buf.extend(it.label.encode_utf16());
+            unsafe {
+                target.DrawText(
+                    &self.utf16_buf,
+                    &fmt,
+                    &D2D_RECT_F { left: 14.0, top: y, right: w - 12.0, bottom: y + TM_ROW_H as f32 },
+                    if it.danger { &b_danger } else { &b_text },
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut TaskMenuState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TaskMenuState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
+            let h = if idx >= 0 && (idx as usize) < st.items.len() {
+                Some(idx as usize)
+            } else {
+                None
+            };
+            if h != st.hover_idx {
+                st.hover_idx = h;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
+            if idx >= 0 && (idx as usize) < st.items.len() {
+                let act = st.items[idx as usize].action.clone();
+                match act {
+                    TmAction::Restore(t) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = ShowWindow(t, SW_RESTORE);
+                        let _ = SetForegroundWindow(t);
+                    }
+                    TmAction::Minimize(t) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = ShowWindow(t, SW_MINIMIZE);
+                    }
+                    TmAction::ToggleTopMost(t) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let ex = GetWindowLongW(t, GWL_EXSTYLE) as u32;
+                        let is_top = (ex & WS_EX_TOPMOST.0) != 0;
+                        let _ = SetWindowPos(
+                            t,
+                            if is_top { HWND_NOTOPMOST } else { HWND_TOPMOST },
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    TmAction::TogglePin(exe) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_pin_app_from_taskbar(st.main_hwnd, exe);
+                    }
+                    TmAction::OpenExeFolder(dir) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        navigate_from_taskbar(st.main_hwnd, dir);
+                    }
+                    TmAction::CloseWindow(t) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = PostMessageW(t, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    TmAction::KillProcess(pid) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        kill_process_by_pid(pid);
+                    }
+                    TmAction::LaunchExe(p) => {
+                        open_shell_target(&p.to_string_lossy());
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    TmAction::OpenTaskManager => {
+                        open_shell_target("taskmgr.exe");
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    TmAction::ShowDesktop => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_show_desktop(st.tb_hwnd);
+                    }
+                    TmAction::ToggleDockStyle => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_taskbar_style_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::ToggleCompact => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_taskbar_compact_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::OpenSettings => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_settings_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::Rollback => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        trigger_rollback_from_taskbar(st.main_hwnd);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = st.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

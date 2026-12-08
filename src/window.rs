@@ -1,10 +1,20 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, SetProcessWorkingSetSize, WaitForSingleObject,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -12,7 +22,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA,
+    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_H, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W,
     VK_X,
 };
@@ -21,11 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::listing::{
     default_favorites, format_date, format_size, load_quick_preview, scan_drives, DirListing,
-    DriveInfo, FavoriteItem,
+    DriveInfo, FavoriteItem, SortColumn,
 };
 use crate::ops::*;
 use crate::renderer::*;
-use crate::settings::{AppSettings, BackdropMode, ThemeId, ViewMode};
+use crate::settings::{AppSettings, BackdropMode, TaskbarStyle, ThemeId, ViewMode};
 use crate::taskbar::{
     create_taskbar, rollback_shell, set_windows_taskbar_visible, toggle_show_desktop,
     update_taskbar_settings,
@@ -78,33 +88,32 @@ struct PaneState {
 }
 
 impl PaneState {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, show_hidden: bool) -> Self {
         let listing = DirListing::load_dir(&path);
-        let visible_indices: Vec<usize> = (0..listing.entries.len()).collect();
-        let selected_vis = if visible_indices.is_empty() { None } else { Some(0) };
-        Self {
+        let mut p = Self {
             listing,
-            visible_indices,
+            visible_indices: Vec::new(),
             saved_path: path,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             in_benchmark: false,
             scroll_y: 0.0,
-            selected_vis,
+            selected_vis: None,
             hover_vis: None,
-        }
+        };
+        p.apply_filter("", show_hidden);
+        p
     }
 
-    fn apply_filter(&mut self, query: &str) {
+    fn apply_filter(&mut self, query: &str, show_hidden: bool) {
         self.visible_indices.clear();
-        if query.is_empty() {
-            self.visible_indices.extend(0..self.listing.entries.len());
-        } else {
-            let q = query.to_lowercase();
-            for (i, e) in self.listing.entries.iter().enumerate() {
-                if self.listing.name_of(e).to_lowercase().contains(&q) {
-                    self.visible_indices.push(i);
-                }
+        let q = query.to_lowercase();
+        for (i, e) in self.listing.entries.iter().enumerate() {
+            if !show_hidden && e.is_hidden {
+                continue;
+            }
+            if q.is_empty() || self.listing.name_of(e).to_lowercase().contains(&q) {
+                self.visible_indices.push(i);
             }
         }
         self.scroll_y = 0.0;
@@ -112,21 +121,22 @@ impl PaneState {
         self.hover_vis = None;
     }
 
-    fn reload(&mut self, query: &str) {
+    fn reload(&mut self, query: &str, show_hidden: bool, sort_col: SortColumn, sort_asc: bool) {
         if self.in_benchmark {
             return;
         }
         let prev_sel = self.selected_vis;
         let prev_scroll = self.scroll_y;
         self.listing = DirListing::load_dir(&self.saved_path);
-        self.apply_filter(query);
+        self.listing.sort_by(sort_col, sort_asc);
+        self.apply_filter(query, show_hidden);
         if !self.visible_indices.is_empty() {
             self.selected_vis = prev_sel.map(|s| s.min(self.visible_indices.len() - 1)).or(Some(0));
             self.scroll_y = prev_scroll;
         }
     }
 
-    fn navigate_to(&mut self, path: PathBuf, push_history: bool, query: &str) {
+    fn navigate_to(&mut self, path: PathBuf, push_history: bool, query: &str, show_hidden: bool, sort_col: SortColumn, sort_asc: bool) {
         if push_history && !self.in_benchmark && self.listing.current_path != path {
             self.back_stack.push(self.listing.current_path.clone());
             self.forward_stack.clear();
@@ -134,7 +144,8 @@ impl PaneState {
         self.in_benchmark = false;
         self.saved_path = path.clone();
         self.listing = DirListing::load_dir(&path);
-        self.apply_filter(query);
+        self.listing.sort_by(sort_col, sort_asc);
+        self.apply_filter(query, show_hidden);
     }
 }
 
@@ -144,10 +155,13 @@ struct TabState {
 }
 
 impl TabState {
-    fn new(primary_path: PathBuf) -> Self {
+    fn new(primary_path: PathBuf, show_hidden: bool) -> Self {
         let secondary_path = std::env::current_dir().unwrap_or_else(|_| primary_path.clone());
         Self {
-            panes: [PaneState::new(primary_path), PaneState::new(secondary_path)],
+            panes: [
+                PaneState::new(primary_path, show_hidden),
+                PaneState::new(secondary_path, show_hidden),
+            ],
             active_pane: 0,
         }
     }
@@ -183,8 +197,12 @@ struct AppState {
     inspector_cache: Option<CachedInspector>,
     hits: Vec<HitRegion>,
     taskbar_hwnd: HWND,
+    main_hwnd: HWND,
     shell_mode: bool,
     force_exit: bool,
+    sort_col: SortColumn,
+    sort_asc: bool,
+    watch_gen: Arc<AtomicU64>,
     update_checking: bool,
     update_label: String,
     pending_release: Option<ReleaseInfo>,
@@ -195,11 +213,13 @@ struct AppState {
 
 const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
+const TIMER_DIR_RELOAD: usize = 79;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
+const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -274,17 +294,19 @@ impl AppState {
         let left = if w >= 620.0 { SIDEBAR_W } else { 0.0 };
         let right = if self.settings.show_inspector && w >= 820.0 { w - INSPECTOR_W } else { w };
         let pw = (right - left).max(120.0);
-        (((pw - 20.0) / (GRID_CARD_W + GRID_GAP)).floor() as usize).max(1)
+        let (card_w, _) = grid_card_dims(self.settings.icon_scale);
+        (((pw - 20.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
     }
 
     fn max_scroll(&self) -> f32 {
         let vh = self.viewport_height();
         let count = self.pane().visible_indices.len();
-        let row_h = row_h_for_scale(self.settings.font_scale);
+        let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
         let content_h = if self.settings.view_mode == ViewMode::Grid {
             let cols = self.grid_cols();
             let rows = (count + cols - 1) / cols;
-            (rows as f32) * (GRID_CARD_H + GRID_GAP)
+            let (_, card_h) = grid_card_dims(self.settings.icon_scale);
+            (rows as f32) * (card_h + GRID_GAP)
         } else {
             (count as f32) * row_h
         };
@@ -299,11 +321,12 @@ impl AppState {
 
     fn ensure_visible(&mut self, vis_idx: usize) {
         let vh = self.viewport_height();
-        let row_h = row_h_for_scale(self.settings.font_scale);
+        let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
         let (top, bot) = if self.settings.view_mode == ViewMode::Grid {
             let cols = self.grid_cols();
             let row = vis_idx / cols;
-            let step = GRID_CARD_H + GRID_GAP;
+            let (_, card_h) = grid_card_dims(self.settings.icon_scale);
+            let step = card_h + GRID_GAP;
             ((row as f32) * step, (row as f32 + 1.0) * step)
         } else {
             ((vis_idx as f32) * row_h, (vis_idx as f32 + 1.0) * row_h)
@@ -362,9 +385,54 @@ impl AppState {
         });
     }
 
+    fn start_dir_watcher(&self, dir: PathBuf) {
+        if self.main_hwnd.0.is_null() {
+            return;
+        }
+        let gen = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = self.watch_gen.clone();
+        let hwnd_raw = self.main_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            let mask = FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_SIZE
+                | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            let Ok(h) = (unsafe { FindFirstChangeNotificationW(PCWSTR(wide.as_ptr()), false, mask) }) else {
+                return;
+            };
+            if h.is_invalid() {
+                return;
+            }
+            loop {
+                if gen_arc.load(Ordering::Relaxed) != gen {
+                    break;
+                }
+                let wait = unsafe { WaitForSingleObject(h, 700) };
+                if gen_arc.load(Ordering::Relaxed) != gen {
+                    break;
+                }
+                if wait == WAIT_OBJECT_0 {
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd_raw as *mut c_void), WM_APP_DIR_CHANGED, WPARAM(0), LPARAM(0));
+                        if FindNextChangeNotification(h).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = FindCloseChangeNotification(h);
+            }
+        });
+    }
+
     fn reload_current(&mut self) {
         let q = self.search_query.clone();
-        self.pane_mut().reload(&q);
+        let sh = self.settings.show_hidden;
+        let sc = self.sort_col;
+        let sa = self.sort_asc;
+        self.pane_mut().reload(&q, sh, sc, sa);
         self.clamp_scroll();
         self.refresh_inspector();
     }
@@ -373,8 +441,12 @@ impl AppState {
         self.search_query.clear();
         self.search_focused = false;
         self.context_menu = None;
-        self.pane_mut().navigate_to(path, push_history, "");
+        let sh = self.settings.show_hidden;
+        let sc = self.sort_col;
+        let sa = self.sort_asc;
+        self.pane_mut().navigate_to(path.clone(), push_history, "", sh, sc, sa);
         self.refresh_inspector();
+        self.start_dir_watcher(path);
     }
 
     fn activate_selected(&mut self, hwnd: HWND) {
@@ -485,7 +557,8 @@ impl AppState {
             ContextAction::Open => self.activate_selected(hwnd),
             ContextAction::OpenNewTab => {
                 if let Some((p, true)) = cm_target {
-                    self.tabs.push(TabState::new(p));
+                    let sh = self.settings.show_hidden;
+                    self.tabs.push(TabState::new(p, sh));
                     self.active_tab = self.tabs.len() - 1;
                     self.refresh_inspector();
                 }
@@ -742,7 +815,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
         settings: settings.clone(),
         favorites: default_favorites(),
         drives: scan_drives(),
-        tabs: vec![TabState::new(start_dir)],
+        tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
         active_tab: 0,
         search_query: String::new(),
         search_focused: false,
@@ -754,13 +827,17 @@ pub fn run(shell_mode: bool) -> Result<()> {
         inspector_cache: None,
         hits: Vec::with_capacity(128),
         taskbar_hwnd: HWND::default(),
+        main_hwnd: HWND::default(),
         shell_mode,
         force_exit: false,
+        sort_col: SortColumn::Name,
+        sort_asc: true,
+        watch_gen: Arc::new(AtomicU64::new(0)),
         update_checking: false,
         update_label: format!("Проверить обновления на GitHub (v{})", CURRENT_VERSION),
         pending_release: None,
-        width: 1140,
-        height: 700,
+        width: 1180,
+        height: 720,
         dpi: 96.0,
     });
     state.refresh_inspector();
@@ -796,6 +873,8 @@ pub fn run(shell_mode: bool) -> Result<()> {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
         let st = &mut *state_ptr;
+        st.main_hwnd = hwnd;
+        st.start_dir_watcher(start_dir);
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         if st.settings.hide_windows_taskbar {
             set_windows_taskbar_visible(false);
@@ -824,6 +903,57 @@ pub fn run(shell_mode: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn toggle_pin_app_from_taskbar(main_hwnd: HWND, exe_path: String) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            if let Some(pos) = st.settings.pinned_apps.iter().position(|p| p.eq_ignore_ascii_case(&exe_path)) {
+                st.settings.pinned_apps.remove(pos);
+            } else {
+                st.settings.pinned_apps.push(exe_path);
+            }
+            st.sync_settings(main_hwnd);
+        }
+    }
+}
+
+pub fn toggle_taskbar_style_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.taskbar_style = match st.settings.taskbar_style {
+                TaskbarStyle::FullWidth => TaskbarStyle::FloatingDock,
+                TaskbarStyle::FloatingDock => TaskbarStyle::FullWidth,
+            };
+            st.sync_settings(main_hwnd);
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
+}
+
+pub fn toggle_taskbar_compact_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.taskbar_compact = !st.settings.taskbar_compact;
+            st.sync_settings(main_hwnd);
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
 }
 
 pub fn trigger_rollback_from_taskbar(main_hwnd: HWND) {
@@ -980,7 +1110,15 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == TIMER_AUTO_UPDATE {
                 let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
                 state.start_update_check(hwnd, true);
+            } else if wparam.0 == TIMER_DIR_RELOAD {
+                let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
+                state.reload_current();
+                let _ = InvalidateRect(hwnd, None, false);
             }
+            LRESULT(0)
+        }
+        WM_APP_DIR_CHANGED => {
+            let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, 250, None);
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -1042,6 +1180,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if !state.force_exit && (state.shell_mode || (state.settings.taskbar_enabled && state.settings.hide_windows_taskbar)) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 return LRESULT(0);
             }
             let _ = DestroyWindow(hwnd);
@@ -1203,6 +1342,8 @@ unsafe extern "system" fn wnd_proc(
                 can_forward: !cur_pane.forward_stack.is_empty(),
                 settings_open: state.settings_open,
                 hover_close_btn: state.hover_close_btn,
+                sort_col: state.sort_col,
+                sort_asc: state.sort_asc,
                 update_btn_label: &state.update_label,
                 update_available: state.pending_release.is_some(),
             };
@@ -1353,7 +1494,10 @@ unsafe extern "system" fn wnd_proc(
                         if i < state.tabs.len() {
                             state.active_tab = i;
                             let q = state.search_query.clone();
-                            state.pane_mut().apply_filter(&q);
+                            let sh = state.settings.show_hidden;
+                            state.pane_mut().apply_filter(&q, sh);
+                            let p = state.pane().saved_path.clone();
+                            state.start_dir_watcher(p);
                             state.refresh_inspector();
                         }
                     }
@@ -1368,7 +1512,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ClickAction::NewTab => {
                         let p = state.pane().saved_path.clone();
-                        state.tabs.push(TabState::new(p));
+                        let sh = state.settings.show_hidden;
+                        state.tabs.push(TabState::new(p, sh));
                         state.active_tab = state.tabs.len() - 1;
                         state.search_query.clear();
                         state.refresh_inspector();
@@ -1395,7 +1540,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ClickAction::ClearSearch => {
                         state.search_query.clear();
-                        state.pane_mut().apply_filter("");
+                        let sh = state.settings.show_hidden;
+                        state.pane_mut().apply_filter("", sh);
                         state.refresh_inspector();
                     }
                     ClickAction::SetViewMode(vm) => {
@@ -1456,13 +1602,47 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ClickAction::FontScaleDown => {
                         state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
-                        state.settings.save();
+                        state.sync_settings(hwnd);
                         state.clamp_scroll();
                     }
                     ClickAction::FontScaleUp => {
                         state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
-                        state.settings.save();
+                        state.sync_settings(hwnd);
                         state.clamp_scroll();
+                    }
+                    ClickAction::IconScaleDown => {
+                        state.settings.icon_scale = (state.settings.icon_scale - 0.10).clamp(0.85, 1.65);
+                        state.sync_settings(hwnd);
+                        state.clamp_scroll();
+                    }
+                    ClickAction::IconScaleUp => {
+                        state.settings.icon_scale = (state.settings.icon_scale + 0.10).clamp(0.85, 1.65);
+                        state.sync_settings(hwnd);
+                        state.clamp_scroll();
+                    }
+                    ClickAction::ToggleShowHidden => {
+                        state.settings.show_hidden = !state.settings.show_hidden;
+                        state.settings.save();
+                        let q = state.search_query.clone();
+                        let sh = state.settings.show_hidden;
+                        state.pane_mut().apply_filter(&q, sh);
+                        state.refresh_inspector();
+                        state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
+                    }
+                    ClickAction::SortBy(col) => {
+                        if state.sort_col == col {
+                            state.sort_asc = !state.sort_asc;
+                        } else {
+                            state.sort_col = col;
+                            state.sort_asc = true;
+                        }
+                        let sc = state.sort_col;
+                        let sa = state.sort_asc;
+                        let q = state.search_query.clone();
+                        let sh = state.settings.show_hidden;
+                        state.pane_mut().listing.sort_by(sc, sa);
+                        state.pane_mut().apply_filter(&q, sh);
+                        state.refresh_inspector();
                     }
                     ClickAction::CheckOrApplyUpdate => {
                         if state.pending_release.is_some() {
@@ -1517,10 +1697,11 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if state.search_focused && !state.settings_open {
+                let sh = state.settings.show_hidden;
                 if ch_code == 8 {
                     state.search_query.pop();
                     let q = state.search_query.clone();
-                    state.pane_mut().apply_filter(&q);
+                    state.pane_mut().apply_filter(&q, sh);
                     state.refresh_inspector();
                     let _ = InvalidateRect(hwnd, None, false);
                 } else if ch_code >= 32 {
@@ -1528,7 +1709,7 @@ unsafe extern "system" fn wnd_proc(
                         if !ch.is_control() {
                             state.search_query.push(ch);
                             let q = state.search_query.clone();
-                            state.pane_mut().apply_filter(&q);
+                            state.pane_mut().apply_filter(&q, sh);
                             state.refresh_inspector();
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -1562,7 +1743,8 @@ unsafe extern "system" fn wnd_proc(
                 } else if state.search_focused || !state.search_query.is_empty() {
                     state.search_focused = false;
                     state.search_query.clear();
-                    state.pane_mut().apply_filter("");
+                    let sh = state.settings.show_hidden;
+                    state.pane_mut().apply_filter("", sh);
                     state.refresh_inspector();
                 }
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1597,6 +1779,17 @@ unsafe extern "system" fn wnd_proc(
             }
             if ctrl && vk == VK_D.0 {
                 state.execute_context_action(hwnd, ContextAction::Duplicate);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_H.0 {
+                state.settings.show_hidden = !state.settings.show_hidden;
+                state.settings.save();
+                let q = state.search_query.clone();
+                let sh = state.settings.show_hidden;
+                state.pane_mut().apply_filter(&q, sh);
+                state.refresh_inspector();
+                state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -1649,7 +1842,8 @@ unsafe extern "system" fn wnd_proc(
                 state.show_toast(hwnd, "Шрифт сброшен (110%)");
             } else if ctrl && vk == VK_T.0 {
                 let p = state.pane().saved_path.clone();
-                state.tabs.push(TabState::new(p));
+                let sh = state.settings.show_hidden;
+                state.tabs.push(TabState::new(p, sh));
                 state.active_tab = state.tabs.len() - 1;
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
@@ -1677,7 +1871,7 @@ unsafe extern "system" fn wnd_proc(
                     let p = state.pane_mut();
                     p.in_benchmark = true;
                     p.listing = DirListing::load_benchmark(50_000);
-                    p.apply_filter("");
+                    p.apply_filter("", true);
                     state.refresh_inspector();
                 }
             } else if vk == VK_BACK.0 {

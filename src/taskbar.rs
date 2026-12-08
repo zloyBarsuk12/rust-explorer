@@ -16,6 +16,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
@@ -28,6 +29,9 @@ use crate::icons::{
 use crate::renderer::current_private_or_ws_mb;
 use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
 use crate::sys_controls::*;
+use crate::task_menu::{
+    create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
+};
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
     trigger_rollback_from_taskbar,
@@ -47,7 +51,8 @@ struct TaskGroup {
 #[derive(Clone)]
 enum TaskAction {
     ToggleStart,
-    ActivateWindow(HWND),
+    ActivateWindow { hwnd: HWND, pid: u32, is_self: bool },
+    LaunchPinned(PathBuf),
     OpenSettings,
     SwitchLanguage,
     ToggleControlCenter,
@@ -199,11 +204,14 @@ pub struct TaskbarState {
     start_hwnd: HWND,
     cc_hwnd: HWND,
     cal_hwnd: HWND,
+    tm_hwnd: HWND,
     last_external_fg: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
+    pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
+    dpi: f32,
     text_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
     tiny_center_fmt: IDWriteTextFormat,
@@ -252,7 +260,7 @@ pub fn set_windows_taskbar_visible(visible: bool) {
         if !visible {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
             let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - 48 };
+            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - 54 };
             let _ = SystemParametersInfoW(
                 SPI_SETWORKAREA,
                 0,
@@ -516,18 +524,25 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     apply_popup_backdrop(cal_hwnd, settings, true);
 
     // 4. Taskbar Window
-    let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar);
+    let init_dpi = unsafe {
+        let d = GetDpiForWindow(main_hwnd);
+        if d > 0 { d as f32 } else { 96.0 }
+    };
+    let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar, init_dpi, settings.icon_scale);
     let state = Box::new(TaskbarState {
         hwnd: HWND::default(),
         main_hwnd,
         start_hwnd,
         cc_hwnd,
         cal_hwnd,
+        tm_hwnd: HWND::default(),
         last_external_fg: main_hwnd,
         factory,
         target: None,
         loaded_theme: None,
         icon_cache: HashMap::with_capacity(32),
+        pinned_icon_cache: HashMap::with_capacity(16),
+        dpi: init_dpi,
         text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         tiny_center_fmt: mk_fmt(10.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -580,6 +595,11 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
 
     apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
     unsafe {
+        (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
+        let d = GetDpiForWindow(hwnd);
+        if d > 0 {
+            (*state_ptr).dpi = d as f32;
+        }
         refresh_windows(&mut *state_ptr);
         let _ = SetTimer(hwnd, 1, 800, None);
         if settings.taskbar_enabled {
@@ -633,12 +653,30 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
             }
         }
 
-        let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar);
+        update_task_menu_settings(state.tm_hwnd, settings);
+
+        let d = GetDpiForWindow(hwnd);
+        if d > 0 {
+            state.dpi = d as f32;
+        }
+        let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar, state.dpi, settings.icon_scale);
         state.width = w.max(1) as u32;
         state.height = h.max(1) as u32;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         if let Some(ref target) = state.target {
+            target.SetDpi(state.dpi, state.dpi);
             let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
+        }
+        if settings.hide_windows_taskbar {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - h };
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
         }
         apply_popup_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
         let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -646,9 +684,13 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
     }
 }
 
-fn compute_taskbar_rect(style: TaskbarStyle, win_taskbar_hidden: bool) -> (i32, i32, i32, i32) {
+fn compute_taskbar_rect(style: TaskbarStyle, win_taskbar_hidden: bool, dpi: f32, icon_scale: f32) -> (i32, i32, i32, i32) {
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let scale = (dpi / 96.0).max(1.0);
+    let logical_h = (48.0 * (0.76 + 0.24 * icon_scale.clamp(0.85, 1.65))).round().clamp(44.0, 62.0);
+    let phys_h = (logical_h * scale).round() as i32;
+
     let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh };
     if !win_taskbar_hidden {
         unsafe {
@@ -663,13 +705,12 @@ fn compute_taskbar_rect(style: TaskbarStyle, win_taskbar_hidden: bool) -> (i32, 
     let base_bottom = if win_taskbar_hidden { sh } else { work.bottom };
 
     match style {
-        TaskbarStyle::FullWidth => (0, base_bottom - 48, sw, 48),
+        TaskbarStyle::FullWidth => (0, base_bottom - phys_h, sw, phys_h),
         TaskbarStyle::FloatingDock => {
-            let w = (sw - 260).clamp(620, 960);
-            let h = 48;
+            let w = (sw - 220).clamp((620.0 * scale) as i32, (1100.0 * scale) as i32);
             let x = (sw - w) / 2;
-            let y = base_bottom - h - 10;
-            (x, y, w, h)
+            let y = base_bottom - phys_h - (10.0 * scale) as i32;
+            (x, y, w, phys_h)
         }
     }
 }
@@ -709,6 +750,7 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
         || hwnd == state.start_hwnd
         || hwnd == state.cc_hwnd
         || hwnd == state.cal_hwnd
+        || hwnd == state.tm_hwnd
         || !IsWindowVisible(hwnd).as_bool()
     {
         return false;
@@ -739,6 +781,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         && fg != state.start_hwnd
         && fg != state.cc_hwnd
         && fg != state.cal_hwnd
+        && fg != state.tm_hwnd
     {
         state.last_external_fg = fg;
     }
@@ -871,8 +914,8 @@ impl TaskbarState {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
@@ -884,6 +927,7 @@ impl TaskbarState {
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
             self.loaded_theme = None;
             self.icon_cache.clear();
+            self.pinned_icon_cache.clear();
         }
 
         if self.loaded_theme != Some(self.settings.theme) {
@@ -920,8 +964,9 @@ impl TaskbarState {
         self.hits.clear();
         self.ensure_target()?;
         let target = self.target.as_ref().unwrap().clone();
-        let w = self.width as f32;
-        let h = self.height as f32;
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w = self.width as f32 / scale;
+        let h = self.height as f32 / scale;
 
         let b_dock = self.b_dock.as_ref().unwrap().clone();
         let b_pill = self.b_pill.as_ref().unwrap().clone();
@@ -944,11 +989,50 @@ impl TaskbarState {
         if self.icon_cache.len() > 64 {
             self.icon_cache.clear();
         }
+        if self.pinned_icon_cache.len() > 32 {
+            self.pinned_icon_cache.clear();
+        }
         let groups = self.groups.clone();
         for g in &groups {
             if !g.is_self && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
                 if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, g.hicon) } {
                     self.icon_cache.insert(g.hicon, bmp);
+                }
+            }
+        }
+
+        // Determine pinned apps that are not currently running
+        let mut running_exes: Vec<String> = Vec::new();
+        if !self.settings.pinned_apps.is_empty() {
+            for g in &groups {
+                if !g.is_self && g.pid != 0 {
+                    if let Some(p) = get_process_exe_path(g.pid) {
+                        running_exes.push(p.to_string_lossy().to_lowercase());
+                    }
+                }
+            }
+        }
+        let unrunning_pinned: Vec<String> = self
+            .settings
+            .pinned_apps
+            .iter()
+            .filter(|p| {
+                let low = p.to_lowercase();
+                !running_exes.iter().any(|r| r == &low)
+            })
+            .cloned()
+            .collect();
+
+        for p in &unrunning_pinned {
+            if !self.pinned_icon_cache.contains_key(p) {
+                let hicon = resolve_shortcut_hicon(std::path::Path::new(p));
+                if hicon != 0 {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
+                        self.pinned_icon_cache.insert(p.clone(), bmp);
+                    }
+                    unsafe {
+                        let _ = DestroyIcon(HICON(hicon as *mut c_void));
+                    }
                 }
             }
         }
@@ -960,11 +1044,15 @@ impl TaskbarState {
             target.DrawLine(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D_POINT_2F { x: w, y: 0.5 }, &b_border, 1.0, None);
         }
 
-        let start_w = if self.settings.taskbar_compact { 40.0 } else { 82.0 };
-        let item_w = if self.settings.taskbar_compact { 40.0 } else { 142.0 };
-        let max_apps_space = (w - 310.0 - start_w).max(80.0);
-        let visible_count = ((max_apps_space / (item_w + 6.0)).floor() as usize).min(groups.len());
-        let total_strip_w = start_w + 10.0 + (visible_count as f32) * (item_w + 6.0);
+        let icon_px = (22.0 * self.settings.icon_scale).clamp(18.0, 34.0);
+        let start_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 86.0 };
+        let item_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 148.0 };
+        let max_apps_space = (w - 315.0 - start_w).max(80.0);
+        let max_slots = (max_apps_space / (item_w + 6.0)).floor() as usize;
+        let vis_pinned = unrunning_pinned.len().min(max_slots);
+        let vis_running = groups.len().min(max_slots.saturating_sub(vis_pinned));
+        let total_items = vis_pinned + vis_running;
+        let total_strip_w = start_w + 10.0 + (total_items as f32) * (item_w + 6.0);
 
         let mut x = if self.settings.taskbar_style == TaskbarStyle::FullWidth {
             ((w - total_strip_w) * 0.5).max(14.0)
@@ -981,12 +1069,15 @@ impl TaskbarState {
                 &D2D1_ROUNDED_RECT { rect: start_r, radiusX: 9.0, radiusY: 9.0 },
                 if start_vis || self.hover_hit == Some(start_idx) { &b_soft } else { &b_pill },
             );
-            let gx = if self.settings.taskbar_compact { x + 12.0 } else { x + 11.0 };
-            let gy = h * 0.5 - 8.0;
-            for (dx, dy) in [(0.0, 0.0), (9.0, 0.0), (0.0, 9.0), (9.0, 9.0)] {
+            let sq = (icon_px * 0.34).clamp(6.5, 10.5);
+            let gap = 2.0;
+            let grid_s = sq * 2.0 + gap;
+            let gx = if self.settings.taskbar_compact { x + (start_w - grid_s) * 0.5 } else { x + 11.0 };
+            let gy = (h - grid_s) * 0.5;
+            for (dx, dy) in [(0.0, 0.0), (sq + gap, 0.0), (0.0, sq + gap), (sq + gap, sq + gap)] {
                 target.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: gx + dx, top: gy + dy, right: gx + dx + 7.0, bottom: gy + dy + 7.0 },
+                        rect: D2D_RECT_F { left: gx + dx, top: gy + dy, right: gx + dx + sq, bottom: gy + dy + sq },
                         radiusX: 1.8,
                         radiusY: 1.8,
                     },
@@ -995,7 +1086,7 @@ impl TaskbarState {
             }
         }
         if !self.settings.taskbar_compact {
-            self.draw_str(&target, "Пуск", &small_fmt, D2D_RECT_F { left: x + 30.0, top: 5.0, right: x + start_w - 6.0, bottom: h - 5.0 }, &b_text);
+            self.draw_str(&target, "Пуск", &small_fmt, D2D_RECT_F { left: x + 32.0, top: 5.0, right: x + start_w - 6.0, bottom: h - 5.0 }, &b_text);
         }
         self.hits.push(TaskHit { left: start_r.left, right: start_r.right, action: TaskAction::ToggleStart });
         x += start_w + 10.0;
@@ -1004,8 +1095,41 @@ impl TaskbarState {
             target.DrawLine(D2D_POINT_2F { x: x - 5.0, y: 12.0 }, D2D_POINT_2F { x: x - 5.0, y: h - 12.0 }, &b_border, 1.0, None);
         }
 
-        // 2. App Icons
-        for g in groups.iter().take(visible_count) {
+        // 2a. Pinned (not currently running) App Icons
+        for p in unrunning_pinned.iter().take(vis_pinned) {
+            let hit_i = self.hits.len();
+            let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
+            unsafe {
+                if self.hover_hit == Some(hit_i) {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
+                }
+                let ix = if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 };
+                let iy = (h - icon_px) * 0.5;
+                if let Some(bmp) = self.pinned_icon_cache.get(p) {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                        0.92,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
+                }
+            }
+            if !self.settings.taskbar_compact {
+                let stem = std::path::Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App");
+                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: x + icon_px + 16.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_muted);
+            }
+            self.hits.push(TaskHit { left: r.left, right: r.right, action: TaskAction::LaunchPinned(PathBuf::from(p)) });
+            x += item_w + 6.0;
+        }
+
+        // 2b. Running App Icons
+        for g in groups.iter().take(vis_running) {
             let hit_i = self.hits.len();
             let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
             unsafe {
@@ -1016,21 +1140,21 @@ impl TaskbarState {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
                 }
 
-                let ix = if self.settings.taskbar_compact { x + (item_w - 22.0) * 0.5 } else { x + 10.0 };
-                let iy = (h - 22.0) * 0.5 - 1.0;
+                let ix = if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 };
+                let iy = (h - icon_px) * 0.5 - 1.0;
 
                 if g.is_self {
-                    draw_folder_icon(&target, ix, iy + 3.0, 1.1, &b_fback, &b_ffront);
+                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_fback, &b_ffront);
                 } else if let Some(bmp) = self.icon_cache.get(&g.hicon) {
                     target.DrawBitmap(
                         bmp,
-                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + 22.0, bottom: iy + 22.0 }),
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
                 } else {
-                    draw_folder_icon(&target, ix, iy + 3.0, 1.05, &b_muted, &b_accent);
+                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
                 }
 
                 let ind_w = if g.active { 16.0 } else { 6.0 };
@@ -1058,10 +1182,18 @@ impl TaskbarState {
             }
 
             if !self.settings.taskbar_compact {
-                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: x + 38.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
+                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: x + icon_px + 16.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
             }
 
-            self.hits.push(TaskHit { left: r.left, right: r.right, action: TaskAction::ActivateWindow(g.primary_hwnd) });
+            self.hits.push(TaskHit {
+                left: r.left,
+                right: r.right,
+                action: TaskAction::ActivateWindow {
+                    hwnd: g.primary_hwnd,
+                    pid: g.pid,
+                    is_self: g.is_self,
+                },
+            });
             x += item_w + 6.0;
         }
 
@@ -1152,6 +1284,7 @@ impl TaskbarState {
         if hr.is_err() {
             self.target = None;
             self.icon_cache.clear();
+            self.pinned_icon_cache.clear();
         }
         Ok(())
     }
@@ -1599,19 +1732,22 @@ impl StartMenuState {
         let vis_n = (((body_bot - list_top) / row_h).ceil() as usize) + 2;
         let end = (first + vis_n).min(total);
 
-        if self.icon_cache.len() > 80 {
+        if self.icon_cache.len() > 48 {
             self.icon_cache.clear();
         }
 
         for fi in first..end {
             let app_idx = self.filtered[fi];
-            if self.apps[app_idx].hicon == 0 {
-                self.apps[app_idx].hicon = resolve_shortcut_hicon(&self.apps[app_idx].path);
-            }
-            let hicon = self.apps[app_idx].hicon;
-            if hicon != 0 && !self.icon_cache.contains_key(&hicon) {
-                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
-                    self.icon_cache.insert(hicon, bmp);
+            let key = app_idx as isize;
+            if !self.icon_cache.contains_key(&key) {
+                let hicon = resolve_shortcut_hicon(&self.apps[app_idx].path);
+                if hicon != 0 {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
+                        self.icon_cache.insert(key, bmp);
+                    }
+                    unsafe {
+                        let _ = DestroyIcon(HICON(hicon as *mut c_void));
+                    }
                 }
             }
 
@@ -1626,7 +1762,7 @@ impl StartMenuState {
                 }
             }
 
-            if let Some(bmp) = self.icon_cache.get(&hicon) {
+            if let Some(bmp) = self.icon_cache.get(&key) {
                 unsafe {
                     target.DrawBitmap(
                         bmp,
@@ -1807,7 +1943,7 @@ unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
 }
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
-    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd] {
+    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd] {
         if !h.0.is_null() {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -1828,6 +1964,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let state = &mut *ptr;
+    let scale = (state.dpi / 96.0).max(1.0);
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1837,7 +1974,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let mut h_idx = None;
             for (i, hit) in state.hits.iter().enumerate() {
                 if x >= hit.left && x <= hit.right {
@@ -1857,7 +1994,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let _ = GetCursorPos(&mut pt);
             let mut tb_rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut tb_rect);
-            let rel_x = (pt.x - tb_rect.left) as f32;
+            let rel_x = (pt.x - tb_rect.left) as f32 / scale;
             if rel_x >= state.tray_rect_x.0 - 10.0 && rel_x <= state.tray_rect_x.1 + 10.0 {
                 let delta = ((wparam.0 >> 16) as i16) as f32;
                 let step = if delta > 0.0 { 0.05 } else { -0.05 };
@@ -1870,11 +2007,11 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_MBUTTONDOWN => {
             // Middle-click on an app icon closes that window cleanly
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             for hit in &state.hits {
                 if x >= hit.left && x <= hit.right {
-                    if let TaskAction::ActivateWindow(target) = hit.action {
-                        if target != state.main_hwnd {
+                    if let TaskAction::ActivateWindow { hwnd: target, is_self, .. } = hit.action {
+                        if !is_self && target != state.main_hwnd {
                             let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                     }
@@ -1883,13 +2020,154 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let x = phys_x / scale;
+            let mut chosen = None;
+            for hit in &state.hits {
+                if x >= hit.left && x <= hit.right {
+                    chosen = Some(hit.action.clone());
+                    break;
+                }
+            }
+            hide_all_flyouts(state);
+            let mut tb_rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut tb_rect);
+            let screen_x = tb_rect.left + phys_x as i32;
+
+            let items: Vec<TmItem> = match chosen {
+                Some(TaskAction::ActivateWindow { hwnd: target, pid, is_self }) => {
+                    let mut v = Vec::new();
+                    v.push(TmItem {
+                        label: "Развернуть / Показать".to_string(),
+                        danger: false,
+                        action: TmAction::Restore(target),
+                    });
+                    v.push(TmItem {
+                        label: "Свернуть окно".to_string(),
+                        danger: false,
+                        action: TmAction::Minimize(target),
+                    });
+                    let ex = GetWindowLongW(target, GWL_EXSTYLE) as u32;
+                    let is_top = (ex & WS_EX_TOPMOST.0) != 0;
+                    v.push(TmItem {
+                        label: if is_top { "✓ Поверх всех окон".to_string() } else { "Поверх всех окон".to_string() },
+                        danger: false,
+                        action: TmAction::ToggleTopMost(target),
+                    });
+                    if !is_self && pid != 0 {
+                        if let Some(exe_path) = get_process_exe_path(pid) {
+                            let exe_str = exe_path.to_string_lossy().to_string();
+                            let is_pinned = state
+                                .settings
+                                .pinned_apps
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&exe_str));
+                            v.push(TmItem {
+                                label: if is_pinned {
+                                    "Открепить от панели".to_string()
+                                } else {
+                                    "Закрепить на панели".to_string()
+                                },
+                                danger: false,
+                                action: TmAction::TogglePin(exe_str),
+                            });
+                            v.push(TmItem {
+                                label: "Открыть папку программы".to_string(),
+                                danger: false,
+                                action: TmAction::OpenExeFolder(exe_path),
+                            });
+                        }
+                    }
+                    if !is_self {
+                        v.push(TmItem {
+                            label: "Закрыть окно".to_string(),
+                            danger: false,
+                            action: TmAction::CloseWindow(target),
+                        });
+                        if pid != 0 {
+                            v.push(TmItem {
+                                label: "Завершить процесс (Kill)".to_string(),
+                                danger: true,
+                                action: TmAction::KillProcess(pid),
+                            });
+                        }
+                    }
+                    v
+                }
+                Some(TaskAction::LaunchPinned(path)) => {
+                    let exe_str = path.to_string_lossy().to_string();
+                    vec![
+                        TmItem {
+                            label: "Запустить программу".to_string(),
+                            danger: false,
+                            action: TmAction::LaunchExe(path.clone()),
+                        },
+                        TmItem {
+                            label: "Открыть папку программы".to_string(),
+                            danger: false,
+                            action: TmAction::OpenExeFolder(path),
+                        },
+                        TmItem {
+                            label: "Открепить от панели".to_string(),
+                            danger: true,
+                            action: TmAction::TogglePin(exe_str),
+                        },
+                    ]
+                }
+                _ => {
+                    vec![
+                        TmItem {
+                            label: "Диспетчер задач".to_string(),
+                            danger: false,
+                            action: TmAction::OpenTaskManager,
+                        },
+                        TmItem {
+                            label: "Свернуть все окна (Win+D)".to_string(),
+                            danger: false,
+                            action: TmAction::ShowDesktop,
+                        },
+                        TmItem {
+                            label: if state.settings.taskbar_style == TaskbarStyle::FullWidth {
+                                "Стиль: Плавающий док".to_string()
+                            } else {
+                                "Стиль: Во всю ширину".to_string()
+                            },
+                            danger: false,
+                            action: TmAction::ToggleDockStyle,
+                        },
+                        TmItem {
+                            label: if state.settings.taskbar_compact {
+                                "Показать подписи окон".to_string()
+                            } else {
+                                "Компактные иконки (Win 11)".to_string()
+                            },
+                            danger: false,
+                            action: TmAction::ToggleCompact,
+                        },
+                        TmItem {
+                            label: "Настройки Rust Shell".to_string(),
+                            danger: false,
+                            action: TmAction::OpenSettings,
+                        },
+                        TmItem {
+                            label: "Откатить Shell (explorer.exe)".to_string(),
+                            danger: true,
+                            action: TmAction::Rollback,
+                        },
+                    ]
+                }
+            };
+            show_task_menu(state.tm_hwnd, screen_x, tb_rect.top, items);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let _ = state.render();
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let mut chosen = None;
             for hit in &state.hits {
                 if x >= hit.left && x <= hit.right {
@@ -1913,7 +2191,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 (*sptr).apply_query();
                                 (*sptr).pending_power = None;
                             }
-                            let sx = (tb_rect.left + btn_left as i32).clamp(10, sw - START_W - 10);
+                            let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, sw - START_W - 10);
                             let sy = (tb_rect.top - START_H - 10).max(10);
                             let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, START_W, START_H, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.start_hwnd);
@@ -1930,7 +2208,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 (*cptr).volume = v;
                                 (*cptr).muted = m;
                             }
-                            let cx = (tb_rect.left + btn_right as i32 - CC_W).clamp(10, sw - CC_W - 10);
+                            let cx = (tb_rect.left + (btn_right * scale) as i32 - CC_W).clamp(10, sw - CC_W - 10);
                             let cy = (tb_rect.top - CC_H - 10).max(10);
                             let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, CC_W, CC_H, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cc_hwnd);
@@ -1955,7 +2233,11 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     TaskAction::ShowDesktop => {
                         toggle_show_desktop_state(state);
                     }
-                    TaskAction::ActivateWindow(target) => {
+                    TaskAction::LaunchPinned(path) => {
+                        hide_all_flyouts(state);
+                        open_shell_target(&path.to_string_lossy());
+                    }
+                    TaskAction::ActivateWindow { hwnd: target, .. } => {
                         hide_all_flyouts(state);
                         let fg = GetForegroundWindow();
                         if !IsWindowVisible(target).as_bool() {
@@ -1985,7 +2267,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_DESTROY => {
-            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd] {
+            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd] {
                 if !h.0.is_null() {
                     let _ = DestroyWindow(h);
                 }

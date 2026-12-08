@@ -1,3 +1,4 @@
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -11,6 +12,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -234,6 +238,37 @@ pub fn resolve_shortcut_hicon(path: &Path) -> isize {
     } else {
         0
     }
+}
+
+/// Returns the full `.exe` path for a running PID (for taskbar "Open folder" & "Pin app").
+pub fn get_process_exe_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(handle);
+        if ok.is_ok() && len > 0 {
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        } else {
+            None
+        }
+    }
+}
+
+/// Force-terminates a frozen process by PID cleanly without flashing a console window.
+pub fn kill_process_by_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill.exe")
+        .args(["/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 /// Computes `(first_weekday_mon0..=6, days_in_month)` for a given `(year, month 1..=12)`.

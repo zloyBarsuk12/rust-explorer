@@ -267,6 +267,9 @@ pub struct AppSettings {
     pub hide_windows_taskbar: bool,
     pub auto_check_updates: bool,
     pub font_scale: f32,
+    pub icon_scale: f32,
+    pub show_hidden: bool,
+    pub pinned_apps: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -281,7 +284,10 @@ impl Default for AppSettings {
             taskbar_enabled: true,
             hide_windows_taskbar: false,
             auto_check_updates: true,
-            font_scale: 1.10,
+            font_scale: 1.15,
+            icon_scale: 1.25,
+            show_hidden: false,
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -325,6 +331,17 @@ impl AppSettings {
                             s.font_scale = val.clamp(0.85, 1.50);
                         }
                     }
+                    "icon_scale" => {
+                        if let Ok(val) = v.parse::<f32>() {
+                            s.icon_scale = val.clamp(0.85, 1.65);
+                        }
+                    }
+                    "show_hidden" => s.show_hidden = v == "true",
+                    "pinned_app" => {
+                        if !v.is_empty() && !s.pinned_apps.iter().any(|p| p.eq_ignore_ascii_case(v)) {
+                            s.pinned_apps.push(v.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -343,8 +360,8 @@ impl AppSettings {
             TaskbarStyle::FullWidth => "full",
             TaskbarStyle::FloatingDock => "dock",
         };
-        let data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\n",
+        let mut data = format!(
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -354,8 +371,15 @@ impl AppSettings {
             self.taskbar_enabled,
             self.hide_windows_taskbar,
             self.auto_check_updates,
-            self.font_scale
+            self.font_scale,
+            self.icon_scale,
+            self.show_hidden
         );
+        for p in &self.pinned_apps {
+            data.push_str("pinned_app=");
+            data.push_str(p);
+            data.push('\n');
+        }
         let _ = std::fs::write(path, data);
     }
 }

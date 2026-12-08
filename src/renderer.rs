@@ -10,7 +10,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::icons::*;
-use crate::listing::{format_date, format_size, DirListing, DriveInfo, FavoriteItem};
+use crate::listing::{format_date, format_size, DirListing, DriveInfo, FavoriteItem, SortColumn};
 use crate::settings::{AppSettings, BackdropMode, TaskbarStyle, ThemeId, ThemePalette, ViewMode};
 
 pub const TITLEBAR_H: f32 = 42.0;
@@ -18,14 +18,17 @@ pub const NAVBAR_H: f32 = 44.0;
 pub const HEADER_TOTAL_H: f32 = TITLEBAR_H + NAVBAR_H;
 pub const COL_HEADER_H: f32 = 28.0;
 pub const STATUS_H: f32 = 28.0;
-pub const SIDEBAR_W: f32 = 196.0;
-pub const INSPECTOR_W: f32 = 220.0;
+pub const SIDEBAR_W: f32 = 228.0;
+pub const INSPECTOR_W: f32 = 224.0;
 pub const ROW_H: f32 = 32.0;
-pub fn row_h_for_scale(font_scale: f32) -> f32 {
-    (ROW_H * font_scale.clamp(0.85, 1.50)).round().max(28.0)
+pub fn row_h_for_scale(font_scale: f32, icon_scale: f32) -> f32 {
+    let s = font_scale.max(icon_scale * 0.92).clamp(0.85, 1.55);
+    (ROW_H * s).round().max(30.0)
 }
-pub const GRID_CARD_W: f32 = 128.0;
-pub const GRID_CARD_H: f32 = 96.0;
+pub fn grid_card_dims(icon_scale: f32) -> (f32, f32) {
+    let s = icon_scale.clamp(0.85, 1.65);
+    ((124.0 * s).round(), (98.0 * s).round())
+}
 pub const GRID_GAP: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,10 @@ pub enum ClickAction {
     ToggleHideWinTaskbar,
     FontScaleDown,
     FontScaleUp,
+    IconScaleDown,
+    IconScaleUp,
+    ToggleShowHidden,
+    SortBy(SortColumn),
     CheckOrApplyUpdate,
     RollbackShell,
 }
@@ -165,6 +172,8 @@ pub struct RenderFrame<'a> {
     pub can_forward: bool,
     pub settings_open: bool,
     pub hover_close_btn: bool,
+    pub sort_col: SortColumn,
+    pub sort_asc: bool,
     pub update_btn_label: &'a str,
     pub update_available: bool,
 }
@@ -684,8 +693,8 @@ impl Renderer {
                     target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
                 }
                 draw_drive_icon(&target, 18.0, sy + 9.0, &b_muted);
-                self.draw_str(&target, &drv.label, &f_bold, D2D_RECT_F { left: 38.0, top: sy + 4.0, right: 108.0, bottom: sy + 22.0 }, &b_text);
-                self.draw_str(&target, &drv.stats, &f_right, D2D_RECT_F { left: 95.0, top: sy + 4.0, right: SIDEBAR_W - 18.0, bottom: sy + 22.0 }, &b_muted);
+                self.draw_str(&target, &drv.label, &f_bold, D2D_RECT_F { left: 38.0, top: sy + 4.0, right: 112.0, bottom: sy + 22.0 }, &b_text);
+                self.draw_str(&target, &drv.stats, &f_right, D2D_RECT_F { left: 108.0, top: sy + 4.0, right: SIDEBAR_W - 16.0, bottom: sy + 22.0 }, &b_muted);
 
                 let bar_bg = D2D_RECT_F { left: 18.0, top: sy + 29.0, right: SIDEBAR_W - 18.0, bottom: sy + 35.0 };
                 let fill_w = (bar_bg.right - bar_bg.left) * drv.used_ratio;
@@ -710,13 +719,13 @@ impl Renderer {
 
         if frame.settings.view_mode == ViewMode::DualPane && frame.secondary.is_some() {
             let mid = (content_left + content_right) * 0.5;
-            self.draw_pane(&target, 0, &frame.primary, ViewMode::List, D2D_RECT_F { left: content_left, top: body_top, right: mid, bottom: body_bot }, true, hits);
+            self.draw_pane(&target, 0, &frame.primary, ViewMode::List, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, D2D_RECT_F { left: content_left, top: body_top, right: mid, bottom: body_bot }, true, hits);
             unsafe {
                 target.DrawLine(D2D_POINT_2F { x: mid, y: body_top }, D2D_POINT_2F { x: mid, y: body_bot }, &b_border, 1.0, None);
             }
-            self.draw_pane(&target, 1, frame.secondary.as_ref().unwrap(), ViewMode::List, D2D_RECT_F { left: mid, top: body_top, right: content_right, bottom: body_bot }, true, hits);
+            self.draw_pane(&target, 1, frame.secondary.as_ref().unwrap(), ViewMode::List, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, D2D_RECT_F { left: mid, top: body_top, right: content_right, bottom: body_bot }, true, hits);
         } else {
-            self.draw_pane(&target, 0, &frame.primary, frame.settings.view_mode, D2D_RECT_F { left: content_left, top: body_top, right: content_right, bottom: body_bot }, false, hits);
+            self.draw_pane(&target, 0, &frame.primary, frame.settings.view_mode, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, D2D_RECT_F { left: content_left, top: body_top, right: content_right, bottom: body_bot }, false, hits);
         }
 
         if show_insp {
@@ -976,6 +985,9 @@ impl Renderer {
         pane_id: usize,
         pane: &PaneRenderData,
         mode: ViewMode,
+        icon_scale: f32,
+        sort_col: SortColumn,
+        sort_asc: bool,
         bounds: D2D_RECT_F,
         show_pane_path_bar: bool,
         hits: &mut Vec<HitRegion>,
@@ -1015,11 +1027,23 @@ impl Renderer {
         if mode == ViewMode::List {
             let col_bot = list_top + COL_HEADER_H;
             let show_date = pw >= 420.0;
-            self.draw_str(target, "Имя", &f_small, D2D_RECT_F { left: bounds.left + 44.0, top: list_top, right: bounds.left + 200.0, bottom: col_bot }, &b_muted);
+            let arrow = if sort_asc { " ▲" } else { " ▼" };
+            let name_hdr = if sort_col == SortColumn::Name { format!("Имя{}", arrow) } else { "Имя".to_string() };
+            let date_hdr = if sort_col == SortColumn::Date { format!("Изменён{}", arrow) } else { "Изменён".to_string() };
+            let size_hdr = if sort_col == SortColumn::Size { format!("Размер{}", arrow) } else { "Размер".to_string() };
+
+            let name_r = D2D_RECT_F { left: bounds.left + 44.0, top: list_top, right: bounds.left + 200.0, bottom: col_bot };
+            self.draw_str(target, &name_hdr, &f_small, name_r, if sort_col == SortColumn::Name { &b_text } else { &b_muted });
+            hits.push(HitRegion { left: bounds.left + 10.0, top: list_top, right: bounds.left + 200.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Name) });
+
             if show_date {
-                self.draw_str(target, "Изменён", &f_small, D2D_RECT_F { left: bounds.right - 220.0, top: list_top, right: bounds.right - 95.0, bottom: col_bot }, &b_muted);
+                let date_r = D2D_RECT_F { left: bounds.right - 220.0, top: list_top, right: bounds.right - 102.0, bottom: col_bot };
+                self.draw_str(target, &date_hdr, &f_small, date_r, if sort_col == SortColumn::Date { &b_text } else { &b_muted });
+                hits.push(HitRegion { left: date_r.left, top: list_top, right: date_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Date) });
             }
-            self.draw_str(target, "Размер", &f_right, D2D_RECT_F { left: bounds.right - 105.0, top: list_top, right: bounds.right - 16.0, bottom: col_bot }, &b_muted);
+            let size_r = D2D_RECT_F { left: bounds.right - 102.0, top: list_top, right: bounds.right - 16.0, bottom: col_bot };
+            self.draw_str(target, &size_hdr, &f_right, size_r, if sort_col == SortColumn::Size { &b_text } else { &b_muted });
+            hits.push(HitRegion { left: size_r.left, top: list_top, right: bounds.right - 8.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Size) });
             unsafe {
                 target.DrawLine(D2D_POINT_2F { x: bounds.left + 10.0, y: col_bot }, D2D_POINT_2F { x: bounds.right - 10.0, y: col_bot }, &b_border, 1.0, None);
             }
@@ -1029,11 +1053,13 @@ impl Renderer {
                 target.PushAxisAlignedClip(&D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom }, D2D1_ANTIALIAS_MODE_ALIASED);
             }
 
-            let row_h = row_h_for_scale(self.loaded_font_scale);
+            let row_h = row_h_for_scale(self.loaded_font_scale, icon_scale);
             let total = pane.visible_indices.len();
             let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
             let vis_rows = (((bounds.bottom - list_top) / row_h).ceil() as usize) + 2;
             let end_vis = (first_vis + vis_rows).min(total);
+            let list_icon_s = (0.92 * icon_scale).clamp(0.85, 1.45);
+            let text_left_off = 24.0 + 22.0 * list_icon_s;
 
             for vi in first_vis..end_vis {
                 let ei = pane.visible_indices[vi];
@@ -1051,11 +1077,11 @@ impl Renderer {
                     }
                 }
 
-                let icon_y_off = (row_h - 16.0) * 0.5;
+                let icon_y_off = (row_h - 16.0 * list_icon_s) * 0.5;
                 if entry.is_dir {
-                    draw_folder_icon(target, bounds.left + 16.0, y + icon_y_off, 0.95, &b_fback, &b_ffront);
+                    draw_folder_icon(target, bounds.left + 16.0, y + icon_y_off, list_icon_s, &b_fback, &b_ffront);
                 } else {
-                    draw_file_icon(target, bounds.left + 18.0, y + icon_y_off - 1.0, 0.95, &b_accent, &b_soft, &b_muted);
+                    draw_file_icon(target, bounds.left + 18.0, y + icon_y_off - 1.0, list_icon_s, &b_accent, &b_soft, &b_muted);
                 }
 
                 let name_right = if show_date { bounds.right - 228.0 } else { bounds.right - 108.0 };
@@ -1063,8 +1089,8 @@ impl Renderer {
                     target,
                     pane.listing.name_of(entry),
                     if is_sel { &f_bold } else { &f_text },
-                    D2D_RECT_F { left: bounds.left + 44.0, top: y, right: name_right.max(bounds.left + 80.0), bottom: y + row_h },
-                    &b_text,
+                    D2D_RECT_F { left: bounds.left + text_left_off, top: y, right: name_right.max(bounds.left + 80.0), bottom: y + row_h },
+                    if entry.is_hidden { &b_muted } else { &b_text },
                 );
 
                 if show_date {
@@ -1100,20 +1126,22 @@ impl Renderer {
                 target.PushAxisAlignedClip(&D2D_RECT_F { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom }, D2D1_ANTIALIAS_MODE_ALIASED);
             }
 
-            let cols = (((pw - 20.0) / (GRID_CARD_W + GRID_GAP)).floor() as usize).max(1);
-            let step_y = GRID_CARD_H + GRID_GAP;
+            let (card_w, card_h) = grid_card_dims(icon_scale);
+            let cols = (((pw - 20.0) / (card_w + GRID_GAP)).floor() as usize).max(1);
+            let step_y = card_h + GRID_GAP;
             let total = pane.visible_indices.len();
             let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
             let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
             let start_vi = first_row * cols;
             let end_vi = ((first_row + vis_rows) * cols).min(total);
+            let g_icon_s = (1.75 * icon_scale).clamp(1.4, 3.0);
 
             for vi in start_vi..end_vi {
                 let row = vi / cols;
                 let col = vi % cols;
-                let cx = bounds.left + 12.0 + (col as f32) * (GRID_CARD_W + GRID_GAP);
+                let cx = bounds.left + 12.0 + (col as f32) * (card_w + GRID_GAP);
                 let cy = list_top + (row as f32) * step_y - pane.scroll_y;
-                let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + GRID_CARD_W, bottom: cy + GRID_CARD_H };
+                let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
                 let is_sel = pane.selected_vis == Some(vi);
 
                 unsafe {
@@ -1124,19 +1152,19 @@ impl Renderer {
                 let ei = pane.visible_indices[vi];
                 let entry = &pane.listing.entries[ei];
                 if entry.is_dir {
-                    draw_folder_icon(target, cx + GRID_CARD_W * 0.5 - 17.0, cy + 14.0, 1.7, &b_fback, &b_ffront);
+                    draw_folder_icon(target, cx + card_w * 0.5 - 10.0 * g_icon_s, cy + card_h * 0.14, g_icon_s, &b_fback, &b_ffront);
                 } else {
-                    draw_file_icon(target, cx + GRID_CARD_W * 0.5 - 12.0, cy + 12.0, 1.6, &b_accent, &b_soft, &b_muted);
+                    draw_file_icon(target, cx + card_w * 0.5 - 7.5 * g_icon_s, cy + card_h * 0.12, g_icon_s * 0.92, &b_accent, &b_soft, &b_muted);
                 }
 
-                self.draw_str(target, pane.listing.name_of(entry), &f_csmall, D2D_RECT_F { left: cx + 6.0, top: cy + 52.0, right: cx + GRID_CARD_W - 6.0, bottom: cy + 72.0 }, &b_text);
+                self.draw_str(target, pane.listing.name_of(entry), &f_csmall, D2D_RECT_F { left: cx + 6.0, top: cy + card_h * 0.56, right: cx + card_w - 6.0, bottom: cy + card_h * 0.77 }, if entry.is_hidden { &b_muted } else { &b_text });
 
                 let mut sbuf = std::mem::take(&mut self.size_buf);
                 format_size(entry.size, entry.is_dir, &mut sbuf);
-                self.draw_str(target, &sbuf, &f_csmall, D2D_RECT_F { left: cx + 6.0, top: cy + 72.0, right: cx + GRID_CARD_W - 6.0, bottom: cy + 90.0 }, &b_muted);
+                self.draw_str(target, &sbuf, &f_csmall, D2D_RECT_F { left: cx + 6.0, top: cy + card_h * 0.76, right: cx + card_w - 6.0, bottom: cy + card_h - 6.0 }, &b_muted);
                 self.size_buf = sbuf;
 
-                if cy + GRID_CARD_H > bounds.top && cy < bounds.bottom {
+                if cy + card_h > bounds.top && cy < bounds.bottom {
                     hits.push(HitRegion {
                         left: card_r.left,
                         top: card_r.top.max(bounds.top),
@@ -1176,7 +1204,7 @@ impl Renderer {
         hits: &mut Vec<HitRegion>,
     ) {
         let mw = 540.0_f32.min(w - 36.0);
-        let mh = 434.0_f32.min(h - 50.0);
+        let mh = 482.0_f32.min(h - 40.0);
         let mx = (w - mw) * 0.5;
         let my = (h - mh) * 0.5;
 
@@ -1245,7 +1273,31 @@ impl Renderer {
         self.draw_str(target, "A+", f_center, fp_r, b_text);
         hits.push(HitRegion { left: fm_r.left, top: fm_r.top, right: fm_r.right, bottom: fm_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleDown });
         hits.push(HitRegion { left: fp_r.left, top: fp_r.top, right: fp_r.right, bottom: fp_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleUp });
-        cy += 44.0;
+        cy += 42.0;
+
+        // Icon Scale + Show Hidden row
+        self.draw_str(target, "Размер иконок (проводник и панель):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 275.0, bottom: cy + 30.0 }, b_muted);
+        let im_r = D2D_RECT_F { left: mx + 275.0, top: cy, right: mx + 315.0, bottom: cy + 30.0 };
+        let iv_r = D2D_RECT_F { left: mx + 318.0, top: cy, right: mx + 372.0, bottom: cy + 30.0 };
+        let ip_r = D2D_RECT_F { left: mx + 375.0, top: cy, right: mx + 415.0, bottom: cy + 30.0 };
+        let hid_r = D2D_RECT_F { left: mx + 424.0, top: cy, right: mx + 520.0, bottom: cy + 30.0 };
+        unsafe {
+            for r in [im_r, ip_r] {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
+            }
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hid_r, radiusX: 8.0, radiusY: 8.0 }, if settings.show_hidden { b_soft } else { b_pill });
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hid_r, radiusX: 8.0, radiusY: 8.0 }, b_border, 1.0, None);
+        }
+        self.draw_str(target, "−", f_center, im_r, b_text);
+        let ipct = format!("{:.0}%", settings.icon_scale * 100.0);
+        self.draw_str(target, &ipct, f_center, iv_r, b_text);
+        self.draw_str(target, "+", f_center, ip_r, b_text);
+        self.draw_str(target, if settings.show_hidden { "Скр: Вкл" } else { "Скр: Выкл" }, f_center, hid_r, b_text);
+        hits.push(HitRegion { left: im_r.left, top: im_r.top, right: im_r.right, bottom: im_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleDown });
+        hits.push(HitRegion { left: ip_r.left, top: ip_r.top, right: ip_r.right, bottom: ip_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleUp });
+        hits.push(HitRegion { left: hid_r.left, top: hid_r.top, right: hid_r.right, bottom: hid_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleShowHidden });
+        cy += 42.0;
 
         self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 20.0 }, b_muted);
         cy += 24.0;
