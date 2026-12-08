@@ -221,6 +221,8 @@ pub struct TaskbarState {
     b_danger: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     groups: Vec<TaskGroup>,
+    pid_order: Vec<u32>,
+    pid_hicons: HashMap<u32, isize>,
     hits: Vec<TaskHit>,
     hover_hit: Option<usize>,
     tray_rect_x: (f32, f32),
@@ -542,6 +544,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_danger: None,
         settings: settings.clone(),
         groups: Vec::new(),
+        pid_order: Vec::with_capacity(32),
+        pid_hicons: HashMap::with_capacity(32),
         hits: Vec::new(),
         hover_hit: None,
         tray_rect_x: (0.0, 0.0),
@@ -822,7 +826,39 @@ fn refresh_windows(state: &mut TaskbarState) {
             },
         );
     }
-    local_groups.sort_by_key(|g| if g.is_self { 0 } else { 1 });
+    // Keep stable taskbar order (EnumWindows returns Z-order, which jumps on focus/minimize!)
+    for g in &mut local_groups {
+        if g.is_self || g.pid == 0 {
+            continue;
+        }
+        if !state.pid_order.contains(&g.pid) {
+            state.pid_order.push(g.pid);
+        }
+        if g.hicon != 0 {
+            state.pid_hicons.insert(g.pid, g.hicon);
+        } else if let Some(&cached_icon) = state.pid_hicons.get(&g.pid) {
+            g.hicon = cached_icon;
+        }
+    }
+    state
+        .pid_order
+        .retain(|pid| local_groups.iter().any(|g| !g.is_self && g.pid == *pid));
+    state
+        .pid_hicons
+        .retain(|pid, _| state.pid_order.contains(pid));
+
+    local_groups.sort_by_key(|g| {
+        if g.is_self {
+            (0usize, 0usize)
+        } else {
+            let pos = state
+                .pid_order
+                .iter()
+                .position(|&p| p == g.pid)
+                .unwrap_or(usize::MAX);
+            (1usize, pos)
+        }
+    });
     state.groups = local_groups;
 }
 
