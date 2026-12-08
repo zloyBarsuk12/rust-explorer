@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
+    AllowSetForegroundWindow, PostMessageW, ASFW_ANY, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
 };
 
 #[derive(Clone)]
@@ -125,6 +125,7 @@ pub fn cycle_keyboard_layout(target_hwnd: HWND) {
 pub fn open_shell_target(uri_or_exe: &str) {
     let wide: Vec<u16> = uri_or_exe.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteW(
             None,
             w!("open"),

@@ -2077,8 +2077,8 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     CcAction::OpenUri(uri) => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
                         open_shell_target(uri);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                     CcAction::CycleTheme => {
                         cycle_theme_from_taskbar(state.main_hwnd);
@@ -2299,19 +2299,43 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 }
 
                 state.pending_power = None;
-                let _ = ShowWindow(hwnd, SW_HIDE);
                 match a {
-                    StartAction::LaunchApp(p) => open_shell_target(&p.to_string_lossy()),
-                    StartAction::OpenDir(p) => navigate_from_taskbar(state.main_hwnd, p),
-                    StartAction::OpenUri(u) => open_shell_target(u),
-                    StartAction::LaunchPowerShell => {
-                        let _ = std::process::Command::new("powershell.exe").spawn();
+                    StartAction::LaunchApp(p) => {
+                        open_shell_target(&p.to_string_lossy());
+                        let _ = ShowWindow(hwnd, SW_HIDE);
                     }
-                    StartAction::OpenSettings => toggle_settings_from_taskbar(state.main_hwnd),
-                    StartAction::PowerLock => lock_pc(),
-                    StartAction::PowerSleep => sleep_pc(),
-                    StartAction::Rollback => trigger_rollback_from_taskbar(state.main_hwnd),
-                    _ => {}
+                    StartAction::OpenDir(p) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        navigate_from_taskbar(state.main_hwnd, p);
+                    }
+                    StartAction::OpenUri(u) => {
+                        open_shell_target(u);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    StartAction::LaunchPowerShell => {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        let _ = std::process::Command::new("powershell.exe").spawn();
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    StartAction::OpenSettings => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        toggle_settings_from_taskbar(state.main_hwnd);
+                    }
+                    StartAction::PowerLock => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        lock_pc();
+                    }
+                    StartAction::PowerSleep => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        sleep_pc();
+                    }
+                    StartAction::Rollback => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        trigger_rollback_from_taskbar(state.main_hwnd);
+                    }
+                    _ => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
                 }
             }
             LRESULT(0)
