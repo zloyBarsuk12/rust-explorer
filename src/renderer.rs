@@ -120,6 +120,7 @@ pub enum ClickAction {
     ToggleWidgetWeather,
     RecordLayoutHotkey,
     RecordPuntoHotkey,
+    RecordShotHotkey,
     TogglePuntoAuto,
     SortBy(SortColumn),
     CheckOrApplyUpdate,
@@ -1344,22 +1345,28 @@ impl Renderer {
         draw_btn(self, mx + 372.0, cy, 168.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
         cy += 38.0;
 
-        // Keyboard Layout & Punto Switcher Hotkey Section
-        self.draw_str(target, "Раскладка и Punto Switcher (кликните чтобы задать свою клавишу, Esc = сброс):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        // Keyboard Layout, Punto & Screenshot Hotkeys Section
+        self.draw_str(target, "Горячие клавиши (кликните чтобы задать свою клавишу, Esc = сброс):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
         let l_lbl = if recording_hotkey == Some(1) {
-            "Нажмите клавишу...".to_string()
+            "Нажмите...".to_string()
         } else {
-            format!("Язык: {}", format_hotkey_label(settings.layout_hotkey_mods, settings.layout_hotkey_vk, "Win+Space"))
+            format!("Язык: {}", format_hotkey_label(settings.layout_hotkey_mods, settings.layout_hotkey_vk, "Win+Spc"))
         };
         let p_lbl = if recording_hotkey == Some(2) {
-            "Нажмите клавишу...".to_string()
+            "Нажмите...".to_string()
         } else {
             format!("Punto: {}", format_hotkey_label(settings.punto_hotkey_mods, settings.punto_hotkey_vk, "Pause"))
         };
-        draw_btn(self, mx + 20.0, cy, 180.0, &l_lbl, recording_hotkey == Some(1), false, ClickAction::RecordLayoutHotkey);
-        draw_btn(self, mx + 208.0, cy, 180.0, &p_lbl, recording_hotkey == Some(2), false, ClickAction::RecordPuntoHotkey);
-        draw_btn(self, mx + 396.0, cy, 144.0, if settings.punto_auto { "Авто-Punto: Вкл" } else { "Авто-Punto: Выкл" }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
+        let s_lbl = if recording_hotkey == Some(3) {
+            "Нажмите...".to_string()
+        } else {
+            format!("Шот: {}", format_hotkey_label(settings.shot_hotkey_mods, settings.shot_hotkey_vk, "PrtSc"))
+        };
+        draw_btn(self, mx + 20.0, cy, 132.0, &l_lbl, recording_hotkey == Some(1), false, ClickAction::RecordLayoutHotkey);
+        draw_btn(self, mx + 158.0, cy, 122.0, &p_lbl, recording_hotkey == Some(2), false, ClickAction::RecordPuntoHotkey);
+        draw_btn(self, mx + 286.0, cy, 132.0, &s_lbl, recording_hotkey == Some(3), false, ClickAction::RecordShotHotkey);
+        draw_btn(self, mx + 424.0, cy, 116.0, if settings.punto_auto { "Авто: Вкл" } else { "Авто: Выкл" }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
         cy += 38.0;
 
         // Taskbar Format Section

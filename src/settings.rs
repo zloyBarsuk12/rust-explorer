@@ -278,6 +278,8 @@ pub struct AppSettings {
     pub layout_hotkey_vk: u32,
     pub punto_hotkey_mods: u32,
     pub punto_hotkey_vk: u32,
+    pub shot_hotkey_mods: u32,
+    pub shot_hotkey_vk: u32,
     pub pinned_apps: Vec<String>,
 }
 
@@ -298,6 +300,7 @@ pub fn format_hotkey_label(mods: u32, vk: u32, default_label: &str) -> String {
     let key_name = match vk {
         0x14 => "CapsLock".to_string(),
         0x13 => "Pause".to_string(),
+        0x2C => "PrtSc".to_string(),
         0x91 => "ScrollLock".to_string(),
         0x20 => "Space".to_string(),
         0x09 => "Tab".to_string(),
@@ -339,6 +342,8 @@ impl Default for AppSettings {
             layout_hotkey_vk: 0,
             punto_hotkey_mods: 0,
             punto_hotkey_vk: 0x13, // VK_PAUSE
+            shot_hotkey_mods: 0,
+            shot_hotkey_vk: 0x2C, // VK_SNAPSHOT (PrintScreen)
             pinned_apps: Vec::new(),
         }
     }
@@ -418,6 +423,16 @@ impl AppSettings {
                             s.punto_hotkey_vk = val;
                         }
                     }
+                    "shot_hotkey_mods" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.shot_hotkey_mods = val;
+                        }
+                    }
+                    "shot_hotkey_vk" => {
+                        if let Ok(val) = v.parse::<u32>() {
+                            s.shot_hotkey_vk = val;
+                        }
+                    }
                     "pinned_app" => {
                         if !v.is_empty() && !s.pinned_apps.iter().any(|p| p.eq_ignore_ascii_case(v)) {
                             s.pinned_apps.push(v.to_string());
@@ -442,7 +457,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -463,7 +478,9 @@ impl AppSettings {
             self.layout_hotkey_mods,
             self.layout_hotkey_vk,
             self.punto_hotkey_mods,
-            self.punto_hotkey_vk
+            self.punto_hotkey_vk,
+            self.shot_hotkey_mods,
+            self.shot_hotkey_vk
         );
         for p in &self.pinned_apps {
             data.push_str("pinned_app=");

@@ -36,7 +36,7 @@ use crate::listing::{
 use crate::ops::*;
 use crate::punto::{
     install_punto_hook, set_custom_hotkeys, set_hotkey_recording, set_punto_auto_enabled,
-    trigger_convert_selection_or_word, uninstall_punto_hook,
+    trigger_convert_selection_or_word, uninstall_punto_hook, WM_APP_TRIGGER_SHOT,
 };
 use crate::renderer::*;
 use crate::settings::{
@@ -926,10 +926,13 @@ pub fn run(shell_mode: bool) -> Result<()> {
         );
         set_punto_auto_enabled(st.settings.punto_auto);
         set_custom_hotkeys(
+            hwnd,
             st.settings.layout_hotkey_mods,
             st.settings.layout_hotkey_vk,
             st.settings.punto_hotkey_mods,
             st.settings.punto_hotkey_vk,
+            st.settings.shot_hotkey_mods,
+            st.settings.shot_hotkey_vk,
         );
         install_punto_hook();
         if st.settings.auto_check_updates {
@@ -1178,6 +1181,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_DIR_CHANGED => {
             let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, 250, None);
+            LRESULT(0)
+        }
+        WM_APP_TRIGGER_SHOT => {
+            start_region_shot(hwnd);
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -1729,6 +1736,11 @@ unsafe extern "system" fn wnd_proc(
                         set_hotkey_recording(true);
                         state.show_toast(hwnd, "Нажмите любую клавишу/комбинацию для перевода Punto (Esc = сброс)");
                     }
+                    ClickAction::RecordShotHotkey => {
+                        state.recording_hotkey = Some(3);
+                        set_hotkey_recording(true);
+                        state.show_toast(hwnd, "Нажмите любую клавишу/комбинацию для скриншота области (например Ctrl+Q, Esc = сброс)");
+                    }
                     ClickAction::TogglePuntoAuto => {
                         state.settings.punto_auto = !state.settings.punto_auto;
                         set_punto_auto_enabled(state.settings.punto_auto);
@@ -1844,27 +1856,39 @@ unsafe extern "system" fn wnd_proc(
                         state.settings.layout_hotkey_mods = 0;
                         state.settings.layout_hotkey_vk = 0;
                         state.show_toast(hwnd, "Смена языка сброшена на стандарт (Win+Space)");
-                    } else {
+                    } else if slot == 2 {
                         state.settings.punto_hotkey_mods = 0;
                         state.settings.punto_hotkey_vk = 0x13;
                         state.show_toast(hwnd, "Клавиша Punto сброшена на Pause");
+                    } else {
+                        state.settings.shot_hotkey_mods = 0;
+                        state.settings.shot_hotkey_vk = 0x2C;
+                        state.show_toast(hwnd, "Клавиша скриншота сброшена на PrintScreen");
                     }
                 } else if slot == 1 {
                     state.settings.layout_hotkey_mods = mods;
                     state.settings.layout_hotkey_vk = vk as u32;
                     let lbl = format_hotkey_label(mods, vk as u32, "Win+Space");
                     state.show_toast(hwnd, format!("Клавиша смены языка: {}", lbl));
-                } else {
+                } else if slot == 2 {
                     state.settings.punto_hotkey_mods = mods;
                     state.settings.punto_hotkey_vk = vk as u32;
                     let lbl = format_hotkey_label(mods, vk as u32, "Pause");
                     state.show_toast(hwnd, format!("Клавиша Punto: {}", lbl));
+                } else {
+                    state.settings.shot_hotkey_mods = mods;
+                    state.settings.shot_hotkey_vk = vk as u32;
+                    let lbl = format_hotkey_label(mods, vk as u32, "PrtSc");
+                    state.show_toast(hwnd, format!("Клавиша скриншота области: {}", lbl));
                 }
                 set_custom_hotkeys(
+                    hwnd,
                     state.settings.layout_hotkey_mods,
                     state.settings.layout_hotkey_vk,
                     state.settings.punto_hotkey_mods,
                     state.settings.punto_hotkey_vk,
+                    state.settings.shot_hotkey_mods,
+                    state.settings.shot_hotkey_vk,
                 );
                 state.sync_settings(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);

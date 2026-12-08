@@ -14,11 +14,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN,
+    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_APP,
+    WM_KEYDOWN,
 };
 
 use crate::sys_controls::send_win_space;
+
+pub const WM_APP_TRIGGER_SHOT: u32 = WM_APP + 15;
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -30,12 +33,26 @@ static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
 static PUNTO_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static PUNTO_HK_VK: AtomicU32 = AtomicU32::new(0x13); // VK_PAUSE
+static SHOT_HK_MODS: AtomicU32 = AtomicU32::new(0);
+static SHOT_HK_VK: AtomicU32 = AtomicU32::new(0x2C); // VK_SNAPSHOT (PrintScreen)
+static SHOT_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 
-pub fn set_custom_hotkeys(layout_mods: u32, layout_vk: u32, punto_mods: u32, punto_vk: u32) {
+pub fn set_custom_hotkeys(
+    main_hwnd: HWND,
+    layout_mods: u32,
+    layout_vk: u32,
+    punto_mods: u32,
+    punto_vk: u32,
+    shot_mods: u32,
+    shot_vk: u32,
+) {
+    SHOT_TARGET_HWND.store(main_hwnd.0 as isize, Ordering::Relaxed);
     LAYOUT_HK_MODS.store(layout_mods, Ordering::Relaxed);
     LAYOUT_HK_VK.store(layout_vk, Ordering::Relaxed);
     PUNTO_HK_MODS.store(punto_mods, Ordering::Relaxed);
     PUNTO_HK_VK.store(punto_vk, Ordering::Relaxed);
+    SHOT_HK_MODS.store(shot_mods, Ordering::Relaxed);
+    SHOT_HK_VK.store(shot_vk, Ordering::Relaxed);
 }
 
 pub fn set_hotkey_recording(recording: bool) {
@@ -534,6 +551,21 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
             if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
                 trigger_convert_selection_or_word();
+                return LRESULT(1);
+            }
+
+            // 3. Check user-configured Screenshot region hotkey (default: PrintScreen, e.g. Ctrl+Q)
+            let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
+            if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
+                let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
+                if target != 0 {
+                    let _ = PostMessageW(
+                        HWND(target as *mut c_void),
+                        WM_APP_TRIGGER_SHOT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
                 return LRESULT(1);
             }
 
