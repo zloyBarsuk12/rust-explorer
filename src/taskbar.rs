@@ -1507,7 +1507,11 @@ impl TaskbarState {
         let item_w = if self.settings.taskbar_compact { (icon_px + 18.0).max(42.0) } else { 148.0 };
         let inline_tray_cnt = tray_icons.len().min(inline_tray_max);
         let inline_tray_reserve = (inline_tray_cnt as f32) * 30.0;
-        let max_apps_space = (w - 315.0 - inline_tray_reserve - start_w).max(80.0);
+        let has_media_meta = !self.now_playing.title.is_empty() || !self.now_playing.artist.is_empty();
+        let widgets_reserve = (if self.settings.widget_cpu_ram { 138.0 } else { 0.0 })
+            + (if self.settings.widget_media { if has_media_meta { 206.0 } else { 90.0 } } else { 0.0 })
+            + (if self.settings.widget_weather { 74.0 } else { 0.0 });
+        let max_apps_space = (w - 295.0 - inline_tray_reserve - widgets_reserve - start_w).max(80.0);
         let max_slots = (max_apps_space / (item_w + 6.0)).floor() as usize;
         let vis_pinned = unrunning_pinned.len().min(max_slots);
         let vis_running = groups.len().min(max_slots.saturating_sub(vis_pinned));
@@ -1977,10 +1981,10 @@ impl TaskbarState {
 
         if self.settings.widget_media {
             let has_meta = !self.now_playing.title.is_empty() || !self.now_playing.artist.is_empty();
-            let expanded_w = 224.0;
             let compact_w = 84.0;
-            let use_expanded = has_meta && (rx - expanded_w > x + 6.0);
-            let med_w = if use_expanded { expanded_w } else { compact_w };
+            let avail_w = (rx - x - 6.0).max(0.0);
+            let use_expanded = has_meta && avail_w >= 146.0;
+            let med_w = if use_expanded { avail_w.min(212.0) } else { compact_w };
             let med_r = D2D_RECT_F { left: rx - med_w, top: 7.0, right: rx, bottom: h - 7.0 };
             if med_r.left > x + 6.0 {
                 unsafe {

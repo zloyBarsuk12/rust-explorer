@@ -306,7 +306,8 @@ fn query_now_playing_once() -> NowPlayingInfo {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    // 1. Try Windows SMTC first (clean Artist + Title + PlaybackStatus)
+    // 1. Try Windows SMTC first if there is an actively Playing session (or dedicated player session)
+    let mut smtc_paused_fallback: Option<NowPlayingInfo> = None;
     if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
         if let Ok(mgr) = op.get() {
             if let Some((session, playing, app_id)) = pick_best_smtc_session(&mgr) {
@@ -315,12 +316,16 @@ fn query_now_playing_once() -> NowPlayingInfo {
                         let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         if !title.is_empty() || !artist.is_empty() {
-                            return NowPlayingInfo {
+                            let info = NowPlayingInfo {
                                 title,
                                 artist,
                                 player: friendly_player_name(&app_id),
                                 playing,
                             };
+                            if playing {
+                                return info;
+                            }
+                            smtc_paused_fallback = Some(info);
                         }
                     }
                 }
@@ -328,22 +333,25 @@ fn query_now_playing_once() -> NowPlayingInfo {
         }
     }
 
-    // 2. Fallback: active WASAPI dedicated audio player window title (e.g. "Artist - Track — Патефонъ")
-    let pid = find_active_wasapi_player_pid();
-    if pid != 0 {
+    // 2. Fallback: ANY active WASAPI audio session window title (catches Patefon & custom players
+    // regardless of their .exe name!)
+    let (pid, is_active_audio) = find_active_wasapi_player_pid_ex();
+    if pid != 0 && (is_active_audio || smtc_paused_fallback.is_none()) {
         if let Some(exe) = get_process_exe_path(pid) {
             let exe_s = exe.to_string_lossy().to_string();
-            if is_dedicated_player_id(&exe_s) {
+            if !is_non_player_audio_exe(&exe_s) {
                 if let Some(hwnd) = find_main_hwnd_for_pid(pid) {
                     let mut buf = [0u16; 256];
                     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
                     if len > 0 {
                         let raw_t = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
                         let player = friendly_player_name(&exe_s);
-                        if !raw_t.is_empty() && !raw_t.eq_ignore_ascii_case(&player) {
+                        if !raw_t.is_empty() {
                             let (artist, title) = if let Some((a, b)) = raw_t.split_once(" - ") {
                                 (a.trim().to_string(), b.trim().to_string())
                             } else if let Some((a, b)) = raw_t.split_once(" — ") {
+                                (a.trim().to_string(), b.trim().to_string())
+                            } else if let Some((a, b)) = raw_t.split_once(" – ") {
                                 (a.trim().to_string(), b.trim().to_string())
                             } else {
                                 (String::new(), raw_t)
@@ -352,7 +360,7 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                 title,
                                 artist,
                                 player,
-                                playing: get_audio_peak_level() > 0.0005,
+                                playing: is_active_audio || get_audio_peak_level() > 0.0005,
                             };
                         }
                     }
@@ -361,7 +369,7 @@ fn query_now_playing_once() -> NowPlayingInfo {
         }
     }
 
-    NowPlayingInfo::default()
+    smtc_paused_fallback.unwrap_or_default()
 }
 
 pub fn start_media_info_poller(tb_hwnd: HWND) {
@@ -417,6 +425,7 @@ pub fn focus_active_media_player() {
 fn is_dedicated_player_id(id: &str) -> bool {
     let l = id.to_lowercase();
     l.contains("patefon")
+        || l.contains("patephon")
         || l.contains("патефон")
         || l.contains("aimp")
         || l.contains("foobar")
@@ -432,7 +441,22 @@ fn is_dedicated_player_id(id: &str) -> bool {
         || l.contains("applemusic")
 }
 
-fn try_smtc_media_key(kind: u8) -> bool {
+fn is_non_player_audio_exe(exe_path: &str) -> bool {
+    let l = exe_path.to_lowercase();
+    l.contains("bitrix")
+        || l.contains("telegram")
+        || l.contains("discord")
+        || l.contains("teams")
+        || l.contains("skype")
+        || l.contains("zoom")
+        || l.contains("svchost")
+        || l.contains("audiodg")
+        || l.contains("explorer.exe")
+        || l.contains("rust-explorer")
+        || l.contains("shellexperiencehost")
+}
+
+fn try_smtc_media_key(kind: u8, only_if_playing: bool) -> bool {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -442,9 +466,12 @@ fn try_smtc_media_key(kind: u8) -> bool {
     let Ok(mgr) = op.get() else {
         return false;
     };
-    let Some((session, _, _)) = pick_best_smtc_session(&mgr) else {
+    let Some((session, playing, _)) = pick_best_smtc_session(&mgr) else {
         return false;
     };
+    if only_if_playing && !playing {
+        return false;
+    }
     let res = match kind {
         0 => session.TrySkipPreviousAsync().and_then(|a| a.get()),
         1 => session.TryTogglePlayPauseAsync().and_then(|a| a.get()),
@@ -453,27 +480,28 @@ fn try_smtc_media_key(kind: u8) -> bool {
     res.unwrap_or(false)
 }
 
-fn find_active_wasapi_player_pid() -> u32 {
+fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
-            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+            return (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false);
         };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+            return (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false);
         };
         let Ok(mgr): Result<IAudioSessionManager2> = device.Activate(CLSCTX_ALL, None) else {
-            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+            return (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false);
         };
         let Ok(en) = mgr.GetSessionEnumerator() else {
-            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+            return (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false);
         };
         let count = en.GetCount().unwrap_or(0);
         let self_pid = std::process::id();
         let mut best_pid: u32 = 0;
         let mut best_score: u8 = 0;
+        let mut best_active = false;
         for i in 0..count {
             let Ok(ctrl) = en.GetSession(i) else { continue };
             let Ok(ctrl2): Result<IAudioSessionControl2> = ctrl.cast() else { continue };
@@ -481,10 +509,14 @@ fn find_active_wasapi_player_pid() -> u32 {
             if pid == 0 || pid == self_pid {
                 continue;
             }
+            let exe_s = get_process_exe_path(pid)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if is_non_player_audio_exe(&exe_s) {
+                continue;
+            }
             let active = ctrl.GetState().map(|s| s == AudioSessionStateActive).unwrap_or(false);
-            let dedicated = get_process_exe_path(pid)
-                .map(|p| is_dedicated_player_id(&p.to_string_lossy()))
-                .unwrap_or(false);
+            let dedicated = is_dedicated_player_id(&exe_s);
             let score = match (active, dedicated) {
                 (true, true) => 4,
                 (true, false) => 3,
@@ -494,15 +526,20 @@ fn find_active_wasapi_player_pid() -> u32 {
             if score > best_score {
                 best_score = score;
                 best_pid = pid;
+                best_active = active;
             }
         }
         if best_pid != 0 {
             LAST_AUDIO_PLAYER_PID.store(best_pid, Ordering::Relaxed);
-            best_pid
+            (best_pid, best_active)
         } else {
-            LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed)
+            (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false)
         }
     }
+}
+
+fn find_active_wasapi_player_pid() -> u32 {
+    find_active_wasapi_player_pid_ex().0
 }
 
 fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
@@ -606,18 +643,22 @@ fn send_extended_media_key_input(kind: u8) {
 }
 
 /// Sends a reliable media command (`0` = Prev, `1` = Play/Pause, `2` = Next) on a background
-/// thread using a 3-tier pipeline:
-/// 1. Native Windows SMTC (`GlobalSystemMediaTransportControls`, preferring Patefon/dedicated players).
+/// thread without letting an idle/paused browser SMTC session hijack a playing desktop player:
+/// 1. Actively PLAYING Windows SMTC session.
 /// 2. Direct `WM_APPCOMMAND` to the active WASAPI audio session player window.
-/// 3. Hardware-accurate `SendInput` with `KEYEVENTF_EXTENDEDKEY` + scan code.
+/// 3. Hardware-accurate `SendInput` (`VK_MEDIA_*` + `KEYEVENTF_EXTENDEDKEY` + scan code) — works
+///    with Patefon & global media hotkey hooks even when paused!
 pub fn send_media_key(kind: u8) {
     std::thread::spawn(move || {
-        if try_smtc_media_key(kind) {
+        // 1. Only use SMTC directly if an SMTC session is actively playing
+        if try_smtc_media_key(kind, true) {
             return;
         }
+        // 2. Try direct WM_APPCOMMAND to the active/last WASAPI player window (e.g. Patefon)
         if try_appcommand_to_player(kind) {
             return;
         }
+        // 3. Always fall back to hardware-accurate global media key (works for Patefon & paused players)
         send_extended_media_key_input(kind);
     });
 }
