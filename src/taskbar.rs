@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::*;
@@ -33,8 +33,9 @@ use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
 use crate::tray_host::{
-    destroy_tray_host, get_tray_icons, init_tray_host, send_tray_icon_click, take_pending_toast,
-    TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
+    destroy_tray_host, get_overlay_icon, get_tray_icons, init_tray_host,
+    notify_taskbar_button_created, send_tray_icon_click, take_pending_toast, TrayIconEntry,
+    TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
     build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_tray_popup,
@@ -288,6 +289,8 @@ pub struct TaskbarState {
     pid_initial_hicon: HashMap<u32, isize>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
     tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
+    overlay_icon_cache: HashMap<isize, ID2D1Bitmap>,
+    taskbar_button_notified: HashSet<isize>,
     dpi: f32,
     text_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
@@ -644,6 +647,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         pid_initial_hicon: HashMap::with_capacity(32),
         pinned_icon_cache: HashMap::with_capacity(16),
         tray_icon_cache: HashMap::with_capacity(32),
+        overlay_icon_cache: HashMap::with_capacity(16),
+        taskbar_button_notified: HashSet::with_capacity(32),
         dpi: init_dpi,
         text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -1151,6 +1156,22 @@ fn refresh_windows(state: &mut TaskbarState) {
         }
     });
     state.groups = local_groups;
+    let mut live_hwnds: HashSet<isize> = HashSet::with_capacity(32);
+    for g in &state.groups {
+        if g.is_self {
+            continue;
+        }
+        for &(wh, _) in &g.windows {
+            let raw = wh.0 as isize;
+            live_hwnds.insert(raw);
+            if state.taskbar_button_notified.insert(raw) {
+                notify_taskbar_button_created(wh);
+            }
+        }
+    }
+    state
+        .taskbar_button_notified
+        .retain(|h| live_hwnds.contains(h));
     let visible_pids: Vec<u32> = state
         .groups
         .iter()
@@ -1182,6 +1203,7 @@ impl TaskbarState {
             self.pid_bitmap_cache.clear();
             self.pinned_icon_cache.clear();
             self.tray_icon_cache.clear();
+            self.overlay_icon_cache.clear();
         }
 
         if self.loaded_theme != Some(self.settings.theme) {
@@ -1316,6 +1338,23 @@ impl TaskbarState {
                         if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.hicon, 64) } {
                             self.icon_cache.insert(g.hicon, bmp);
                         }
+                    }
+                }
+            }
+        }
+
+        if self.overlay_icon_cache.len() > 64 {
+            self.overlay_icon_cache.clear();
+        }
+        for g in &groups {
+            if g.is_self {
+                continue;
+            }
+            for &(wh, _) in &g.windows {
+                let ov = get_overlay_icon(wh);
+                if ov != 0 && !self.overlay_icon_cache.contains_key(&ov) {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, ov, 32) } {
+                        self.overlay_icon_cache.insert(ov, bmp);
                     }
                 }
             }
@@ -1501,6 +1540,31 @@ impl TaskbarState {
                     draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
                 }
 
+                // Draw native ITaskbarList3::SetOverlayIcon badge (Bitrix24, Telegram, Discord, Slack, etc.)
+                let ov_hicon = if g.is_self {
+                    0
+                } else {
+                    g.windows
+                        .iter()
+                        .map(|&(wh, _)| get_overlay_icon(wh))
+                        .find(|&ic| ic != 0)
+                        .unwrap_or(0)
+                };
+                if ov_hicon != 0 {
+                    if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_hicon) {
+                        let ov_sz = (icon_px * 0.62).clamp(14.0, 22.0).round();
+                        let ox = (ix + icon_px - ov_sz + 3.0).round();
+                        let oy = (iy + icon_px - ov_sz + 3.0).round();
+                        target.DrawBitmap(
+                            ov_bmp,
+                            Some(&D2D_RECT_F { left: ox, top: oy, right: ox + ov_sz, bottom: oy + ov_sz }),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+
                 if !g.is_self || g.count > 0 {
                     let ind_w = if g.active { 16.0 } else { 6.0 };
                     let ind_l = x + (item_w - ind_w) * 0.5;
@@ -1510,7 +1574,7 @@ impl TaskbarState {
                             radiusX: 1.5,
                             radiusY: 1.5,
                         },
-                        if g.unread_count > 0 { &b_danger } else if g.active { &b_accent } else { &b_muted },
+                        if g.unread_count > 0 || ov_hicon != 0 { &b_danger } else if g.active { &b_accent } else { &b_muted },
                     );
                 }
 

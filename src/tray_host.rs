@@ -28,6 +28,9 @@ use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
 pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
 pub const WM_APP_TRAY_TOAST: u32 = WM_APP + 22;
 
+const WM_TASKBAR_SET_OVERLAY_ICON: u32 = WM_USER + 79;
+const WM_TASKBAR_SET_OVERLAY_DESC: u32 = WM_USER + 85;
+
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
@@ -92,9 +95,80 @@ pub struct TrayToast {
 
 static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
 static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
+static OVERLAY_ICONS: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn get_overlay_icon(hwnd: HWND) -> isize {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    OVERLAY_ICONS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).copied()))
+        .unwrap_or(0)
+}
+
+pub fn notify_taskbar_button_created(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        if msg != 0 {
+            let _ = SendNotifyMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
+    if target_hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(mut guard) = OVERLAY_ICONS.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if raw_hicon == 0 {
+            if let Some(old) = map.remove(&target_hwnd_raw) {
+                if old != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(old as *mut c_void));
+                    }
+                }
+            }
+        } else {
+            let copied = unsafe {
+                CopyIcon(HICON(raw_hicon as *mut c_void))
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(0)
+            };
+            if copied != 0 {
+                if let Some(old) = map.insert(target_hwnd_raw, copied) {
+                    if old != 0 {
+                        unsafe {
+                            let _ = DestroyIcon(HICON(old as *mut c_void));
+                        }
+                    }
+                }
+            }
+        }
+        // Prune dead windows so the map never grows
+        map.retain(|&h, &mut ic| {
+            let alive = unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() };
+            if !alive && ic != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(ic as *mut c_void));
+                }
+            }
+            alive
+        });
+    }
+    notify_ui_refresh();
+}
 
 pub fn take_pending_toast() -> Option<TrayToast> {
     PENDING_TOAST.lock().ok().and_then(|mut g| g.take())
@@ -200,6 +274,105 @@ pub fn init_tray_host(tb_hwnd: HWND, tp_hwnd: HWND) {
     NOTIFY_TB_HWND.store(tb_hwnd.0 as isize, Ordering::Relaxed);
     NOTIFY_TP_HWND.store(tp_hwnd.0 as isize, Ordering::Relaxed);
     try_create_native_tray_host();
+    ensure_taskband_overlay_receiver();
+}
+
+/// Ensures our process receives `ITaskbarList3::SetOverlayIcon` (`WM_USER + 79`)
+/// from apps like Bitrix24, Telegram, Discord, Slack, and Chrome via `TaskbandHWND`.
+fn ensure_taskband_overlay_receiver() {
+    unsafe {
+        let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
+        if native_host != 0 {
+            let host = HWND(native_host as *mut c_void);
+            let _ = ChangeWindowMessageFilterEx(host, WM_TASKBAR_SET_OVERLAY_ICON, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(host, WM_TASKBAR_SET_OVERLAY_DESC, MSGFLT_ALLOW, None);
+            let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
+            broadcast_taskbar_button_created_now();
+            return;
+        }
+
+        // Hybrid mode (explorer.exe is still running): attach a lightweight hidden receiver window
+        // to explorer's Shell_TrayWnd `TaskbandHWND` property (restored cleanly on exit!).
+        if TASKBAND_HWND.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let Ok(exp_tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return;
+        };
+        if exp_tray.0.is_null() {
+            return;
+        }
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        let cls = w!("RustShellTaskbandClass");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(taskband_proc),
+            hInstance: instance.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        if let Ok(recv) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls,
+            w!(""),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            instance,
+            None,
+        ) {
+            let _ = ChangeWindowMessageFilterEx(recv, WM_TASKBAR_SET_OVERLAY_ICON, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(recv, WM_TASKBAR_SET_OVERLAY_DESC, MSGFLT_ALLOW, None);
+            let orig = GetPropW(exp_tray, w!("TaskbandHWND"));
+            EXPLORER_TRAY_HWND.store(exp_tray.0 as isize, Ordering::Relaxed);
+            SAVED_TASKBAND_PROP.store(orig.0 as isize, Ordering::Relaxed);
+            TASKBAND_HWND.store(recv.0 as isize, Ordering::Relaxed);
+            let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv.0));
+            broadcast_taskbar_button_created_now();
+        }
+    }
+}
+
+fn broadcast_taskbar_button_created_now() {
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        if msg != 0 {
+            let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn taskband_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_TASKBAR_SET_OVERLAY_ICON {
+        handle_set_overlay_icon(wparam.0 as isize, lparam.0);
+        // Also forward to explorer's original TaskbandHWND if present
+        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
+        if orig != 0 && orig != hwnd.0 as isize {
+            let _ = PostMessageW(HWND(orig as *mut c_void), msg, wparam, lparam);
+        }
+        return LRESULT(0);
+    }
+    if msg >= WM_USER {
+        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
+        if orig != 0 && orig != hwnd.0 as isize {
+            let _ = PostMessageW(HWND(orig as *mut c_void), msg, wparam, lparam);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn try_create_native_tray_host() {
@@ -311,6 +484,38 @@ fn broadcast_taskbar_created_now() {
 }
 
 pub fn destroy_tray_host() {
+    let exp_tray = EXPLORER_TRAY_HWND.swap(0, Ordering::Relaxed);
+    let saved_prop = SAVED_TASKBAND_PROP.swap(0, Ordering::Relaxed);
+    if exp_tray != 0 {
+        unsafe {
+            let eh = HWND(exp_tray as *mut c_void);
+            if IsWindow(eh).as_bool() {
+                if saved_prop != 0 {
+                    let _ = SetPropW(eh, w!("TaskbandHWND"), HANDLE(saved_prop as *mut c_void));
+                } else {
+                    let _ = RemovePropW(eh, w!("TaskbandHWND"));
+                }
+            }
+        }
+    }
+    let tb_recv = TASKBAND_HWND.swap(0, Ordering::Relaxed);
+    if tb_recv != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(tb_recv as *mut c_void));
+        }
+    }
+    if let Ok(mut guard) = OVERLAY_ICONS.lock() {
+        if let Some(map) = guard.as_mut() {
+            for (_, ic) in map.drain() {
+                if ic != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(ic as *mut c_void));
+                    }
+                }
+            }
+        }
+    }
+
     let raw = TRAY_HOST_HWND.swap(0, Ordering::Relaxed);
     if raw != 0 {
         unsafe {
@@ -1251,6 +1456,10 @@ unsafe extern "system" fn shell_tray_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_TASKBAR_SET_OVERLAY_ICON {
+        handle_set_overlay_icon(wparam.0 as isize, lparam.0);
+        return LRESULT(0);
+    }
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let cds = &*(lparam.0 as *const COPYDATASTRUCT);
 
