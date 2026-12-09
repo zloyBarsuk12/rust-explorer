@@ -916,11 +916,19 @@ pub fn send_media_key(kind: u8) {
     });
 }
 
-/// Fetches current city temperature (e.g. `+12°C`) via lightweight WinHTTP request to `wttr.in`.
-pub fn fetch_weather_short() -> Option<String> {
+/// Fetches current city temperature in Celsius (e.g. `-4°C` or `+12°C`) via lightweight WinHTTP
+/// request to `wttr.in`. Always passes `&m` (metric) so VPN/US exit IPs never return Fahrenheit.
+pub fn fetch_weather_short(city: &str) -> Option<String> {
+    let trimmed = city.trim();
+    let path_str = if trimmed.is_empty() {
+        "/?format=%t&m".to_string()
+    } else {
+        format!("/{}?format=%t&m", trimmed.replace(' ', "+"))
+    };
+    let path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let h_session = WinHttpOpen(
-            w!("RustExplorer/0.2"),
+            w!("RustExplorer/0.4"),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -938,7 +946,7 @@ pub fn fetch_weather_short() -> Option<String> {
         let h_request = WinHttpOpenRequest(
             h_connect,
             w!("GET"),
-            w!("/?format=%t"),
+            PCWSTR(path_w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),

@@ -110,10 +110,11 @@ enum TaskAction {
 
 const WM_APP_WEATHER: u32 = WM_APP + 20;
 
-fn trigger_weather_fetch(tb_hwnd: HWND) {
+fn trigger_weather_fetch(tb_hwnd: HWND, city: &str) {
     let raw = tb_hwnd.0 as isize;
+    let city_owned = city.to_string();
     std::thread::spawn(move || {
-        if let Some(txt) = fetch_weather_short() {
+        if let Some(txt) = fetch_weather_short(&city_owned) {
             let boxed = Box::into_raw(Box::new(txt));
             unsafe {
                 let _ = PostMessageW(
@@ -125,6 +126,24 @@ fn trigger_weather_fetch(tb_hwnd: HWND) {
             }
         }
     });
+}
+
+pub fn set_weather_city_from_menu(tb_hwnd: HWND, city: String) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        state.settings.weather_city = city.clone();
+        state.settings.save();
+        state.weather_str.clear();
+        trigger_weather_fetch(tb_hwnd, &city);
+        let _ = InvalidateRect(tb_hwnd, None, false);
+    }
 }
 
 #[derive(Clone)]
@@ -792,7 +811,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         let _ = SetTimer(hwnd, 1, 800, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
         if settings.widget_weather {
-            trigger_weather_fetch(hwnd);
+            trigger_weather_fetch(hwnd, &settings.weather_city);
         }
         if settings.taskbar_enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -818,7 +837,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         set_media_only_patefon(settings.media_only_patefon);
         state.loaded_theme = None;
         if settings.widget_weather && state.weather_str.is_empty() {
-            trigger_weather_fetch(hwnd);
+            trigger_weather_fetch(hwnd, &settings.weather_city);
         }
 
         if !state.start_hwnd.0.is_null() {
@@ -3072,7 +3091,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = KillTimer(hwnd, 3);
             } else if wparam.0 == 4 {
                 if state.settings.widget_weather {
-                    trigger_weather_fetch(hwnd);
+                    trigger_weather_fetch(hwnd, &state.settings.weather_city);
                 }
                 return LRESULT(0);
             }
@@ -3424,6 +3443,32 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         return LRESULT(0);
                     }
                 }
+                Some(TaskAction::RefreshWeather) => {
+                    let cur = state.settings.weather_city.trim();
+                    let presets = [
+                        ("Москва", "Moscow"),
+                        ("Санкт-Петербург", "Saint+Petersburg"),
+                        ("Казань", "Kazan"),
+                        ("Екатеринбург", "Yekaterinburg"),
+                        ("Новосибирск", "Novosibirsk"),
+                        ("Авто (по IP)", ""),
+                    ];
+                    presets
+                        .iter()
+                        .map(|(lbl, val)| {
+                            let active = cur.eq_ignore_ascii_case(val);
+                            TmItem {
+                                label: if active {
+                                    format!("✓ Погода: {}", lbl)
+                                } else {
+                                    format!("Погода: {}", lbl)
+                                },
+                                danger: false,
+                                action: TmAction::SetWeatherCity((*val).to_string()),
+                            }
+                        })
+                        .collect()
+                }
                 Some(TaskAction::SwitchLanguage) => {
                     vec![
                         TmItem {
@@ -3647,7 +3692,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     TaskAction::RefreshWeather => {
                         state.weather_str.clear();
-                        trigger_weather_fetch(hwnd);
+                        trigger_weather_fetch(hwnd, &state.settings.weather_city);
                     }
                     TaskAction::TrayIconClick(entry) => {
                         hide_all_flyouts(state);

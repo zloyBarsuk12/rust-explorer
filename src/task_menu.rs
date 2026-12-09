@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::punto::trigger_convert_selection_or_word;
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{cycle_keyboard_layout, kill_process_by_pid, open_shell_target};
-use crate::taskbar::toggle_show_desktop;
+use crate::taskbar::{set_weather_city_from_menu, toggle_show_desktop};
 use crate::window::{
     navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
     toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
@@ -45,6 +45,7 @@ pub enum TmAction {
     SwitchLanguage(HWND),
     PuntoConvert(HWND),
     TogglePuntoAuto,
+    SetWeatherCity(String),
 }
 
 #[derive(Clone)]
@@ -454,6 +455,10 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::TogglePuntoAuto => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         toggle_punto_auto_from_taskbar(st.main_hwnd);
+                    }
+                    TmAction::SetWeatherCity(city) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        set_weather_city_from_menu(st.tb_hwnd, city);
                     }
                 }
             }
