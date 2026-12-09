@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
     SwitchToThisWindow, ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
+    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WM_KEYDOWN, WM_KEYUP, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -548,6 +548,7 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
     }
     struct Ctx {
         pid: u32,
+        target_exe_low: Option<String>,
         best_score: u8,
         best_hwnd: isize,
     }
@@ -555,26 +556,45 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
         let ctx = &mut *(lparam.0 as *mut Ctx);
         let mut p: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut p));
-        if p != ctx.pid {
+        let pid_match = p == ctx.pid;
+        let exe_match = if pid_match {
+            true
+        } else if let Some(ref want_exe) = ctx.target_exe_low {
+            get_process_exe_path(p)
+                .map(|ep| ep.to_string_lossy().to_lowercase() == *want_exe)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !exe_match {
             return TRUE;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let has_cap = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
         let vis = IsWindowVisible(hwnd).as_bool();
-        let score = match (vis, has_cap) {
-            (true, true) => 4,
-            (false, true) => 3,
-            (true, false) => 2,
-            (false, false) => 1,
+        let mut tbuf = [0u16; 64];
+        let has_title = GetWindowTextW(hwnd, &mut tbuf) > 0;
+        let base_score = match (vis, has_cap, has_title) {
+            (true, true, true) => 8,
+            (true, true, false) => 6,
+            (false, true, true) => 5,
+            (false, true, false) => 4,
+            (true, false, true) => 3,
+            _ => 1,
         };
+        // Prefer exact PID slightly if both have visible captioned windows, otherwise prefer the
+        // real captioned main window (crucial for Electron/Chromium AudioService child PIDs!).
+        let score = if pid_match { base_score + 1 } else { base_score };
         if score > ctx.best_score {
             ctx.best_score = score;
             ctx.best_hwnd = hwnd.0 as isize;
         }
         TRUE
     }
+    let target_exe_low = get_process_exe_path(target_pid).map(|p| p.to_string_lossy().to_lowercase());
     let mut ctx = Ctx {
         pid: target_pid,
+        target_exe_low,
         best_score: 0,
         best_hwnd: 0,
     };
@@ -610,7 +630,24 @@ fn try_appcommand_to_player(kind: u8) -> bool {
             Some(&mut handled),
         )
     };
-    ok.0 != 0 && handled != 0
+    if ok.0 != 0 && handled != 0 {
+        return true;
+    }
+    // Also post VK_MEDIA_* directly to the player's window so minimized/background Electron,
+    // Qt, or WebView2 players receive the key even when another window has focus!
+    let vk = match kind {
+        0 => VK_MEDIA_PREV_TRACK,
+        1 => VK_MEDIA_PLAY_PAUSE,
+        _ => VK_MEDIA_NEXT_TRACK,
+    };
+    unsafe {
+        let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as isize;
+        let lp_down = 1 | (scan << 16) | (1 << 24);
+        let lp_up = lp_down | (1 << 30) | (1 << 31);
+        let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(lp_down));
+        let _ = PostMessageW(hwnd, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(lp_up));
+    }
+    false
 }
 
 fn send_extended_media_key_input(kind: u8) {
