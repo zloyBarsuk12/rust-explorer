@@ -391,10 +391,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     unsafe {
         let cursor = LoadCursorW(None, IDC_ARROW)?;
         for (cls, proc_fn) in [
-            (tb_class, taskbar_proc as WNDPROC_FN),
-            (sm_class, start_proc as WNDPROC_FN),
-            (cc_class, cc_proc as WNDPROC_FN),
-            (cal_class, cal_proc as WNDPROC_FN),
+            (tb_class, taskbar_proc as WndprocFn),
+            (sm_class, start_proc as WndprocFn),
+            (cc_class, cc_proc as WndprocFn),
+            (cal_class, cal_proc as WndprocFn),
         ] {
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -698,7 +698,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     Ok(hwnd)
 }
 
-type WNDPROC_FN = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+type WndprocFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
     if hwnd.0.is_null() {
@@ -2260,8 +2260,8 @@ impl StartMenuState {
         let places: [(&str, StartAction, bool); 8] = [
             ("Домашняя папка", StartAction::OpenDir(home.clone()), true),
             ("Рабочий стол", StartAction::OpenDir(home.join("Desktop")), true),
-            ("Документы", StartAction::OpenDir(home.join("Documents")), true),
             ("Загрузки", StartAction::OpenDir(home.join("Downloads")), true),
+            ("Скриншоты (RustShot)", StartAction::OpenDir(crate::shot::capture::shot_library_root()), true),
             ("PowerShell Терминал", StartAction::LaunchPowerShell, false),
             ("Параметры Windows", StartAction::OpenUri("ms-settings:"), false),
             ("Панель управления", StartAction::OpenUri("control.exe"), false),
@@ -2419,11 +2419,22 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     );
     state.width = w.max(1) as u32;
     state.height = h.max(1) as u32;
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    if let Some(ref target) = state.target {
-        target.SetDpi(state.dpi, state.dpi);
-        let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
-    }
+
+    // Reset Direct2D render target & caches so RDP / display-adapter resets never leave a blank or ghost bar!
+    state.target = None;
+    state.loaded_theme = None;
+    state.icon_cache.clear();
+    state.pid_bitmap_cache.clear();
+    state.pinned_icon_cache.clear();
+
+    let flags = if state.settings.taskbar_enabled {
+        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+    } else {
+        SWP_NOACTIVATE | SWP_FRAMECHANGED
+    };
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
+    apply_taskbar_backdrop(hwnd, &state.settings, state.settings.taskbar_style == TaskbarStyle::FloatingDock);
+
     if state.settings.hide_windows_taskbar {
         let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - h };
         let _ = SystemParametersInfoW(
@@ -2465,7 +2476,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             reposition_taskbar_to_display(hwnd, state);
             LRESULT(0)
         }
@@ -2478,12 +2489,28 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 return LRESULT(0);
             }
-            // Auto-detect RDP / monitor resolution or DPI changes even if WM_DISPLAYCHANGE was missed
+            // Bulletproof RDP / monitor / DPI verification: compare actual HWND rect against expected rect!
             let cur_sw = GetSystemMetrics(SM_CXSCREEN).max(800);
             let cur_sh = GetSystemMetrics(SM_CYSCREEN).max(600);
             let cur_dpi = GetDpiForWindow(hwnd);
-            let dpi_changed = cur_dpi > 0 && (cur_dpi as f32 - state.dpi).abs() > 1.0;
-            if (cur_sw, cur_sh) != state.last_screen || dpi_changed {
+            let eff_dpi = if cur_dpi > 0 { cur_dpi as f32 } else { state.dpi };
+            let (exp_x, exp_y, exp_w, exp_h) = compute_taskbar_rect(
+                state.settings.taskbar_style,
+                state.settings.hide_windows_taskbar,
+                eff_dpi,
+                state.settings.icon_scale,
+            );
+            let mut cur_rc = RECT::default();
+            let rect_mismatch = GetWindowRect(hwnd, &mut cur_rc).is_ok()
+                && ((cur_rc.left - exp_x).abs() > 2
+                    || (cur_rc.top - exp_y).abs() > 2
+                    || ((cur_rc.right - cur_rc.left) - exp_w).abs() > 2
+                    || ((cur_rc.bottom - cur_rc.top) - exp_h).abs() > 2);
+            let hidden_unexpectedly =
+                state.settings.taskbar_enabled && !IsWindowVisible(hwnd).as_bool();
+            let dpi_changed = (eff_dpi - state.dpi).abs() > 1.0;
+
+            if (cur_sw, cur_sh) != state.last_screen || dpi_changed || rect_mismatch || hidden_unexpectedly {
                 reposition_taskbar_to_display(hwnd, state);
             }
             refresh_windows(state);

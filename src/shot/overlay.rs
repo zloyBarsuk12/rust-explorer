@@ -42,7 +42,6 @@ enum OvAction {
     Pin,
     Scroll,
     Ocr,
-    Record,
     Cancel,
 }
 
@@ -773,13 +772,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             std::thread::spawn(move || {
                                 let _ = recognize_text_windows_ocr(&flat);
                             });
-                            return LRESULT(0);
-                        }
-                        OvAction::Record => {
-                            let main = st.main_hwnd;
-                            let srect = st.screen_sel_rect();
-                            let _ = DestroyWindow(hwnd);
-                            start_screen_recording(srect, main);
                             return LRESULT(0);
                         }
                         OvAction::Cancel => {

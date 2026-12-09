@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +24,6 @@ static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct RecPillState {
     hwnd: HWND,
-    main_hwnd: HWND,
     stop_flag: Arc<AtomicBool>,
     start_time: Instant,
     factory: ID2D1Factory,
@@ -59,7 +58,7 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
         rect.bottom + 10
     };
 
-    let pill_raw = create_rec_pill(px, py, main_hwnd, stop_flag)
+    let pill_raw = create_rec_pill(px, py, stop_flag)
         .map(|h| h.0 as isize)
         .unwrap_or(0);
 
@@ -297,7 +296,7 @@ fn lzw_encode_gif<W: Write>(pixels: &[u8], out: &mut W) -> std::io::Result<()> {
 
 // ---------------- FLOATING REC PILL WINDOW ----------------
 
-fn create_rec_pill(x: i32, y: i32, main_hwnd: HWND, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
+fn create_rec_pill(x: i32, y: i32, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
     let instance = unsafe { GetModuleHandleW(None).ok()? };
     let cls = w!("RustShotRecPillClass");
     unsafe {
@@ -334,7 +333,6 @@ fn create_rec_pill(x: i32, y: i32, main_hwnd: HWND, stop_flag: Arc<AtomicBool>) 
 
     let st = Box::new(RecPillState {
         hwnd: HWND::default(),
-        main_hwnd,
         stop_flag,
         start_time: Instant::now(),
         factory,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,10 +22,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_H, VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SNAPSHOT, VK_T, VK_TAB,
-    VK_UP, VK_V, VK_W, VK_X,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_MENU, VK_N, VK_NEXT,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SNAPSHOT,
+    VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -91,6 +92,7 @@ struct PaneState {
     in_benchmark: bool,
     scroll_y: f32,
     selected_vis: Option<usize>,
+    selected_set: HashSet<usize>,
     hover_vis: Option<usize>,
 }
 
@@ -106,10 +108,17 @@ impl PaneState {
             in_benchmark: false,
             scroll_y: 0.0,
             selected_vis: None,
+            selected_set: HashSet::new(),
             hover_vis: None,
         };
         p.apply_filter("", show_hidden);
         p
+    }
+
+    fn select_single(&mut self, vi: usize) {
+        self.selected_vis = Some(vi);
+        self.selected_set.clear();
+        self.selected_set.insert(vi);
     }
 
     fn apply_filter(&mut self, query: &str, show_hidden: bool) {
@@ -124,7 +133,13 @@ impl PaneState {
             }
         }
         self.scroll_y = 0.0;
-        self.selected_vis = if self.visible_indices.is_empty() { None } else { Some(0) };
+        self.selected_set.clear();
+        if self.visible_indices.is_empty() {
+            self.selected_vis = None;
+        } else {
+            self.selected_vis = Some(0);
+            self.selected_set.insert(0);
+        }
         self.hover_vis = None;
     }
 
@@ -289,6 +304,29 @@ impl AppState {
         let entry = p.listing.entries.get(ei)?;
         let full = p.listing.current_path.join(p.listing.name_of(entry));
         Some((full, entry.is_dir))
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let p = self.pane();
+        if p.in_benchmark {
+            return Vec::new();
+        }
+        let mut vis: Vec<usize> = p.selected_set.iter().copied().collect();
+        if vis.is_empty() {
+            if let Some(v) = p.selected_vis {
+                vis.push(v);
+            }
+        }
+        vis.sort_unstable();
+        let mut out = Vec::with_capacity(vis.len());
+        for vi in vis {
+            if let Some(&ei) = p.visible_indices.get(vi) {
+                if let Some(entry) = p.listing.entries.get(ei) {
+                    out.push(p.listing.current_path.join(p.listing.name_of(entry)));
+                }
+            }
+        }
+        out
     }
 
     fn viewport_height(&self) -> f32 {
@@ -506,7 +544,7 @@ impl AppState {
         let has_clip = clipboard_has_files();
         let mut items = Vec::with_capacity(14);
 
-        if let Some((ref _path, is_dir)) = target {
+        if let Some((ref path, is_dir)) = target {
             items.push(ContextMenuItem { label: "Открыть", shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
             if is_dir {
                 items.push(ContextMenuItem { label: "Открыть в новой вкладке", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
@@ -521,6 +559,16 @@ impl AppState {
                 items.push(ContextMenuItem { label: "Вставить в папку", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
             }
             items.push(ContextMenuItem { label: "Дублировать", shortcut: "Ctrl+D", danger: false, separator_above: false, action: ContextAction::Duplicate });
+            items.push(ContextMenuItem { label: "Сжать в .zip", shortcut: "", danger: false, separator_above: true, action: ContextAction::ZipArchive });
+            let is_archive = !is_dir
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "tar" | "7z" | "gz"))
+                    .unwrap_or(false);
+            if is_archive {
+                items.push(ContextMenuItem { label: "Распаковать архив", shortcut: "", danger: false, separator_above: false, action: ContextAction::ZipExtract });
+            }
             items.push(ContextMenuItem { label: "Копировать полный путь", shortcut: "", danger: false, separator_above: true, action: ContextAction::CopyPath });
             items.push(ContextMenuItem { label: "Копировать имя", shortcut: "", danger: false, separator_above: false, action: ContextAction::CopyName });
             if !is_dir {
@@ -589,15 +637,35 @@ impl AppState {
                 open_terminal_at(dir);
             }
             ContextAction::Copy => {
-                if let Some((p, _)) = cm_target {
-                    if clipboard_copy_file(hwnd, &p, false) {
+                let paths = self.selected_paths();
+                let list = if !paths.is_empty() {
+                    paths
+                } else if let Some((p, _)) = cm_target {
+                    vec![p]
+                } else {
+                    Vec::new()
+                };
+                if clipboard_copy_files(hwnd, &list, false) {
+                    if list.len() > 1 {
+                        self.show_toast(hwnd, format!("Скопировано объектов: {}", list.len()));
+                    } else {
                         self.show_toast(hwnd, "Скопировано в буфер обмена");
                     }
                 }
             }
             ContextAction::Cut => {
-                if let Some((p, _)) = cm_target {
-                    if clipboard_copy_file(hwnd, &p, true) {
+                let paths = self.selected_paths();
+                let list = if !paths.is_empty() {
+                    paths
+                } else if let Some((p, _)) = cm_target {
+                    vec![p]
+                } else {
+                    Vec::new()
+                };
+                if clipboard_copy_files(hwnd, &list, true) {
+                    if list.len() > 1 {
+                        self.show_toast(hwnd, format!("Вырезано объектов: {}", list.len()));
+                    } else {
                         self.show_toast(hwnd, "Вырезано в буфер обмена");
                     }
                 }
@@ -645,6 +713,34 @@ impl AppState {
                     }
                 }
             }
+            ContextAction::ZipArchive => {
+                let paths = self.selected_paths();
+                let list = if !paths.is_empty() {
+                    paths
+                } else if let Some((p, _)) = cm_target {
+                    vec![p]
+                } else {
+                    Vec::new()
+                };
+                if let Some(zip_path) = zip_archive_paths(&list, &cur_dir) {
+                    self.reload_current();
+                    let name = zip_path.file_name().unwrap_or_default().to_string_lossy();
+                    self.show_toast(hwnd, format!("Создан архив: {}", name));
+                } else {
+                    self.show_toast(hwnd, "Не удалось создать ZIP-архив");
+                }
+            }
+            ContextAction::ZipExtract => {
+                if let Some((p, false)) = cm_target {
+                    if let Some(out) = zip_extract_archive(&p, &cur_dir) {
+                        self.reload_current();
+                        let name = out.file_name().unwrap_or_default().to_string_lossy();
+                        self.show_toast(hwnd, format!("Распаковано в папку: {}", name));
+                    } else {
+                        self.show_toast(hwnd, "Ошибка распаковки архива");
+                    }
+                }
+            }
             ContextAction::Rename => {
                 if let Some((p, _)) = cm_target {
                     let cur_name = p
@@ -678,17 +774,49 @@ impl AppState {
                 self.show_toast(hwnd, "Папка обновлена");
             }
             ContextAction::Trash => {
-                if let Some((p, _)) = cm_target {
-                    if trash_or_delete(hwnd, &p, false) {
-                        self.reload_current();
+                let paths = self.selected_paths();
+                let list = if !paths.is_empty() {
+                    paths
+                } else if let Some((p, _)) = cm_target {
+                    vec![p]
+                } else {
+                    Vec::new()
+                };
+                let mut ok_n = 0usize;
+                for p in &list {
+                    if trash_or_delete(hwnd, p, false) {
+                        ok_n += 1;
+                    }
+                }
+                if ok_n > 0 {
+                    self.reload_current();
+                    if ok_n > 1 {
+                        self.show_toast(hwnd, format!("В Корзину перемещено: {}", ok_n));
+                    } else {
                         self.show_toast(hwnd, "Перемещено в Корзину");
                     }
                 }
             }
             ContextAction::DeletePermanent => {
-                if let Some((p, _)) = cm_target {
-                    if trash_or_delete(hwnd, &p, true) {
-                        self.reload_current();
+                let paths = self.selected_paths();
+                let list = if !paths.is_empty() {
+                    paths
+                } else if let Some((p, _)) = cm_target {
+                    vec![p]
+                } else {
+                    Vec::new()
+                };
+                let mut ok_n = 0usize;
+                for p in &list {
+                    if trash_or_delete(hwnd, p, true) {
+                        ok_n += 1;
+                    }
+                }
+                if ok_n > 0 {
+                    self.reload_current();
+                    if ok_n > 1 {
+                        self.show_toast(hwnd, format!("Удалено безвозвратно: {}", ok_n));
+                    } else {
                         self.show_toast(hwnd, "Удалено безвозвратно");
                     }
                 }
@@ -1362,6 +1490,10 @@ unsafe extern "system" fn wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let tab_views: Vec<TabViewInfo> = state
                 .tabs
@@ -1383,6 +1515,7 @@ unsafe extern "system" fn wnd_proc(
                 visible_indices: &p0.visible_indices,
                 scroll_y: p0.scroll_y,
                 selected_vis: p0.selected_vis,
+                selected_set: &p0.selected_set,
                 hover_vis: p0.hover_vis,
                 active_pane: !dual || active_tab.active_pane == 0,
             };
@@ -1392,6 +1525,7 @@ unsafe extern "system" fn wnd_proc(
                     visible_indices: &p1.visible_indices,
                     scroll_y: p1.scroll_y,
                     selected_vis: p1.selected_vis,
+                    selected_set: &p1.selected_set,
                     hover_vis: p1.hover_vis,
                     active_pane: active_tab.active_pane == 1,
                 })
@@ -1535,7 +1669,12 @@ unsafe extern "system" fn wnd_proc(
                 if h.contains(lx, ly) {
                     if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
                         state.tab_mut().active_pane = pane.min(1);
-                        state.pane_mut().selected_vis = Some(visible_idx);
+                        let already_sel = state.pane().selected_set.contains(&visible_idx);
+                        if !already_sel {
+                            state.pane_mut().select_single(visible_idx);
+                        } else {
+                            state.pane_mut().selected_vis = Some(visible_idx);
+                        }
                         state.refresh_inspector();
                         target_item = state.selected_path_and_dir();
                         break;
@@ -1666,7 +1805,33 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::SelectEntry { pane, visible_idx } => {
                         if !state.settings_open {
                             state.tab_mut().active_pane = pane.min(1);
-                            state.pane_mut().selected_vis = Some(visible_idx);
+                            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                            let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                            let p = state.pane_mut();
+                            if shift {
+                                let anchor = p.selected_vis.unwrap_or(visible_idx);
+                                let lo = anchor.min(visible_idx);
+                                let hi = anchor.max(visible_idx);
+                                if !ctrl {
+                                    p.selected_set.clear();
+                                }
+                                for idx in lo..=hi {
+                                    p.selected_set.insert(idx);
+                                }
+                                p.selected_vis = Some(visible_idx);
+                            } else if ctrl {
+                                if p.selected_set.contains(&visible_idx) {
+                                    p.selected_set.remove(&visible_idx);
+                                    if p.selected_vis == Some(visible_idx) {
+                                        p.selected_vis = p.selected_set.iter().next().copied();
+                                    }
+                                } else {
+                                    p.selected_set.insert(visible_idx);
+                                    p.selected_vis = Some(visible_idx);
+                                }
+                            } else {
+                                p.select_single(visible_idx);
+                            }
                             state.refresh_inspector();
                         }
                     }
@@ -1943,6 +2108,8 @@ unsafe extern "system" fn wnd_proc(
                     state.context_menu = None;
                 } else if state.settings_open {
                     state.settings_open = false;
+                    state.recording_hotkey = None;
+                    set_hotkey_recording(false);
                 } else if state.search_focused || !state.search_query.is_empty() {
                     state.search_focused = false;
                     state.search_query.clear();
@@ -1965,6 +2132,20 @@ unsafe extern "system" fn wnd_proc(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && vk == VK_A.0 {
+                let p = state.pane_mut();
+                p.selected_set.clear();
+                for i in 0..p.visible_indices.len() {
+                    p.selected_set.insert(i);
+                }
+                if p.selected_vis.is_none() && !p.visible_indices.is_empty() {
+                    p.selected_vis = Some(0);
+                }
+                let cnt = p.selected_set.len();
+                state.show_toast(hwnd, format!("Выделено объектов: {}", cnt));
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             if ctrl && vk == VK_C.0 {
                 state.execute_context_action(hwnd, if shift { ContextAction::CopyPath } else { ContextAction::Copy });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -2015,7 +2196,37 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if vk == VK_F5.0 {
-                state.execute_context_action(hwnd, ContextAction::Refresh);
+                if state.settings.view_mode == ViewMode::DualPane {
+                    let src_paths = state.selected_paths();
+                    let other_idx = 1 - state.tab().active_pane;
+                    let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
+                    let n = copy_or_move_paths(&src_paths, &dst_dir, false);
+                    if n > 0 {
+                        let sh = state.settings.show_hidden;
+                        let sc = state.sort_col;
+                        let sa = state.sort_asc;
+                        state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                        state.show_toast(hwnd, format!("F5: скопировано в соседнюю панель ({})", n));
+                    }
+                } else {
+                    state.execute_context_action(hwnd, ContextAction::Refresh);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if vk == VK_F6.0 && state.settings.view_mode == ViewMode::DualPane {
+                let src_paths = state.selected_paths();
+                let other_idx = 1 - state.tab().active_pane;
+                let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
+                let n = copy_or_move_paths(&src_paths, &dst_dir, true);
+                if n > 0 {
+                    let sh = state.settings.show_hidden;
+                    let sc = state.sort_col;
+                    let sa = state.sort_asc;
+                    state.reload_current();
+                    state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                    state.show_toast(hwnd, format!("F6: перемещено в соседнюю панель ({})", n));
+                }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -2085,23 +2296,41 @@ unsafe extern "system" fn wnd_proc(
             } else if vk == VK_DOWN.0 && total > 0 {
                 let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
                 let next = state.pane().selected_vis.map(|i| (i + step).min(total - 1)).unwrap_or(0);
-                state.pane_mut().selected_vis = Some(next);
+                if shift {
+                    let cur = state.pane().selected_vis.unwrap_or(0);
+                    let p = state.pane_mut();
+                    for idx in cur.min(next)..=cur.max(next) {
+                        p.selected_set.insert(idx);
+                    }
+                    p.selected_vis = Some(next);
+                } else {
+                    state.pane_mut().select_single(next);
+                }
                 state.ensure_visible(next);
                 state.refresh_inspector();
             } else if vk == VK_UP.0 && total > 0 {
                 let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
                 let prev = state.pane().selected_vis.map(|i| i.saturating_sub(step)).unwrap_or(0);
-                state.pane_mut().selected_vis = Some(prev);
+                if shift {
+                    let cur = state.pane().selected_vis.unwrap_or(0);
+                    let p = state.pane_mut();
+                    for idx in cur.min(prev)..=cur.max(prev) {
+                        p.selected_set.insert(idx);
+                    }
+                    p.selected_vis = Some(prev);
+                } else {
+                    state.pane_mut().select_single(prev);
+                }
                 state.ensure_visible(prev);
                 state.refresh_inspector();
             } else if vk == VK_NEXT.0 && total > 0 {
                 let next = state.pane().selected_vis.map(|i| (i + 18).min(total - 1)).unwrap_or(0);
-                state.pane_mut().selected_vis = Some(next);
+                state.pane_mut().select_single(next);
                 state.ensure_visible(next);
                 state.refresh_inspector();
             } else if vk == VK_PRIOR.0 && total > 0 {
                 let prev = state.pane().selected_vis.map(|i| i.saturating_sub(18)).unwrap_or(0);
-                state.pane_mut().selected_vis = Some(prev);
+                state.pane_mut().select_single(prev);
                 state.ensure_visible(prev);
                 state.refresh_inspector();
             }

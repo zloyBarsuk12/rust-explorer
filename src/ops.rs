@@ -1,5 +1,5 @@
-use std::ffi::c_void;
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -42,12 +42,17 @@ pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-/// Copies or cuts a file/folder path into Windows Clipboard using CF_HDROP + Preferred DropEffect.
-pub fn clipboard_copy_file(hwnd: HWND, path: &Path, is_cut: bool) -> bool {
-    let path_str = path.to_string_lossy();
-    // Double-null terminated UTF-16 list
-    let mut wide: Vec<u16> = path_str.encode_utf16().collect();
-    wide.push(0);
+/// Copies or cuts one or more file/folder paths into Windows Clipboard using CF_HDROP + Preferred DropEffect.
+pub fn clipboard_copy_files(hwnd: HWND, paths: &[PathBuf], is_cut: bool) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    // Double-null terminated UTF-16 list of all paths
+    let mut wide: Vec<u16> = Vec::with_capacity(paths.len() * 64);
+    for p in paths {
+        wide.extend(p.to_string_lossy().encode_utf16());
+        wide.push(0);
+    }
     wide.push(0);
 
     let dropfiles_size = std::mem::size_of::<DROPFILES>();
@@ -435,4 +440,105 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+}
+
+/// Compresses one or more files/folders into a `.zip` archive in `dest_dir` using native Windows `tar.exe` (libarchive).
+pub fn zip_archive_paths(paths: &[PathBuf], dest_dir: &Path) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return None;
+    }
+    let base_name = if paths.len() == 1 {
+        paths[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string()
+    } else {
+        "archive".to_string()
+    };
+    let mut out = dest_dir.join(format!("{}.zip", base_name));
+    let mut n = 2usize;
+    while out.exists() {
+        out = dest_dir.join(format!("{}_{}.zip", base_name, n));
+        n += 1;
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("tar.exe");
+    cmd.arg("-a")
+        .arg("-c")
+        .arg("-f")
+        .arg(&out)
+        .current_dir(dest_dir)
+        .creation_flags(CREATE_NO_WINDOW);
+    for p in paths {
+        if let Some(name) = p.file_name() {
+            cmd.arg(name);
+        }
+    }
+    if cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Extracts a `.zip` / `.tar` / `.7z` archive into a subfolder named after the archive using native Windows `tar.exe`.
+pub fn zip_extract_archive(archive: &Path, dest_dir: &Path) -> Option<PathBuf> {
+    let stem = archive
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("extracted");
+    let out_dir = dest_dir.join(stem);
+    let _ = std::fs::create_dir_all(&out_dir);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ok = std::process::Command::new("tar.exe")
+        .arg("-x")
+        .arg("-f")
+        .arg(archive)
+        .arg("-C")
+        .arg(&out_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Some(out_dir)
+    } else {
+        None
+    }
+}
+
+/// Copies or moves `paths` directly to `dest_dir` (for Total Commander-style F5/F6 Dual-Pane operations).
+pub fn copy_or_move_paths(paths: &[PathBuf], dest_dir: &Path, is_move: bool) -> usize {
+    let mut count = 0usize;
+    for src in paths {
+        if let Some(name) = src.file_name() {
+            let mut dst = dest_dir.join(name);
+            if dst == *src {
+                if is_move {
+                    continue;
+                }
+                dst = unique_dest_path(dest_dir, src);
+            }
+            if is_move {
+                if std::fs::rename(src, &dst).is_ok() {
+                    count += 1;
+                    continue;
+                }
+            }
+            let copied = copy_path_recursive(src, &dst).is_ok();
+            if copied {
+                if is_move {
+                    if src.is_dir() {
+                        let _ = std::fs::remove_dir_all(src);
+                    } else {
+                        let _ = std::fs::remove_file(src);
+                    }
+                }
+                count += 1;
+            }
+        }
+    }
+    count
 }

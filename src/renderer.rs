@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::PathBuf;
 use windows::core::*;
@@ -46,6 +47,8 @@ pub enum ContextAction {
     CopyPath,
     CopyName,
     ComputeSha256,
+    ZipArchive,
+    ZipExtract,
     Rename,
     NewFolder,
     NewTextFile,
@@ -154,6 +157,7 @@ pub struct PaneRenderData<'a> {
     pub visible_indices: &'a [usize],
     pub scroll_y: f32,
     pub selected_vis: Option<usize>,
+    pub selected_set: &'a HashSet<usize>,
     pub hover_vis: Option<usize>,
     pub active_pane: bool,
 }
@@ -810,6 +814,7 @@ impl Renderer {
         }
 
         let vis_count = frame.primary.visible_indices.len();
+        let sel_count = frame.primary.selected_set.len();
         let sel_name = frame
             .primary
             .selected_vis
@@ -820,7 +825,11 @@ impl Renderer {
 
         let mut st = std::mem::take(&mut self.status_buf);
         st.clear();
-        let _ = write!(st, "{} объектов  •  Выбрано: {}  •  ПКМ: Меню", vis_count, sel_name);
+        if sel_count > 1 {
+            let _ = write!(st, "{} объектов  •  Выбрано: {} шт.  •  Ctrl+C / Del / ПКМ", vis_count, sel_count);
+        } else {
+            let _ = write!(st, "{} объектов  •  Выбрано: {}  •  ПКМ: Меню", vis_count, sel_name);
+        }
         self.draw_str(&target, &st, &f_small, D2D_RECT_F { left: 16.0, top: h - STATUS_H, right: w * 0.56, bottom: h }, &b_muted);
 
         st.clear();
@@ -1079,7 +1088,7 @@ impl Renderer {
                 let entry = &pane.listing.entries[ei];
                 let y = list_top + (vi as f32) * row_h - pane.scroll_y;
                 let row_r = D2D_RECT_F { left: bounds.left + 8.0, top: y + 1.5, right: bounds.right - 8.0, bottom: y + row_h - 1.5 };
-                let is_sel = pane.selected_vis == Some(vi) && pane.active_pane;
+                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
 
                 unsafe {
                     if is_sel {
@@ -1155,7 +1164,7 @@ impl Renderer {
                 let cx = bounds.left + 12.0 + (col as f32) * (card_w + GRID_GAP);
                 let cy = list_top + (row as f32) * step_y - pane.scroll_y;
                 let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
-                let is_sel = pane.selected_vis == Some(vi);
+                let is_sel = pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi);
 
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 12.0, radiusY: 12.0 }, if is_sel { &b_soft } else if pane.hover_vis == Some(vi) { &b_hover } else { &b_pill });

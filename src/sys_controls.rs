@@ -41,7 +41,6 @@ pub struct StartAppEntry {
     pub name: String,
     pub lower_name: String,
     pub path: PathBuf,
-    pub hicon: isize,
 }
 
 unsafe fn with_audio_endpoint<F, R>(f: F) -> Option<R>
@@ -429,7 +428,6 @@ fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<StartAppEntry>) {
                         name,
                         lower_name: lower,
                         path,
-                        hicon: 0,
                     });
                 }
             }
