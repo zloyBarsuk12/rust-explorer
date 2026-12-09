@@ -341,6 +341,9 @@ pub struct TaskbarState {
     audio_playing: bool,
     audio_hold_ticks: u8,
     now_playing: NowPlayingInfo,
+    vinyl_angle: f32,
+    viz_level: f32,
+    viz_timer_active: bool,
     cpu_pct: u32,
     free_ram_gb: f64,
     weather_str: String,
@@ -730,6 +733,9 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         audio_playing: false,
         audio_hold_ticks: 0,
         now_playing: NowPlayingInfo::default(),
+        vinyl_angle: 0.0,
+        viz_level: 0.0,
+        viz_timer_active: false,
         cpu_pct: 0,
         free_ram_gb: get_free_ram_gb().0,
         weather_str: String::new(),
@@ -2012,32 +2018,100 @@ impl TaskbarState {
                 let ctrl_left = if use_expanded {
                     let info_r = D2D_RECT_F { left: med_r.left, top: med_r.top, right: med_r.right - compact_w, bottom: med_r.bottom };
                     let info_hit_i = self.hits.len();
+                    // Translucent progress-bar fill behind vinyl + song title & artist
+                    let prog = self.now_playing.live_progress();
+                    if prog > 0.003 {
+                        let pw = (info_r.right - info_r.left) * prog;
+                        let pr = D2D_RECT_F {
+                            left: info_r.left,
+                            top: info_r.top,
+                            right: (info_r.left + pw).min(info_r.right),
+                            bottom: info_r.bottom,
+                        };
+                        unsafe {
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: pr, radiusX: 7.0, radiusY: 7.0 },
+                                &b_soft,
+                            );
+                            // Crisp leading edge + glowing bottom progress ribbon
+                            target.DrawLine(
+                                D2D_POINT_2F { x: pr.right, y: info_r.top + 3.0 },
+                                D2D_POINT_2F { x: pr.right, y: info_r.bottom - 3.0 },
+                                &b_accent,
+                                1.2,
+                                None,
+                            );
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: info_r.left + 3.0,
+                                        top: info_r.bottom - 2.4,
+                                        right: pr.right.max(info_r.left + 5.0),
+                                        bottom: info_r.bottom - 0.4,
+                                    },
+                                    radiusX: 1.0,
+                                    radiusY: 1.0,
+                                },
+                                &b_accent,
+                            );
+                        }
+                    }
                     if self.hover_hit == Some(info_hit_i) {
                         unsafe {
                             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: info_r, radiusX: 7.0, radiusY: 7.0 }, &b_hover);
                         }
                     }
-                    // 3-bar mini equalizer on the left
-                    let eq_x = med_r.left + 8.0;
-                    let eq_base = med_r.bottom - 9.0;
-                    let bars: [(f32, f32); 3] = if self.audio_playing {
-                        [(0.0, 9.0), (4.0, 14.0), (8.0, 11.0)]
-                    } else {
-                        [(0.0, 5.0), (4.0, 7.0), (8.0, 5.0)]
-                    };
+                    // Variant 3: Spinning Patefon Vinyl Disc + Beat-Reactive Pulse Ring!
+                    let vcx = info_r.left + 16.0;
+                    let vcy = (info_r.top + info_r.bottom) * 0.5;
+                    let beat = if self.audio_playing { self.viz_level.clamp(0.0, 1.0) } else { 0.0 };
                     unsafe {
-                        for (dx, bh) in bars {
-                            target.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F { left: eq_x + dx, top: eq_base - bh, right: eq_x + dx + 2.5, bottom: eq_base },
-                                    radiusX: 1.2,
-                                    radiusY: 1.2,
-                                },
-                                if self.audio_playing { &b_accent } else { &b_muted },
+                        // Outer beat-reactive pulse ring
+                        if self.audio_playing {
+                            let r_pulse = 8.6 + beat * 3.0;
+                            target.DrawEllipse(
+                                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: vcx, y: vcy }, radiusX: r_pulse, radiusY: r_pulse },
+                                &b_soft,
+                                1.8,
+                                None,
                             );
                         }
+                        // Dark vinyl record disc + accent rim
+                        target.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: vcx, y: vcy }, radiusX: 8.0, radiusY: 8.0 },
+                            &b_badge_ring,
+                        );
+                        target.DrawEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: vcx, y: vcy }, radiusX: 8.0, radiusY: 8.0 },
+                            if self.audio_playing { &b_accent } else { &b_muted },
+                            1.1,
+                            None,
+                        );
+                        // Rotating specular groove highlights (2 opposite arcs)
+                        let a = self.vinyl_angle;
+                        for off in [0.0f32, std::f32::consts::PI] {
+                            let a1 = a + off;
+                            let a2 = a + off + 0.75;
+                            let r_g = 5.3;
+                            target.DrawLine(
+                                D2D_POINT_2F { x: vcx + a1.cos() * r_g, y: vcy + a1.sin() * r_g },
+                                D2D_POINT_2F { x: vcx + a2.cos() * r_g, y: vcy + a2.sin() * r_g },
+                                &b_badge_white,
+                                1.15,
+                                None,
+                            );
+                        }
+                        // Center label & spindle dot
+                        target.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: vcx, y: vcy }, radiusX: 2.7, radiusY: 2.7 },
+                            if self.audio_playing { &b_accent } else { &b_muted },
+                        );
+                        target.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: vcx, y: vcy }, radiusX: 0.9, radiusY: 0.9 },
+                            &b_badge_ring,
+                        );
                     }
-                    let txt_l = med_r.left + 23.0;
+                    let txt_l = med_r.left + 31.0;
                     let txt_r = info_r.right - 3.0;
                     let mid_y = (med_r.top + med_r.bottom) * 0.5;
                     let title_s = if self.now_playing.title.is_empty() {
@@ -2095,6 +2169,19 @@ impl TaskbarState {
                     self.hits.push(TaskHit { left: br.left, right: br.right, action: TaskAction::MediaKey(k) });
                 }
                 rx = med_r.left - 6.0;
+                // Manage 30 FPS vinyl + beat pulse timer cleanly (0% CPU when paused!)
+                let want_viz = use_expanded && self.audio_playing;
+                if want_viz && !self.viz_timer_active {
+                    self.viz_timer_active = true;
+                    unsafe {
+                        let _ = SetTimer(self.hwnd, 7, 33, None);
+                    }
+                } else if !want_viz && self.viz_timer_active {
+                    self.viz_timer_active = false;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, 7);
+                    }
+                }
             }
         }
 
@@ -2956,6 +3043,19 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_TIMER => {
             if wparam.0 == 6 {
                 let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if wparam.0 == 7 {
+                if state.audio_playing {
+                    state.vinyl_angle = (state.vinyl_angle + 0.11) % std::f32::consts::TAU;
+                    let peak = get_audio_peak_level();
+                    let target_lvl = (peak * 1.45).clamp(0.0, 1.0);
+                    state.viz_level = state.viz_level * 0.62 + target_lvl * 0.38;
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if state.viz_timer_active {
+                    state.viz_timer_active = false;
+                    let _ = KillTimer(hwnd, 7);
+                }
                 return LRESULT(0);
             }
             if wparam.0 == 3 {

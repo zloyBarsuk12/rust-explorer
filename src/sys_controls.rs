@@ -208,6 +208,25 @@ pub struct NowPlayingInfo {
     pub artist: String,
     pub player: String,
     pub playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl NowPlayingInfo {
+    pub fn live_progress(&self) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        let elapsed = if self.playing {
+            let now = unsafe { GetTickCount64() };
+            now.saturating_sub(self.updated_at_ms)
+        } else {
+            0
+        };
+        let pos = self.position_ms.saturating_add(elapsed);
+        (pos as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+    }
 }
 
 static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
@@ -416,11 +435,23 @@ fn query_now_playing_once() -> NowPlayingInfo {
                         let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         if !title.is_empty() || !artist.is_empty() {
+                            let (pos_ms, dur_ms) = session
+                                .GetTimelineProperties()
+                                .ok()
+                                .map(|tl| {
+                                    let pos = tl.Position().map(|t| (t.Duration / 10_000).max(0) as u64).unwrap_or(0);
+                                    let end = tl.EndTime().map(|t| (t.Duration / 10_000).max(0) as u64).unwrap_or(0);
+                                    (pos, end)
+                                })
+                                .unwrap_or((0, 0));
                             let info = NowPlayingInfo {
                                 title,
                                 artist,
                                 player: friendly_player_name(&app_id),
                                 playing,
+                                position_ms: pos_ms,
+                                duration_ms: dur_ms,
+                                updated_at_ms: unsafe { GetTickCount64() },
                             };
                             if playing {
                                 return info;
@@ -475,6 +506,9 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                 artist: artist_final,
                                 player,
                                 playing,
+                                position_ms: 0,
+                                duration_ms: 0,
+                                updated_at_ms: unsafe { GetTickCount64() },
                             };
                         }
                     }
