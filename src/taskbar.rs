@@ -322,7 +322,13 @@ pub struct TaskbarState {
     drag_pid: Option<u32>,
     drag_hwnd: HWND,
     drag_start_x: f32,
+    drag_grab_offset_x: f32,
+    drag_cur_x: f32,
+    drag_strip_x: f32,
+    drag_item_stride: f32,
     dragging: bool,
+    pid_anim_x: HashMap<u32, f32>,
+    anim_active: bool,
     tray_rect_x: (f32, f32),
     vol_pct: u32,
     vol_muted: bool,
@@ -683,7 +689,13 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         drag_pid: None,
         drag_hwnd: HWND::default(),
         drag_start_x: 0.0,
+        drag_grab_offset_x: 0.0,
+        drag_cur_x: 0.0,
+        drag_strip_x: 0.0,
+        drag_item_stride: 48.0,
         dragging: false,
+        pid_anim_x: HashMap::with_capacity(32),
+        anim_active: false,
         tray_rect_x: (0.0, 0.0),
         vol_pct: (vol * 100.0).round() as u32,
         vol_muted: muted,
@@ -1148,6 +1160,9 @@ fn refresh_windows(state: &mut TaskbarState) {
     state
         .pid_initial_hicon
         .retain(|pid, _| state.pid_order.contains(pid));
+    state
+        .pid_anim_x
+        .retain(|pid, _| state.pid_order.contains(pid));
 
     local_groups.sort_by_key(|g| {
         if g.is_self {
@@ -1517,23 +1532,66 @@ impl TaskbarState {
             x += item_w + 6.0;
         }
 
-        // 2b. Running App Icons
+        // 2b. Running App Icons (with smooth 60 FPS slide lerp & lifted cursor-following drag!)
+        let stride = item_w + 6.0;
+        self.drag_item_stride = stride;
+        let mut first_draggable_x: Option<f32> = None;
+        let mut draggable_count: usize = 0;
+        let mut needs_anim = false;
+        let mut deferred_drag: Option<(TaskGroup, f32)> = None;
+
         for g in groups.iter().take(vis_running) {
+            let slot_x = x;
             let hit_i = self.hits.len();
-            let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
+            if !g.is_self && g.pid != 0 {
+                if first_draggable_x.is_none() {
+                    first_draggable_x = Some(slot_x);
+                }
+                draggable_count += 1;
+            }
+
+            let is_dragged = self.dragging && !g.is_self && self.drag_pid == Some(g.pid);
+            self.hits.push(TaskHit {
+                left: slot_x,
+                right: slot_x + item_w,
+                action: TaskAction::ActivateWindow {
+                    hwnd: g.primary_hwnd,
+                    pid: g.pid,
+                    is_self: g.is_self,
+                },
+            });
+
+            if is_dragged {
+                deferred_drag = Some((g.clone(), slot_x));
+                x += stride;
+                continue;
+            }
+
+            let draw_x = if !g.is_self && g.pid != 0 {
+                let cur = *self.pid_anim_x.entry(g.pid).or_insert(slot_x);
+                if (cur - slot_x).abs() > 0.35 {
+                    let next = cur + (slot_x - cur) * 0.30;
+                    self.pid_anim_x.insert(g.pid, next);
+                    needs_anim = true;
+                    next
+                } else {
+                    self.pid_anim_x.insert(g.pid, slot_x);
+                    slot_x
+                }
+            } else {
+                slot_x
+            };
+
+            let r = D2D_RECT_F { left: draw_x, top: 5.0, right: draw_x + item_w, bottom: h - 5.0 };
             unsafe {
-                let is_dragged = self.dragging && self.drag_pid == Some(g.pid);
-                if is_dragged {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
-                } else if g.active {
+                if g.active {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_pill);
                     target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
-                } else if self.hover_hit == Some(hit_i) {
+                } else if self.hover_hit == Some(hit_i) && !self.dragging {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
                 }
 
-                let ix = (if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 }).round();
+                let ix = (if self.settings.taskbar_compact { draw_x + (item_w - icon_px) * 0.5 } else { draw_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5 - 1.0).round();
 
                 let is_dynamic_icon = g.hicon != 0
@@ -1589,7 +1647,7 @@ impl TaskbarState {
 
                 if !g.is_self || g.count > 0 {
                     let ind_w = if g.active { 16.0 } else { 6.0 };
-                    let ind_l = x + (item_w - ind_w) * 0.5;
+                    let ind_l = draw_x + (item_w - ind_w) * 0.5;
                     target.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
@@ -1602,14 +1660,14 @@ impl TaskbarState {
 
                 if g.unread_count > 0 {
                     let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
-                    let bx0 = x + item_w - bw - 1.5;
+                    let bx0 = draw_x + item_w - bw - 1.5;
                     let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
                     let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
                     target.FillRoundedRectangle(&rr, &b_danger);
                     target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
                 } else if g.count > 1 {
                     let bw = if g.count > 9 { 19.0 } else { 15.0 };
-                    let bx0 = x + item_w - bw - 1.5;
+                    let bx0 = draw_x + item_w - bw - 1.5;
                     let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
                     let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
                     target.FillRoundedRectangle(&rr, &b_accent);
@@ -1619,30 +1677,78 @@ impl TaskbarState {
 
             if g.unread_count > 0 {
                 let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
-                let bx0 = x + item_w - bw - 1.5;
+                let bx0 = draw_x + item_w - bw - 1.5;
                 let badge_txt = if g.unread_count > 99 { "99".to_string() } else { format!("{}", g.unread_count) };
                 self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_white);
             } else if g.count > 1 {
                 let bw = if g.count > 9 { 19.0 } else { 15.0 };
-                let bx0 = x + item_w - bw - 1.5;
+                let bx0 = draw_x + item_w - bw - 1.5;
                 let badge_txt = if g.count > 99 { "99".to_string() } else { format!("{}", g.count) };
                 self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_on_accent);
             }
 
             if !self.settings.taskbar_compact {
-                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: x + icon_px + 16.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
+                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: draw_x + icon_px + 16.0, top: 5.0, right: draw_x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
             }
 
-            self.hits.push(TaskHit {
-                left: r.left,
-                right: r.right,
-                action: TaskAction::ActivateWindow {
-                    hwnd: g.primary_hwnd,
-                    pid: g.pid,
-                    is_self: g.is_self,
-                },
-            });
-            x += item_w + 6.0;
+            x += stride;
+        }
+
+        if let Some(fx) = first_draggable_x {
+            self.drag_strip_x = fx;
+        }
+
+        // Draw lifted dragged icon on top of all neighbors, smoothly following the cursor 1:1
+        if let Some((g, _slot_x)) = deferred_drag {
+            let min_x = self.drag_strip_x;
+            let max_x = min_x + (draggable_count.saturating_sub(1) as f32) * stride;
+            let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x.max(min_x));
+            self.pid_anim_x.insert(g.pid, drag_x);
+            let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
+
+                let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
+                let iy = ((h - icon_px) * 0.5 - 3.0).round();
+                let is_dynamic_icon = g.hicon != 0
+                    && self
+                        .pid_initial_hicon
+                        .get(&g.pid)
+                        .map(|&init| init != g.hicon)
+                        .unwrap_or(false);
+                let chosen_bmp = if is_dynamic_icon {
+                    self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                } else {
+                    self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
+                };
+                if let Some(bmp) = chosen_bmp {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
+                }
+            }
+            if !self.settings.taskbar_compact {
+                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
+            }
+        }
+
+        if needs_anim && !self.anim_active {
+            self.anim_active = true;
+            unsafe {
+                let _ = SetTimer(self.hwnd, 6, 16, None);
+            }
+        } else if !needs_anim && !self.dragging && self.anim_active {
+            self.anim_active = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, 6);
+            }
         }
 
         // 3. RIGHT SYSTEM AREA: RAM Pill + Language Switcher + Control Center Capsule (Wi-Fi + Audio%) + Clock/Calendar
@@ -2658,6 +2764,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == 6 {
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
             } else if wparam.0 == 4 {
@@ -2730,39 +2840,39 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             if let Some(dpid) = state.drag_pid {
-                if !state.dragging && (x - state.drag_start_x).abs() > 7.0 {
+                state.drag_cur_x = x;
+                if !state.dragging && (x - state.drag_start_x).abs() > 5.0 {
                     state.dragging = true;
                 }
                 if state.dragging {
-                    for hit in &state.hits {
-                        if x >= hit.left && x <= hit.right {
-                            if let TaskAction::ActivateWindow { pid: target_pid, is_self: false, .. } = hit.action {
-                                if target_pid != 0 && target_pid != dpid {
-                                    if let (Some(i_from), Some(i_to)) = (
-                                        state.pid_order.iter().position(|&p| p == dpid),
-                                        state.pid_order.iter().position(|&p| p == target_pid),
-                                    ) {
-                                        let moved = state.pid_order.remove(i_from);
-                                        state.pid_order.insert(i_to, moved);
-                                        state.groups.sort_by_key(|g| {
-                                            if g.is_self {
-                                                (0usize, 0usize)
-                                            } else {
-                                                let pos = state
-                                                    .pid_order
-                                                    .iter()
-                                                    .position(|&p| p == g.pid)
-                                                    .unwrap_or(usize::MAX);
-                                                (1usize, pos)
-                                            }
-                                        });
-                                        let _ = InvalidateRect(hwnd, None, false);
-                                    }
+                    let stride = state.drag_item_stride.max(40.0);
+                    let drag_left = state.drag_cur_x - state.drag_grab_offset_x;
+                    let max_idx = state.pid_order.len().saturating_sub(1);
+                    let target_idx = (((drag_left - state.drag_strip_x) / stride).round() as isize)
+                        .clamp(0, max_idx as isize) as usize;
+                    if let Some(i_from) = state.pid_order.iter().position(|&p| p == dpid) {
+                        if i_from != target_idx {
+                            let moved = state.pid_order.remove(i_from);
+                            state.pid_order.insert(target_idx, moved);
+                            state.groups.sort_by_key(|g| {
+                                if g.is_self {
+                                    (0usize, 0usize)
+                                } else {
+                                    let pos = state
+                                        .pid_order
+                                        .iter()
+                                        .position(|&p| p == g.pid)
+                                        .unwrap_or(usize::MAX);
+                                    (1usize, pos)
                                 }
+                            });
+                            if !state.anim_active {
+                                state.anim_active = true;
+                                let _ = SetTimer(hwnd, 6, 16, None);
                             }
-                            break;
                         }
                     }
+                    let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
             }
@@ -2790,6 +2900,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = ReleaseCapture();
                 let was_dragging = state.dragging;
                 state.dragging = false;
+                if was_dragging && !state.anim_active {
+                    state.anim_active = true;
+                    let _ = SetTimer(hwnd, 6, 16, None);
+                }
                 if !was_dragging && !state.drag_hwnd.0.is_null() {
                     // If this app has 2+ open windows, show a glass window-switcher list on click!
                     let multi_wins: Option<Vec<(HWND, String)>> = state
@@ -3182,6 +3296,8 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             state.drag_pid = Some(pid);
                             state.drag_hwnd = target;
                             state.drag_start_x = x;
+                            state.drag_cur_x = x;
+                            state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
                             state.dragging = false;
                             SetCapture(hwnd);
                         } else {
