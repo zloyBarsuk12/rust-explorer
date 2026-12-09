@@ -33,9 +33,9 @@ use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
 use crate::tray_host::{
-    destroy_tray_host, get_overlay_icon, get_overlay_icon_by_pid, get_tray_icons, init_tray_host,
-    notify_taskbar_button_created, send_tray_icon_click, take_pending_toast, TrayIconEntry,
-    TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
+    destroy_tray_host, ensure_taskband_alive, get_overlay_icon, get_overlay_icon_by_pid,
+    get_tray_icons, init_tray_host, notify_taskbar_button_created, send_tray_icon_click,
+    take_pending_toast, TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
     build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_media_card,
@@ -291,8 +291,10 @@ pub struct TaskbarState {
     pid_initial_hicon: HashMap<u32, isize>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
     tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
-    overlay_icon_cache: HashMap<isize, ID2D1Bitmap>,
+    overlay_icon_cache: HashMap<u64, ID2D1Bitmap>,
     taskbar_button_notified: HashSet<isize>,
+    flashing_pids: HashSet<u32>,
+    shellhook_msg: u32,
     dpi: f32,
     text_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
@@ -663,6 +665,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         tray_icon_cache: HashMap::with_capacity(32),
         overlay_icon_cache: HashMap::with_capacity(16),
         taskbar_button_notified: HashSet::with_capacity(32),
+        flashing_pids: HashSet::with_capacity(16),
+        shellhook_msg: 0,
         dpi: init_dpi,
         text_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         small_fmt: mk_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -747,6 +751,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd);
         start_media_info_poller(hwnd);
+        let _ = RegisterShellHookWindow(hwnd);
+        (*state_ptr).shellhook_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
             (*state_ptr).dpi = d as f32;
@@ -1183,6 +1189,15 @@ fn refresh_windows(state: &mut TaskbarState) {
     state
         .pid_anim_x
         .retain(|pid, _| state.pid_order.contains(pid));
+    state
+        .flashing_pids
+        .retain(|pid| state.pid_order.contains(pid));
+    for g in &local_groups {
+        if g.active && g.pid != 0 {
+            state.flashing_pids.remove(&g.pid);
+        }
+    }
+    ensure_taskband_alive();
 
     local_groups.sort_by_key(|g| {
         if g.is_self {
@@ -1423,17 +1438,17 @@ impl TaskbarState {
                 continue;
             }
             for &(wh, _) in &g.windows {
-                let ov = get_overlay_icon(wh);
-                if ov != 0 && !self.overlay_icon_cache.contains_key(&ov) {
+                let (ov, gen_id) = get_overlay_icon(wh);
+                if ov != 0 && gen_id != 0 && !self.overlay_icon_cache.contains_key(&gen_id) {
                     if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, ov, 32) } {
-                        self.overlay_icon_cache.insert(ov, bmp);
+                        self.overlay_icon_cache.insert(gen_id, bmp);
                     }
                 }
             }
-            let pid_ov = get_overlay_icon_by_pid(g.pid);
-            if pid_ov != 0 && !self.overlay_icon_cache.contains_key(&pid_ov) {
+            let (pid_ov, pid_gen) = get_overlay_icon_by_pid(g.pid);
+            if pid_ov != 0 && pid_gen != 0 && !self.overlay_icon_cache.contains_key(&pid_gen) {
                 if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, pid_ov, 32) } {
-                    self.overlay_icon_cache.insert(pid_ov, bmp);
+                    self.overlay_icon_cache.insert(pid_gen, bmp);
                 }
             }
         }
@@ -1663,17 +1678,17 @@ impl TaskbarState {
                 }
 
                 // Draw native ITaskbarList3::SetOverlayIcon badge (Bitrix24, Telegram, Discord, Slack, etc.)
-                let ov_hicon = if g.is_self {
-                    0
+                let (ov_hicon, ov_gen) = if g.is_self {
+                    (0, 0)
                 } else {
                     g.windows
                         .iter()
                         .map(|&(wh, _)| get_overlay_icon(wh))
-                        .find(|&ic| ic != 0)
+                        .find(|&(ic, _)| ic != 0)
                         .unwrap_or_else(|| get_overlay_icon_by_pid(g.pid))
                 };
-                if ov_hicon != 0 {
-                    if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_hicon) {
+                if ov_hicon != 0 && ov_gen != 0 {
+                    if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_gen) {
                         let ov_sz = (icon_px * 0.62).clamp(14.0, 22.0).round();
                         let ox = (ix + icon_px - ov_sz + 3.0).round();
                         let oy = (iy + icon_px - ov_sz + 3.0).round();
@@ -1687,8 +1702,10 @@ impl TaskbarState {
                     }
                 }
 
+                let is_flashing = !g.is_self && self.flashing_pids.contains(&g.pid);
+
                 if !g.is_self || g.count > 0 {
-                    let ind_w = if g.active { 16.0 } else { 6.0 };
+                    let ind_w = if g.active { 16.0 } else if is_flashing { 12.0 } else { 6.0 };
                     let ind_l = draw_x + (item_w - ind_w) * 0.5;
                     target.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -1696,7 +1713,7 @@ impl TaskbarState {
                             radiusX: 1.5,
                             radiusY: 1.5,
                         },
-                        if g.unread_count > 0 || ov_hicon != 0 { &b_danger } else if g.active { &b_accent } else { &b_muted },
+                        if g.unread_count > 0 || ov_hicon != 0 || is_flashing { &b_danger } else if g.active { &b_accent } else { &b_muted },
                     );
                 }
 
@@ -1705,6 +1722,12 @@ impl TaskbarState {
                     let bx0 = draw_x + item_w - bw - 1.5;
                     let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
                     let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
+                    target.FillRoundedRectangle(&rr, &b_danger);
+                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
+                } else if is_flashing && ov_hicon == 0 {
+                    let bx0 = draw_x + item_w - 13.0;
+                    let badge_r = D2D_RECT_F { left: bx0, top: 3.5, right: bx0 + 10.0, bottom: 13.5 };
+                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 5.0, radiusY: 5.0 };
                     target.FillRoundedRectangle(&rr, &b_danger);
                     target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
                 } else if g.count > 1 {
@@ -2862,6 +2885,37 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     let state = &mut *ptr;
     let scale = (state.dpi / 96.0).max(1.0);
 
+    if msg != 0 && msg == state.shellhook_msg {
+        const HSHELL_FLASH_EVENT: u32 = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT
+        const HSHELL_RUDEAPP_ACT: u32 = 0x8004; // HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT
+        let ev = wparam.0 as u32;
+        let target = HWND(lparam.0 as *mut c_void);
+        if !target.0.is_null() {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(target, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                if ev == HSHELL_FLASH_EVENT {
+                    if target != GetForegroundWindow() {
+                        state.flashing_pids.insert(pid);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if ev == HSHELL_REDRAW {
+                    if let Some(g) = state.groups.iter().find(|g| g.pid == pid) {
+                        if g.hicon != 0 {
+                            state.icon_cache.remove(&g.hicon);
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if ev == HSHELL_WINDOWACTIVATED || ev == HSHELL_RUDEAPP_ACT {
+                    if state.flashing_pids.remove(&pid) {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_APP_TRAY_TOAST => {
@@ -3501,6 +3555,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = DeregisterShellHookWindow(hwnd);
             destroy_tray_host();
             for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
                 if !h.0.is_null() {

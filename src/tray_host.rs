@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -94,8 +94,9 @@ pub struct TrayToast {
 
 static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
 static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
-static OVERLAY_ICONS: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
-static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
+static OVERLAY_ICONS: Mutex<Option<HashMap<isize, (isize, u64)>>> = Mutex::new(None);
+static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, (isize, u64)>>> = Mutex::new(None);
+static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -103,26 +104,50 @@ static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
 
-pub fn get_overlay_icon(hwnd: HWND) -> isize {
+pub fn get_overlay_icon(hwnd: HWND) -> (isize, u64) {
     if hwnd.0.is_null() {
-        return 0;
+        return (0, 0);
     }
     OVERLAY_ICONS
         .lock()
         .ok()
         .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).copied()))
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
 }
 
-pub fn get_overlay_icon_by_pid(pid: u32) -> isize {
+pub fn get_overlay_icon_by_pid(pid: u32) -> (isize, u64) {
     if pid == 0 {
-        return 0;
+        return (0, 0);
     }
     OVERLAY_ICONS_BY_PID
         .lock()
         .ok()
         .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).copied()))
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
+}
+
+/// Keeps `TaskbandHWND` attached if `explorer.exe` resets it in hybrid mode.
+pub fn ensure_taskband_alive() {
+    let recv = TASKBAND_HWND.load(Ordering::Relaxed);
+    if recv == 0 {
+        return;
+    }
+    unsafe {
+        let Ok(exp_tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return;
+        };
+        if exp_tray.0.is_null() {
+            return;
+        }
+        let cur = GetPropW(exp_tray, w!("TaskbandHWND")).0 as isize;
+        if cur != recv {
+            if cur != 0 {
+                SAVED_TASKBAND_PROP.store(cur, Ordering::Relaxed);
+            }
+            EXPLORER_TRAY_HWND.store(exp_tray.0 as isize, Ordering::Relaxed);
+            let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv as *mut c_void));
+        }
+    }
 }
 
 pub fn notify_taskbar_button_created(hwnd: HWND) {
@@ -145,11 +170,11 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
     unsafe {
         GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
     }
-    let mut new_copied: isize = 0;
+    let mut new_entry: (isize, u64) = (0, 0);
     if let Ok(mut guard) = OVERLAY_ICONS.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if raw_hicon == 0 {
-            if let Some(old) = map.remove(&target_hwnd_raw) {
+            if let Some((old, _)) = map.remove(&target_hwnd_raw) {
                 if old != 0 {
                     unsafe {
                         let _ = DestroyIcon(HICON(old as *mut c_void));
@@ -163,8 +188,9 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
                     .unwrap_or(0)
             };
             if copied != 0 {
-                new_copied = copied;
-                if let Some(old) = map.insert(target_hwnd_raw, copied) {
+                let gen_id = OVERLAY_GEN.fetch_add(1, Ordering::Relaxed);
+                new_entry = (copied, gen_id);
+                if let Some((old, _)) = map.insert(target_hwnd_raw, new_entry) {
                     if old != 0 {
                         unsafe {
                             let _ = DestroyIcon(HICON(old as *mut c_void));
@@ -174,7 +200,7 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
             }
         }
         // Prune dead windows so the map never grows
-        map.retain(|&h, &mut ic| {
+        map.retain(|&h, &mut (ic, _)| {
             let alive = unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() };
             if !alive && ic != 0 {
                 unsafe {
@@ -189,8 +215,8 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
             let pmap = pguard.get_or_insert_with(HashMap::new);
             if raw_hicon == 0 {
                 pmap.remove(&pid);
-            } else if new_copied != 0 {
-                pmap.insert(pid, new_copied);
+            } else if new_entry.0 != 0 {
+                pmap.insert(pid, new_entry);
             }
         }
     }
@@ -539,7 +565,7 @@ pub fn destroy_tray_host() {
     }
     if let Ok(mut guard) = OVERLAY_ICONS.lock() {
         if let Some(map) = guard.as_mut() {
-            for (_, ic) in map.drain() {
+            for (_, (ic, _)) in map.drain() {
                 if ic != 0 {
                     unsafe {
                         let _ = DestroyIcon(HICON(ic as *mut c_void));
