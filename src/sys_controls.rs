@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
     SwitchToThisWindow, ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WM_KEYDOWN, WM_KEYUP, WS_CAPTION, WS_SYSMENU,
+    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -745,6 +745,15 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
 
 fn try_appcommand_to_player(kind: u8) -> bool {
     let pid = find_active_wasapi_player_pid();
+    if pid != 0 {
+        // Patefon/Unison registers globalShortcut for MediaPlayPause/Next/Prev, so sending
+        // WM_APPCOMMAND + SendInput would trigger Next twice (skipping 2 tracks).
+        if let Some(exe) = get_process_exe_path(pid) {
+            if is_patefon_id(&exe.to_string_lossy()) {
+                return false;
+            }
+        }
+    }
     let Some(hwnd) = find_main_hwnd_for_pid(pid) else {
         return false;
     };
@@ -765,24 +774,7 @@ fn try_appcommand_to_player(kind: u8) -> bool {
             Some(&mut handled),
         )
     };
-    if ok.0 != 0 && handled != 0 {
-        return true;
-    }
-    // Also post VK_MEDIA_* directly to the player's window so minimized/background Electron,
-    // Qt, or WebView2 players receive the key even when another window has focus!
-    let vk = match kind {
-        0 => VK_MEDIA_PREV_TRACK,
-        1 => VK_MEDIA_PLAY_PAUSE,
-        _ => VK_MEDIA_NEXT_TRACK,
-    };
-    unsafe {
-        let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as isize;
-        let lp_down = 1 | (scan << 16) | (1 << 24);
-        let lp_up = lp_down | (1 << 30) | (1 << 31);
-        let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(lp_down));
-        let _ = PostMessageW(hwnd, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(lp_up));
-    }
-    false
+    ok.0 != 0 && handled != 0
 }
 
 fn send_extended_media_key_input(kind: u8) {
