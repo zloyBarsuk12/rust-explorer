@@ -1,12 +1,17 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use windows::core::*;
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
@@ -14,7 +19,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{
@@ -25,15 +30,18 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SPACE,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LWIN, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, IsIconic, IsWindow, IsWindowVisible, PrivateExtractIconsW,
-    SetForegroundWindow, ASFW_ANY, HICON, SW_HIDE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow,
+    ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, WM_APPCOMMAND,
+    WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -191,29 +199,245 @@ pub fn get_cpu_usage_pct() -> u32 {
     ((busy * 100) / dt_total).min(100) as u32
 }
 
-/// Sends a global media key (`0` = Prev, `1` = Play/Pause, `2` = Next) for Spotify/YouTube/players.
-pub fn send_media_key(kind: u8) {
+static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn is_dedicated_player_id(id: &str) -> bool {
+    let l = id.to_lowercase();
+    l.contains("patefon")
+        || l.contains("патефон")
+        || l.contains("aimp")
+        || l.contains("foobar")
+        || l.contains("spotify")
+        || l.contains("yandex")
+        || l.contains("musicbee")
+        || l.contains("winamp")
+        || l.contains("vlc")
+        || l.contains("audacious")
+        || l.contains("mpc")
+        || l.contains("potplayer")
+        || l.contains("itunes")
+        || l.contains("applemusic")
+}
+
+fn try_smtc_media_key(kind: u8) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
+        return false;
+    };
+    let Ok(mgr) = op.get() else {
+        return false;
+    };
+
+    // Pick the best SMTC session:
+    // 1. Currently playing dedicated music player (e.g. Patefon, AIMP, Spotify, foobar2000)
+    // 2. Any currently playing session
+    // 3. Paused dedicated music player
+    // 4. Windows current session
+    let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession)> = None;
+    if let Ok(sessions) = mgr.GetSessions() {
+        let count = sessions.Size().unwrap_or(0);
+        for i in 0..count {
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let playing = s
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|pi| pi.PlaybackStatus().ok())
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let dedicated = is_dedicated_player_id(&app_id);
+            let score = match (playing, dedicated) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            if best.as_ref().map(|(sc, _)| score > *sc).unwrap_or(true) {
+                best = Some((score, s));
+            }
+        }
+    }
+    let session = best.map(|(_, s)| s).or_else(|| mgr.GetCurrentSession().ok());
+    let Some(session) = session else {
+        return false;
+    };
+    let res = match kind {
+        0 => session.TrySkipPreviousAsync().and_then(|a| a.get()),
+        1 => session.TryTogglePlayPauseAsync().and_then(|a| a.get()),
+        _ => session.TrySkipNextAsync().and_then(|a| a.get()),
+    };
+    res.unwrap_or(false)
+}
+
+fn find_active_wasapi_player_pid() -> u32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+        };
+        let Ok(mgr): Result<IAudioSessionManager2> = device.Activate(CLSCTX_ALL, None) else {
+            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+        };
+        let Ok(en) = mgr.GetSessionEnumerator() else {
+            return LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+        };
+        let count = en.GetCount().unwrap_or(0);
+        let self_pid = std::process::id();
+        let mut best_pid: u32 = 0;
+        let mut best_score: u8 = 0;
+        for i in 0..count {
+            let Ok(ctrl) = en.GetSession(i) else { continue };
+            let Ok(ctrl2): Result<IAudioSessionControl2> = ctrl.cast() else { continue };
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let active = ctrl.GetState().map(|s| s == AudioSessionStateActive).unwrap_or(false);
+            let dedicated = get_process_exe_path(pid)
+                .map(|p| is_dedicated_player_id(&p.to_string_lossy()))
+                .unwrap_or(false);
+            let score = match (active, dedicated) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            if score > best_score {
+                best_score = score;
+                best_pid = pid;
+            }
+        }
+        if best_pid != 0 {
+            LAST_AUDIO_PLAYER_PID.store(best_pid, Ordering::Relaxed);
+            best_pid
+        } else {
+            LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed)
+        }
+    }
+}
+
+fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
+    if target_pid == 0 {
+        return None;
+    }
+    struct Ctx {
+        pid: u32,
+        best_score: u8,
+        best_hwnd: isize,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut p: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        if p != ctx.pid {
+            return TRUE;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_cap = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
+        let vis = IsWindowVisible(hwnd).as_bool();
+        let score = match (vis, has_cap) {
+            (true, true) => 4,
+            (false, true) => 3,
+            (true, false) => 2,
+            (false, false) => 1,
+        };
+        if score > ctx.best_score {
+            ctx.best_score = score;
+            ctx.best_hwnd = hwnd.0 as isize;
+        }
+        TRUE
+    }
+    let mut ctx = Ctx {
+        pid: target_pid,
+        best_score: 0,
+        best_hwnd: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    if ctx.best_hwnd != 0 {
+        Some(HWND(ctx.best_hwnd as *mut std::ffi::c_void))
+    } else {
+        None
+    }
+}
+
+fn try_appcommand_to_player(kind: u8) -> bool {
+    let pid = find_active_wasapi_player_pid();
+    let Some(hwnd) = find_main_hwnd_for_pid(pid) else {
+        return false;
+    };
+    let appcmd: usize = match kind {
+        0 => 12, // APPCOMMAND_MEDIA_PREVIOUSTRACK
+        1 => 14, // APPCOMMAND_MEDIA_PLAY_PAUSE
+        _ => 11, // APPCOMMAND_MEDIA_NEXTTRACK
+    };
+    let mut handled: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_APPCOMMAND,
+            WPARAM(hwnd.0 as usize),
+            LPARAM((appcmd << 16) as isize),
+            SMTO_ABORTIFHUNG,
+            150,
+            Some(&mut handled),
+        )
+    };
+    ok.0 != 0 && handled != 0
+}
+
+fn send_extended_media_key_input(kind: u8) {
     let vk = match kind {
         0 => VK_MEDIA_PREV_TRACK,
         1 => VK_MEDIA_PLAY_PAUSE,
         _ => VK_MEDIA_NEXT_TRACK,
     };
-    let mk = |up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
     unsafe {
+        let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16;
+        let mk = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: if up {
+                        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                    } else {
+                        KEYEVENTF_EXTENDEDKEY
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
         let inputs = [mk(false), mk(true)];
         let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+/// Sends a reliable media command (`0` = Prev, `1` = Play/Pause, `2` = Next) on a background
+/// thread using a 3-tier pipeline:
+/// 1. Native Windows SMTC (`GlobalSystemMediaTransportControls`, preferring Patefon/dedicated players).
+/// 2. Direct `WM_APPCOMMAND` to the active WASAPI audio session player window.
+/// 3. Hardware-accurate `SendInput` with `KEYEVENTF_EXTENDEDKEY` + scan code.
+pub fn send_media_key(kind: u8) {
+    std::thread::spawn(move || {
+        if try_smtc_media_key(kind) {
+            return;
+        }
+        if try_appcommand_to_player(kind) {
+            return;
+        }
+        send_extended_media_key_input(kind);
+    });
 }
 
 /// Fetches current city temperature (e.g. `+12°C`) via lightweight WinHTTP request to `wttr.in`.

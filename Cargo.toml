@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -22,7 +22,9 @@ path = "src/bin/installer.rs"
 
 [dependencies]
 windows = { version = "0.58", features = [
+    "Foundation_Collections",
     "Foundation_Numerics",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
