@@ -274,6 +274,7 @@ pub struct AppSettings {
     pub widget_cpu_ram: bool,
     pub widget_media: bool,
     pub widget_weather: bool,
+    pub media_only_patefon: bool,
     pub layout_hotkey_mods: u32,
     pub layout_hotkey_vk: u32,
     pub punto_hotkey_mods: u32,
@@ -338,6 +339,7 @@ impl Default for AppSettings {
             widget_cpu_ram: true,
             widget_media: true,
             widget_weather: true,
+            media_only_patefon: true,
             layout_hotkey_mods: 0,
             layout_hotkey_vk: 0,
             punto_hotkey_mods: 0,
@@ -403,6 +405,7 @@ impl AppSettings {
                     "widget_cpu_ram" => s.widget_cpu_ram = v != "false",
                     "widget_media" => s.widget_media = v != "false",
                     "widget_weather" => s.widget_weather = v != "false",
+                    "media_only_patefon" => s.media_only_patefon = v != "false",
                     "layout_hotkey_mods" => {
                         if let Ok(val) = v.parse::<u32>() {
                             s.layout_hotkey_mods = val;
@@ -457,7 +460,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nmedia_only_patefon={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -475,6 +478,7 @@ impl AppSettings {
             self.widget_cpu_ram,
             self.widget_media,
             self.widget_weather,
+            self.media_only_patefon,
             self.layout_hotkey_mods,
             self.layout_hotkey_vk,
             self.punto_hotkey_mods,

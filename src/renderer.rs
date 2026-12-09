@@ -120,6 +120,7 @@ pub enum ClickAction {
     TaskbarOpacityUp,
     ToggleWidgetCpuRam,
     ToggleWidgetMedia,
+    ToggleMediaOnlyPatefon,
     ToggleWidgetWeather,
     RecordLayoutHotkey,
     RecordPuntoHotkey,
@@ -1350,9 +1351,10 @@ impl Renderer {
         // Widgets Section
         self.draw_str(target, "Виджеты на панели задач:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
-        draw_btn(self, mx + 20.0, cy, 168.0, if settings.widget_cpu_ram { "✓ CPU % + Своб. ОЗУ" } else { "CPU % + Своб. ОЗУ" }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
-        draw_btn(self, mx + 196.0, cy, 168.0, if settings.widget_media { "✓ Медиа « ▶ »" } else { "Медиа « ▶ »" }, settings.widget_media, false, ClickAction::ToggleWidgetMedia);
-        draw_btn(self, mx + 372.0, cy, 168.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
+        draw_btn(self, mx + 20.0, cy, 124.0, if settings.widget_cpu_ram { "✓ CPU / ОЗУ" } else { "CPU / ОЗУ" }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
+        draw_btn(self, mx + 152.0, cy, 124.0, if settings.widget_media { "✓ Медиа « ▶ »" } else { "Медиа « ▶ »" }, settings.widget_media, false, ClickAction::ToggleWidgetMedia);
+        draw_btn(self, mx + 284.0, cy, 140.0, if settings.media_only_patefon { "✓ Только Патефонъ" } else { "Плеер: Все" }, settings.media_only_patefon, false, ClickAction::ToggleMediaOnlyPatefon);
+        draw_btn(self, mx + 432.0, cy, 108.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
         cy += 38.0;
 
         // Keyboard Layout, Punto & Screenshot Hotkeys Section

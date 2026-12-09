@@ -212,7 +212,92 @@ pub struct NowPlayingInfo {
 
 static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
 static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+static MEDIA_ONLY_PATEFON: AtomicBool = AtomicBool::new(true);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_media_only_patefon(only: bool) {
+    MEDIA_ONLY_PATEFON.store(only, Ordering::Relaxed);
+    if only {
+        // Drop any cached non-Patefon PID so we never accidentally target another player
+        let pid = LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed);
+        if pid != 0 {
+            let is_pat = get_process_exe_path(pid)
+                .map(|p| is_patefon_id(&p.to_string_lossy()))
+                .unwrap_or(false);
+            if !is_pat {
+                LAST_AUDIO_PLAYER_PID.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub fn is_media_only_patefon() -> bool {
+    MEDIA_ONLY_PATEFON.load(Ordering::Relaxed)
+}
+
+pub fn is_patefon_id(id: &str) -> bool {
+    let l = id.to_lowercase();
+    l.contains("patefon") || l.contains("patephon") || l.contains("патефон") || l.contains("unison")
+}
+
+fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
+    struct Ctx {
+        best_score: u8,
+        best_hwnd: isize,
+        best_pid: u32,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut p: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut p));
+        if p == 0 {
+            return TRUE;
+        }
+        let exe_match = get_process_exe_path(p)
+            .map(|ep| is_patefon_id(&ep.to_string_lossy()))
+            .unwrap_or(false);
+        let mut tbuf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf);
+        let title_match = if tlen > 0 {
+            let t = String::from_utf16_lossy(&tbuf[..tlen as usize]);
+            is_patefon_id(&t)
+        } else {
+            false
+        };
+        if !exe_match && !title_match {
+            return TRUE;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_cap = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
+        let vis = IsWindowVisible(hwnd).as_bool();
+        let score = match (vis, has_cap, tlen > 0) {
+            (true, true, true) => 8,
+            (false, true, true) => 6,
+            (true, true, false) => 5,
+            (false, true, false) => 4,
+            _ => 2,
+        };
+        if score > ctx.best_score {
+            ctx.best_score = score;
+            ctx.best_hwnd = hwnd.0 as isize;
+            ctx.best_pid = p;
+        }
+        TRUE
+    }
+    let mut ctx = Ctx {
+        best_score: 0,
+        best_hwnd: 0,
+        best_pid: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    if ctx.best_hwnd != 0 {
+        Some((HWND(ctx.best_hwnd as *mut std::ffi::c_void), ctx.best_pid))
+    } else {
+        None
+    }
+}
 
 pub fn get_now_playing() -> NowPlayingInfo {
     NOW_PLAYING
@@ -265,12 +350,17 @@ fn pick_best_smtc_session(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
 ) -> Option<(GlobalSystemMediaTransportControlsSession, bool, String)> {
     let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession, bool, String)> = None;
+    let only_patefon = is_media_only_patefon();
     if let Ok(sessions) = mgr.GetSessions() {
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             let Ok(s) = sessions.GetAt(i) else { continue };
             let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if is_non_player_audio_exe(&app_id) {
+            if only_patefon {
+                if !is_patefon_id(&app_id) {
+                    continue;
+                }
+            } else if is_non_player_audio_exe(&app_id) {
                 continue;
             }
             let playing = s
@@ -296,7 +386,11 @@ fn pick_best_smtc_session(
     }
     let s = mgr.GetCurrentSession().ok()?;
     let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-    if is_non_player_audio_exe(&app_id) {
+    if only_patefon {
+        if !is_patefon_id(&app_id) {
+            return None;
+        }
+    } else if is_non_player_audio_exe(&app_id) {
         return None;
     }
     let playing = s
@@ -528,6 +622,7 @@ fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
         };
         let count = en.GetCount().unwrap_or(0);
         let self_pid = std::process::id();
+        let only_patefon = is_media_only_patefon();
         let mut best_pid: u32 = 0;
         let mut best_score: u8 = 0;
         let mut best_active = false;
@@ -541,7 +636,11 @@ fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
             let exe_s = get_process_exe_path(pid)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if is_non_player_audio_exe(&exe_s) {
+            if only_patefon {
+                if !is_patefon_id(&exe_s) {
+                    continue;
+                }
+            } else if is_non_player_audio_exe(&exe_s) {
                 continue;
             }
             let active = ctrl.GetState().map(|s| s == AudioSessionStateActive).unwrap_or(false);
@@ -561,6 +660,13 @@ fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
         if best_pid != 0 {
             LAST_AUDIO_PLAYER_PID.store(best_pid, Ordering::Relaxed);
             (best_pid, best_active)
+        } else if only_patefon {
+            if let Some((_, pat_pid)) = find_patefon_window_and_pid() {
+                LAST_AUDIO_PLAYER_PID.store(pat_pid, Ordering::Relaxed);
+                (pat_pid, false)
+            } else {
+                (0, false)
+            }
         } else {
             (LAST_AUDIO_PLAYER_PID.load(Ordering::Relaxed), false)
         }
@@ -716,15 +822,18 @@ fn send_extended_media_key_input(kind: u8) {
 ///    with Patefon & global media hotkey hooks even when paused!
 pub fn send_media_key(kind: u8) {
     std::thread::spawn(move || {
-        // 1. Only use SMTC directly if an SMTC session is actively playing
-        if try_smtc_media_key(kind, true) {
+        // 1. Only use SMTC directly if an SMTC session is actively playing (or Patefon-locked)
+        if try_smtc_media_key(kind, !is_media_only_patefon()) {
             return;
         }
-        // 2. Try direct WM_APPCOMMAND to the active/last WASAPI player window (e.g. Patefon)
+        // 2. Try direct WM_APPCOMMAND to the active/last WASAPI player window (or Patefon)
         if try_appcommand_to_player(kind) {
             return;
         }
-        // 3. Always fall back to hardware-accurate global media key (works for Patefon & paused players)
+        // 3. In "Only Patefon" mode, only send global media key if Patefon is actually running
+        if is_media_only_patefon() && find_patefon_window_and_pid().is_none() {
+            return;
+        }
         send_extended_media_key_input(kind);
     });
 }

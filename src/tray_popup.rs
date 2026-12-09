@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::icons::{draw_gear_icon, hicon_to_d2d_bitmap_sized};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{
-    extract_hires_exe_hicon, focus_active_media_player, get_process_exe_path, send_media_key,
-    NowPlayingInfo,
+    extract_hires_exe_hicon, focus_active_media_player, get_process_exe_path,
+    is_media_only_patefon, send_media_key, set_media_only_patefon, NowPlayingInfo,
 };
 use crate::task_menu::{show_task_menu, TmAction, TmItem};
 use crate::tray_host::{
@@ -1094,11 +1094,6 @@ impl MediaCardState {
         let artist_fmt = self.artist_fmt.clone();
         let btn_fmt = self.btn_fmt.clone();
 
-        let player_lbl = if self.info.player.is_empty() {
-            "ПЛЕЕР · КЛИК — ОТКРЫТЬ ОКНО".to_string()
-        } else {
-            format!("{} · Клик — открыть плеер", self.info.player)
-        };
         let title = if self.info.title.is_empty() {
             "Нет активного трека".to_string()
         } else {
@@ -1139,11 +1134,33 @@ impl MediaCardState {
             }
         }
 
+        let player_lbl = if self.info.player.is_empty() {
+            "Плеер".to_string()
+        } else {
+            self.info.player.clone()
+        };
+        let only_pat = is_media_only_patefon();
+        let lock_lbl = if only_pat { "✓ Патефонъ" } else { "Все плееры" };
+        let lock_r = D2D_RECT_F { left: w - 102.0, top: 9.0, right: w - 12.0, bottom: 27.0 };
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: lock_r, radiusX: 6.0, radiusY: 6.0 },
+                if only_pat { &b_soft } else { &b_pill },
+            );
+        }
+        self.draw_str(
+            &target,
+            lock_lbl,
+            &btn_fmt,
+            lock_r,
+            if only_pat { &b_accent } else { &b_muted },
+        );
+
         self.draw_str(
             &target,
             &player_lbl,
             &player_fmt,
-            D2D_RECT_F { left: 74.0, top: 12.0, right: w - 14.0, bottom: 27.0 },
+            D2D_RECT_F { left: 74.0, top: 12.0, right: w - 108.0, bottom: 27.0 },
             &b_accent,
         );
         self.draw_str(
@@ -1396,7 +1413,13 @@ unsafe extern "system" fn media_card_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
+            if y >= 7.0 && y <= 29.0 && x >= w - 104.0 && x <= w - 10.0 {
+                let next = !is_media_only_patefon();
+                set_media_only_patefon(next);
+                st.settings.media_only_patefon = next;
+                st.settings.save();
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
                 let bw = (w - 28.0 - 16.0) / 3.0;
                 let idx = ((x - 14.0) / (bw + 8.0)).floor() as i32;
                 if (0..=2).contains(&idx) {

@@ -750,6 +750,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd);
+        set_media_only_patefon(settings.media_only_patefon);
         start_media_info_poller(hwnd);
         let _ = RegisterShellHookWindow(hwnd);
         (*state_ptr).shellhook_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -784,6 +785,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         }
         let state = &mut *ptr;
         state.settings = settings.clone();
+        set_media_only_patefon(settings.media_only_patefon);
         state.loaded_theme = None;
         if settings.widget_weather && state.weather_str.is_empty() {
             trigger_weather_fetch(hwnd);

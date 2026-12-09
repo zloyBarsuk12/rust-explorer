@@ -1929,6 +1929,19 @@ unsafe extern "system" fn wnd_proc(
                         state.settings.widget_media = !state.settings.widget_media;
                         state.sync_settings(hwnd);
                     }
+                    ClickAction::ToggleMediaOnlyPatefon => {
+                        state.settings.media_only_patefon = !state.settings.media_only_patefon;
+                        crate::sys_controls::set_media_only_patefon(state.settings.media_only_patefon);
+                        state.sync_settings(hwnd);
+                        state.show_toast(
+                            hwnd,
+                            if state.settings.media_only_patefon {
+                                "Медиа-виджет привязан только к Патефону"
+                            } else {
+                                "Медиа-виджет: все аудиоплееры"
+                            },
+                        );
+                    }
                     ClickAction::ToggleWidgetWeather => {
                         state.settings.widget_weather = !state.settings.widget_weather;
                         state.sync_settings(hwnd);
