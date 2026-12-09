@@ -29,7 +29,6 @@ pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
 pub const WM_APP_TRAY_TOAST: u32 = WM_APP + 22;
 
 const WM_TASKBAR_SET_OVERLAY_ICON: u32 = WM_USER + 79;
-const WM_TASKBAR_SET_OVERLAY_DESC: u32 = WM_USER + 85;
 
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
@@ -96,6 +95,7 @@ pub struct TrayToast {
 static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
 static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
 static OVERLAY_ICONS: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
+static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -111,6 +111,17 @@ pub fn get_overlay_icon(hwnd: HWND) -> isize {
         .lock()
         .ok()
         .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).copied()))
+        .unwrap_or(0)
+}
+
+pub fn get_overlay_icon_by_pid(pid: u32) -> isize {
+    if pid == 0 {
+        return 0;
+    }
+    OVERLAY_ICONS_BY_PID
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).copied()))
         .unwrap_or(0)
 }
 
@@ -130,6 +141,11 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
     if target_hwnd_raw == 0 {
         return;
     }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
+    }
+    let mut new_copied: isize = 0;
     if let Ok(mut guard) = OVERLAY_ICONS.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if raw_hicon == 0 {
@@ -147,6 +163,7 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
                     .unwrap_or(0)
             };
             if copied != 0 {
+                new_copied = copied;
                 if let Some(old) = map.insert(target_hwnd_raw, copied) {
                     if old != 0 {
                         unsafe {
@@ -166,6 +183,16 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
             }
             alive
         });
+    }
+    if pid != 0 {
+        if let Ok(mut pguard) = OVERLAY_ICONS_BY_PID.lock() {
+            let pmap = pguard.get_or_insert_with(HashMap::new);
+            if raw_hicon == 0 {
+                pmap.remove(&pid);
+            } else if new_copied != 0 {
+                pmap.insert(pid, new_copied);
+            }
+        }
     }
     notify_ui_refresh();
 }
@@ -284,9 +311,11 @@ fn ensure_taskband_overlay_receiver() {
         let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
         if native_host != 0 {
             let host = HWND(native_host as *mut c_void);
-            let _ = ChangeWindowMessageFilterEx(host, WM_TASKBAR_SET_OVERLAY_ICON, MSGFLT_ALLOW, None);
-            let _ = ChangeWindowMessageFilterEx(host, WM_TASKBAR_SET_OVERLAY_DESC, MSGFLT_ALLOW, None);
+            for m in (WM_USER + 50)..=(WM_USER + 90) {
+                let _ = ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, None);
+            }
             let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
+            broadcast_taskbar_created_now();
             broadcast_taskbar_button_created_now();
             return;
         }
@@ -329,13 +358,17 @@ fn ensure_taskband_overlay_receiver() {
             instance,
             None,
         ) {
-            let _ = ChangeWindowMessageFilterEx(recv, WM_TASKBAR_SET_OVERLAY_ICON, MSGFLT_ALLOW, None);
-            let _ = ChangeWindowMessageFilterEx(recv, WM_TASKBAR_SET_OVERLAY_DESC, MSGFLT_ALLOW, None);
+            for m in (WM_USER + 50)..=(WM_USER + 90) {
+                let _ = ChangeWindowMessageFilterEx(recv, m, MSGFLT_ALLOW, None);
+            }
             let orig = GetPropW(exp_tray, w!("TaskbandHWND"));
             EXPLORER_TRAY_HWND.store(exp_tray.0 as isize, Ordering::Relaxed);
             SAVED_TASKBAND_PROP.store(orig.0 as isize, Ordering::Relaxed);
             TASKBAND_HWND.store(recv.0 as isize, Ordering::Relaxed);
             let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv.0));
+            // Broadcast BOTH TaskbarCreated and TaskbarButtonCreated so CEF/Electron apps
+            // (Bitrix24, Discord, Telegram) re-create ITaskbarList3 and re-send their unread badges!
+            broadcast_taskbar_created_now();
             broadcast_taskbar_button_created_now();
         }
     }
@@ -513,6 +546,11 @@ pub fn destroy_tray_host() {
                     }
                 }
             }
+        }
+    }
+    if let Ok(mut pguard) = OVERLAY_ICONS_BY_PID.lock() {
+        if let Some(pmap) = pguard.as_mut() {
+            pmap.clear();
         }
     }
 
