@@ -308,6 +308,9 @@ pub struct TaskbarState {
     b_ffront: Option<ID2D1SolidColorBrush>,
     b_fback: Option<ID2D1SolidColorBrush>,
     b_danger: Option<ID2D1SolidColorBrush>,
+    b_badge_white: Option<ID2D1SolidColorBrush>,
+    b_badge_on_accent: Option<ID2D1SolidColorBrush>,
+    b_badge_ring: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     groups: Vec<TaskGroup>,
     tray_icons: Vec<TrayIconEntry>,
@@ -666,6 +669,9 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_ffront: None,
         b_fback: None,
         b_danger: None,
+        b_badge_white: None,
+        b_badge_on_accent: None,
+        b_badge_ring: None,
         settings: settings.clone(),
         groups: Vec::new(),
         tray_icons: Vec::new(),
@@ -1224,7 +1230,20 @@ impl TaskbarState {
             self.b_accent = Some(mk(p.accent)?);
             self.b_ffront = Some(mk(p.folder_front)?);
             self.b_fback = Some(mk(p.folder_back)?);
-            self.b_danger = Some(mk(p.danger)?);
+            let mut danger_solid = p.danger;
+            danger_solid.a = 1.0;
+            self.b_danger = Some(mk(danger_solid)?);
+            let white_solid = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            let dark_solid = D2D1_COLOR_F { r: 0.04, g: 0.06, b: 0.11, a: 1.0 };
+            let accent_lum = 0.299 * p.accent.r + 0.587 * p.accent.g + 0.114 * p.accent.b;
+            self.b_badge_white = Some(mk(white_solid)?);
+            self.b_badge_on_accent = Some(mk(if accent_lum > 0.56 { dark_solid } else { white_solid })?);
+            let ring_col = if self.settings.theme.is_light() {
+                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 }
+            } else {
+                D2D1_COLOR_F { r: 0.05, g: 0.07, b: 0.12, a: 0.88 }
+            };
+            self.b_badge_ring = Some(mk(ring_col)?);
             self.loaded_theme = Some(self.settings.theme);
         }
         Ok(())
@@ -1257,6 +1276,9 @@ impl TaskbarState {
         let b_ffront = self.b_ffront.as_ref().unwrap().clone();
         let b_fback = self.b_fback.as_ref().unwrap().clone();
         let b_danger = self.b_danger.as_ref().unwrap().clone();
+        let b_badge_white = self.b_badge_white.as_ref().unwrap().clone();
+        let b_badge_on_accent = self.b_badge_on_accent.as_ref().unwrap().clone();
+        let b_badge_ring = self.b_badge_ring.as_ref().unwrap().clone();
 
         let text_fmt = self.text_fmt.clone();
         let small_fmt = self.small_fmt.clone();
@@ -1579,26 +1601,32 @@ impl TaskbarState {
                 }
 
                 if g.unread_count > 0 {
-                    let bw = if g.unread_count > 9 { 19.0 } else { 14.0 };
-                    let bx0 = x + item_w - bw - 2.0;
-                    let badge_r = D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + bw, bottom: 17.0 };
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.0, radiusY: 7.0 }, &b_danger);
+                    let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
+                    let bx0 = x + item_w - bw - 1.5;
+                    let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
+                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
+                    target.FillRoundedRectangle(&rr, &b_danger);
+                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
                 } else if g.count > 1 {
-                    let bx0 = x + item_w - 15.0;
-                    let badge_r = D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 };
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 6.5, radiusY: 6.5 }, &b_accent);
+                    let bw = if g.count > 9 { 19.0 } else { 15.0 };
+                    let bx0 = x + item_w - bw - 1.5;
+                    let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
+                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
+                    target.FillRoundedRectangle(&rr, &b_accent);
+                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
                 }
             }
 
             if g.unread_count > 0 {
-                let bw = if g.unread_count > 9 { 19.0 } else { 14.0 };
-                let bx0 = x + item_w - bw - 2.0;
+                let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
+                let bx0 = x + item_w - bw - 1.5;
                 let badge_txt = if g.unread_count > 99 { "99".to_string() } else { format!("{}", g.unread_count) };
-                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + bw, bottom: 17.0 }, &b_text);
+                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_white);
             } else if g.count > 1 {
-                let bx0 = x + item_w - 15.0;
-                let badge_txt = format!("{}", g.count.min(9));
-                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 }, &b_dock);
+                let bw = if g.count > 9 { 19.0 } else { 15.0 };
+                let bx0 = x + item_w - bw - 1.5;
+                let badge_txt = if g.count > 99 { "99".to_string() } else { format!("{}", g.count) };
+                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_on_accent);
             }
 
             if !self.settings.taskbar_compact {
