@@ -1,7 +1,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::*;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -38,10 +38,11 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow,
-    ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNORMAL, WM_APPCOMMAND,
-    WS_CAPTION, WS_SYSMENU,
+    AllowSetForegroundWindow, EnumWindows, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SwitchToThisWindow, ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -199,7 +200,219 @@ pub fn get_cpu_usage_pct() -> u32 {
     ((busy * 100) / dt_total).min(100) as u32
 }
 
+pub const WM_APP_MEDIA_INFO: u32 = WM_APP + 23;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NowPlayingInfo {
+    pub title: String,
+    pub artist: String,
+    pub player: String,
+    pub playing: bool,
+}
+
+static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
+static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn get_now_playing() -> NowPlayingInfo {
+    NOW_PLAYING
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn friendly_player_name(raw: &str) -> String {
+    let l = raw.to_lowercase();
+    if l.contains("patefon") || l.contains("патефон") {
+        "Патефонъ".to_string()
+    } else if l.contains("spotify") {
+        "Spotify".to_string()
+    } else if l.contains("yandex") {
+        "Яндекс Музыка".to_string()
+    } else if l.contains("aimp") {
+        "AIMP".to_string()
+    } else if l.contains("foobar") {
+        "foobar2000".to_string()
+    } else if l.contains("musicbee") {
+        "MusicBee".to_string()
+    } else if l.contains("vlc") {
+        "VLC".to_string()
+    } else if l.contains("firefox") {
+        "Firefox".to_string()
+    } else if l.contains("chrome") {
+        "Chrome".to_string()
+    } else if l.contains("msedge") || l.contains("edge") {
+        "Edge".to_string()
+    } else if l.contains("telegram") {
+        "Telegram".to_string()
+    } else {
+        let base = raw
+            .rsplit(['\\', '/', '!'])
+            .next()
+            .unwrap_or(raw)
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        if base.is_empty() {
+            "Плеер".to_string()
+        } else {
+            base.chars().take(22).collect()
+        }
+    }
+}
+
+fn pick_best_smtc_session(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<(GlobalSystemMediaTransportControlsSession, bool, String)> {
+    let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession, bool, String)> = None;
+    if let Ok(sessions) = mgr.GetSessions() {
+        let count = sessions.Size().unwrap_or(0);
+        for i in 0..count {
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let playing = s
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|pi| pi.PlaybackStatus().ok())
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let dedicated = is_dedicated_player_id(&app_id);
+            let score = match (playing, dedicated) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            if best.as_ref().map(|(sc, _, _, _)| score > *sc).unwrap_or(true) {
+                best = Some((score, s, playing, app_id));
+            }
+        }
+    }
+    if let Some((_, s, pl, id)) = best {
+        return Some((s, pl, id));
+    }
+    let s = mgr.GetCurrentSession().ok()?;
+    let playing = s
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|pi| pi.PlaybackStatus().ok())
+        .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false);
+    let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    Some((s, playing, app_id))
+}
+
+fn query_now_playing_once() -> NowPlayingInfo {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    // 1. Try Windows SMTC first (clean Artist + Title + PlaybackStatus)
+    if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+        if let Ok(mgr) = op.get() {
+            if let Some((session, playing, app_id)) = pick_best_smtc_session(&mgr) {
+                if let Ok(prop_op) = session.TryGetMediaPropertiesAsync() {
+                    if let Ok(props) = prop_op.get() {
+                        let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
+                        let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
+                        if !title.is_empty() || !artist.is_empty() {
+                            return NowPlayingInfo {
+                                title,
+                                artist,
+                                player: friendly_player_name(&app_id),
+                                playing,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: active WASAPI dedicated audio player window title (e.g. "Artist - Track — Патефонъ")
+    let pid = find_active_wasapi_player_pid();
+    if pid != 0 {
+        if let Some(exe) = get_process_exe_path(pid) {
+            let exe_s = exe.to_string_lossy().to_string();
+            if is_dedicated_player_id(&exe_s) {
+                if let Some(hwnd) = find_main_hwnd_for_pid(pid) {
+                    let mut buf = [0u16; 256];
+                    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+                    if len > 0 {
+                        let raw_t = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+                        let player = friendly_player_name(&exe_s);
+                        if !raw_t.is_empty() && !raw_t.eq_ignore_ascii_case(&player) {
+                            let (artist, title) = if let Some((a, b)) = raw_t.split_once(" - ") {
+                                (a.trim().to_string(), b.trim().to_string())
+                            } else if let Some((a, b)) = raw_t.split_once(" — ") {
+                                (a.trim().to_string(), b.trim().to_string())
+                            } else {
+                                (String::new(), raw_t)
+                            };
+                            return NowPlayingInfo {
+                                title,
+                                artist,
+                                player,
+                                playing: get_audio_peak_level() > 0.0005,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NowPlayingInfo::default()
+}
+
+pub fn start_media_info_poller(tb_hwnd: HWND) {
+    if MEDIA_POLLER_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let raw_tb = tb_hwnd.0 as isize;
+    std::thread::spawn(move || loop {
+        let info = query_now_playing_once();
+        let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
+            if g.as_ref() != Some(&info) {
+                *g = Some(info);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed && raw_tb != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw_tb as *mut std::ffi::c_void),
+                    WM_APP_MEDIA_INFO,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    });
+}
+
+pub fn focus_active_media_player() {
+    std::thread::spawn(|| {
+        let pid = find_active_wasapi_player_pid();
+        if let Some(hwnd) = find_main_hwnd_for_pid(pid) {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                SwitchToThisWindow(hwnd, true);
+            }
+        }
+    });
+}
 
 fn is_dedicated_player_id(id: &str) -> bool {
     let l = id.to_lowercase();
@@ -229,38 +442,7 @@ fn try_smtc_media_key(kind: u8) -> bool {
     let Ok(mgr) = op.get() else {
         return false;
     };
-
-    // Pick the best SMTC session:
-    // 1. Currently playing dedicated music player (e.g. Patefon, AIMP, Spotify, foobar2000)
-    // 2. Any currently playing session
-    // 3. Paused dedicated music player
-    // 4. Windows current session
-    let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession)> = None;
-    if let Ok(sessions) = mgr.GetSessions() {
-        let count = sessions.Size().unwrap_or(0);
-        for i in 0..count {
-            let Ok(s) = sessions.GetAt(i) else { continue };
-            let playing = s
-                .GetPlaybackInfo()
-                .ok()
-                .and_then(|pi| pi.PlaybackStatus().ok())
-                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                .unwrap_or(false);
-            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            let dedicated = is_dedicated_player_id(&app_id);
-            let score = match (playing, dedicated) {
-                (true, true) => 4,
-                (true, false) => 3,
-                (false, true) => 2,
-                (false, false) => 1,
-            };
-            if best.as_ref().map(|(sc, _)| score > *sc).unwrap_or(true) {
-                best = Some((score, s));
-            }
-        }
-    }
-    let session = best.map(|(_, s)| s).or_else(|| mgr.GetCurrentSession().ok());
-    let Some(session) = session else {
+    let Some((session, _, _)) = pick_best_smtc_session(&mgr) else {
         return false;
     };
     let res = match kind {

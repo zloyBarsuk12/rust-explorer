@@ -38,8 +38,8 @@ use crate::tray_host::{
     TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
-    build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_tray_popup,
-    update_tray_popup_settings,
+    build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_media_card,
+    toggle_tray_popup, update_tray_popup_settings,
 };
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
@@ -98,6 +98,7 @@ enum TaskAction {
     OpenSettings,
     OpenTaskMgr,
     MediaKey(u8),
+    ToggleMediaCard,
     RefreshWeather,
     TrayIconClick(TrayIconEntry),
     ToggleTrayPopup,
@@ -298,6 +299,8 @@ pub struct TaskbarState {
     tiny_center_fmt: IDWriteTextFormat,
     right_time_fmt: IDWriteTextFormat,
     right_date_fmt: IDWriteTextFormat,
+    media_title_fmt: IDWriteTextFormat,
+    media_artist_fmt: IDWriteTextFormat,
     b_dock: Option<ID2D1SolidColorBrush>,
     b_pill: Option<ID2D1SolidColorBrush>,
     b_border: Option<ID2D1SolidColorBrush>,
@@ -335,6 +338,7 @@ pub struct TaskbarState {
     vol_muted: bool,
     audio_playing: bool,
     audio_hold_ticks: u8,
+    now_playing: NowPlayingInfo,
     cpu_pct: u32,
     free_ram_gb: f64,
     weather_str: String,
@@ -665,6 +669,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         tiny_center_fmt: mk_fmt(10.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         right_time_fmt: mk_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
         right_date_fmt: mk_fmt(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        media_title_fmt: mk_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        media_artist_fmt: mk_fmt(9.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
         b_dock: None,
         b_pill: None,
         b_border: None,
@@ -702,6 +708,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         vol_muted: muted,
         audio_playing: false,
         audio_hold_ticks: 0,
+        now_playing: NowPlayingInfo::default(),
         cpu_pct: 0,
         free_ram_gb: get_free_ram_gb().0,
         weather_str: String::new(),
@@ -739,6 +746,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd);
+        start_media_info_poller(hwnd);
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
             (*state_ptr).dpi = d as f32;
@@ -1044,8 +1052,11 @@ fn refresh_windows(state: &mut TaskbarState) {
     state.vol_pct = (vol * 100.0).round() as u32;
     state.vol_muted = muted;
     if state.settings.widget_media {
+        let np = get_now_playing();
+        let smtc_playing = np.playing;
+        state.now_playing = np;
         let peak = get_audio_peak_level();
-        if peak > 0.0005 {
+        if smtc_playing || peak > 0.0005 {
             state.audio_playing = true;
             state.audio_hold_ticks = 3; // ~2.4s smooth hold across quiet gaps
         } else if state.audio_hold_ticks > 0 {
@@ -1322,6 +1333,8 @@ impl TaskbarState {
         let tiny_fmt = self.tiny_center_fmt.clone();
         let time_fmt = self.right_time_fmt.clone();
         let date_fmt = self.right_date_fmt.clone();
+        let media_title_fmt = self.media_title_fmt.clone();
+        let media_artist_fmt = self.media_artist_fmt.clone();
 
         if self.icon_cache.len() > 64 {
             self.icon_cache.clear();
@@ -1940,19 +1953,87 @@ impl TaskbarState {
         }
 
         if self.settings.widget_media {
-            let med_w = 84.0;
+            let has_meta = !self.now_playing.title.is_empty() || !self.now_playing.artist.is_empty();
+            let expanded_w = 224.0;
+            let compact_w = 84.0;
+            let use_expanded = has_meta && (rx - expanded_w > x + 6.0);
+            let med_w = if use_expanded { expanded_w } else { compact_w };
             let med_r = D2D_RECT_F { left: rx - med_w, top: 7.0, right: rx, bottom: h - 7.0 };
             if med_r.left > x + 6.0 {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: med_r, radiusX: 8.0, radiusY: 8.0 }, &b_pill);
+                    if use_expanded && self.audio_playing {
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: med_r, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+                    }
                 }
-                let bw = med_w / 3.0;
+                let ctrl_left = if use_expanded {
+                    let info_r = D2D_RECT_F { left: med_r.left, top: med_r.top, right: med_r.right - compact_w, bottom: med_r.bottom };
+                    let info_hit_i = self.hits.len();
+                    if self.hover_hit == Some(info_hit_i) {
+                        unsafe {
+                            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: info_r, radiusX: 7.0, radiusY: 7.0 }, &b_hover);
+                        }
+                    }
+                    // 3-bar mini equalizer on the left
+                    let eq_x = med_r.left + 8.0;
+                    let eq_base = med_r.bottom - 9.0;
+                    let bars: [(f32, f32); 3] = if self.audio_playing {
+                        [(0.0, 9.0), (4.0, 14.0), (8.0, 11.0)]
+                    } else {
+                        [(0.0, 5.0), (4.0, 7.0), (8.0, 5.0)]
+                    };
+                    unsafe {
+                        for (dx, bh) in bars {
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F { left: eq_x + dx, top: eq_base - bh, right: eq_x + dx + 2.5, bottom: eq_base },
+                                    radiusX: 1.2,
+                                    radiusY: 1.2,
+                                },
+                                if self.audio_playing { &b_accent } else { &b_muted },
+                            );
+                        }
+                    }
+                    let txt_l = med_r.left + 23.0;
+                    let txt_r = info_r.right - 3.0;
+                    let mid_y = (med_r.top + med_r.bottom) * 0.5;
+                    let title_s = if self.now_playing.title.is_empty() {
+                        self.now_playing.player.clone()
+                    } else {
+                        self.now_playing.title.clone()
+                    };
+                    let artist_s = if self.now_playing.artist.is_empty() {
+                        self.now_playing.player.clone()
+                    } else {
+                        self.now_playing.artist.clone()
+                    };
+                    self.draw_str(
+                        &target,
+                        &title_s,
+                        &media_title_fmt,
+                        D2D_RECT_F { left: txt_l, top: med_r.top + 1.0, right: txt_r, bottom: mid_y + 1.0 },
+                        &b_text,
+                    );
+                    self.draw_str(
+                        &target,
+                        &artist_s,
+                        &media_artist_fmt,
+                        D2D_RECT_F { left: txt_l, top: mid_y - 1.0, right: txt_r, bottom: med_r.bottom - 1.0 },
+                        &b_accent,
+                    );
+                    self.hits.push(TaskHit { left: info_r.left, right: info_r.right, action: TaskAction::ToggleMediaCard });
+                    info_r.right
+                } else {
+                    med_r.left
+                };
+
+                let bw = compact_w / 3.0;
                 let play_sym = if self.audio_playing { "❚❚" } else { "▶" };
                 for (k, sym) in [(0u8, "«"), (1u8, play_sym), (2u8, "»")] {
                     let br = D2D_RECT_F {
-                        left: med_r.left + (k as f32) * bw,
+                        left: ctrl_left + (k as f32) * bw,
                         top: med_r.top,
-                        right: med_r.left + ((k + 1) as f32) * bw,
+                        right: ctrl_left + ((k + 1) as f32) * bw,
                         bottom: med_r.bottom,
                     };
                     let hit_i = self.hits.len();
@@ -2789,6 +2870,16 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             LRESULT(0)
         }
+        WM_APP_MEDIA_INFO => {
+            let np = get_now_playing();
+            if np.playing {
+                state.audio_playing = true;
+                state.audio_hold_ticks = 3;
+            }
+            state.now_playing = np;
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             reposition_taskbar_to_display(hwnd, state);
             LRESULT(0)
@@ -3365,6 +3456,13 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             state.audio_playing = !state.audio_playing;
                             state.audio_hold_ticks = if state.audio_playing { 3 } else { 0 };
                         }
+                    }
+                    TaskAction::ToggleMediaCard => {
+                        hide_all_flyouts(state);
+                        let cx = tb_rect.left + (((btn_left + btn_right) * 0.5) * scale) as i32;
+                        let mut info = state.now_playing.clone();
+                        info.playing = state.audio_playing;
+                        toggle_media_card(info, cx, tb_rect.top, hwnd, &state.settings);
                     }
                     TaskAction::RefreshWeather => {
                         state.weather_str.clear();

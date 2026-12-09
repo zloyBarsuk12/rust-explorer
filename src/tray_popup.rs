@@ -16,7 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icons::{draw_gear_icon, hicon_to_d2d_bitmap_sized};
 use crate::settings::{AppSettings, ThemeId};
-use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
+use crate::sys_controls::{
+    extract_hires_exe_hicon, focus_active_media_player, get_process_exe_path, send_media_key,
+    NowPlayingInfo,
+};
 use crate::task_menu::{show_task_menu, TmAction, TmItem};
 use crate::tray_host::{
     get_tray_icons, rebroadcast_taskbar_created, send_tray_icon_click, TrayIconEntry,
@@ -968,6 +971,436 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TOAST_TIMER);
             TOAST_HWND.store(0, Ordering::Relaxed);
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------------- GLASS MEDIA CARD FLYOUT (VARIANT D) ----------------
+
+const MC_W: i32 = 316;
+const MC_H: i32 = 114;
+static MEDIA_CARD_HWND: AtomicIsize = AtomicIsize::new(0);
+
+struct MediaCardState {
+    hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
+    loaded_theme: Option<ThemeId>,
+    player_fmt: IDWriteTextFormat,
+    title_fmt: IDWriteTextFormat,
+    artist_fmt: IDWriteTextFormat,
+    btn_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    info: NowPlayingInfo,
+    hover_btn: Option<u8>,
+    width: u32,
+    height: u32,
+    utf16_buf: Vec<u16>,
+}
+
+impl MediaCardState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.width.max(1),
+                    height: self.height.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(
+                &self.utf16_buf,
+                fmt,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w = self.width as f32 / scale;
+        let h = self.height as f32 / scale;
+
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let player_fmt = self.player_fmt.clone();
+        let title_fmt = self.title_fmt.clone();
+        let artist_fmt = self.artist_fmt.clone();
+        let btn_fmt = self.btn_fmt.clone();
+
+        let player_lbl = if self.info.player.is_empty() {
+            "ПЛЕЕР · КЛИК — ОТКРЫТЬ ОКНО".to_string()
+        } else {
+            format!("{} · Клик — открыть плеер", self.info.player)
+        };
+        let title = if self.info.title.is_empty() {
+            "Нет активного трека".to_string()
+        } else {
+            self.info.title.clone()
+        };
+        let artist = if self.info.artist.is_empty() {
+            self.info.player.clone()
+        } else {
+            self.info.artist.clone()
+        };
+        let playing = self.info.playing;
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+            target.DrawRectangle(&D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, &b_border, 1.0, None);
+
+            // Stylized glass music badge on the left
+            let cov = D2D_RECT_F { left: 14.0, top: 14.0, right: 62.0, bottom: 62.0 };
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov, radiusX: 11.0, radiusY: 11.0 }, &b_soft);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cov, radiusX: 11.0, radiusY: 11.0 }, &b_accent, 1.0, None);
+            // 3 equalizer bars inside the cover badge
+            let bars: [(f32, f32); 3] = if playing {
+                [(27.0, 22.0), (36.5, 30.0), (46.0, 18.0)]
+            } else {
+                [(27.0, 12.0), (36.5, 16.0), (46.0, 12.0)]
+            };
+            for (bx, bh) in bars {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: bx, top: 52.0 - bh, right: bx + 4.5, bottom: 52.0 },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &b_accent,
+                );
+            }
+        }
+
+        self.draw_str(
+            &target,
+            &player_lbl,
+            &player_fmt,
+            D2D_RECT_F { left: 74.0, top: 12.0, right: w - 14.0, bottom: 27.0 },
+            &b_accent,
+        );
+        self.draw_str(
+            &target,
+            &title,
+            &title_fmt,
+            D2D_RECT_F { left: 74.0, top: 27.0, right: w - 14.0, bottom: 48.0 },
+            &b_text,
+        );
+        self.draw_str(
+            &target,
+            &artist,
+            &artist_fmt,
+            D2D_RECT_F { left: 74.0, top: 47.0, right: w - 14.0, bottom: 66.0 },
+            &b_muted,
+        );
+
+        // Bottom transport buttons: «  ▶/❚❚  »
+        let btn_y0 = 74.0;
+        let btn_y1 = h - 10.0;
+        let gap = 8.0;
+        let bw = (w - 28.0 - gap * 2.0) / 3.0;
+        let play_sym = if playing { "❚❚  Пауза" } else { "▶  Играть" };
+        for (k, lbl) in [(0u8, "«  Назад"), (1u8, play_sym), (2u8, "Вперед  »")] {
+            let bx0 = 14.0 + (k as f32) * (bw + gap);
+            let br = D2D_RECT_F { left: bx0, top: btn_y0, right: bx0 + bw, bottom: btn_y1 };
+            let active = self.hover_btn == Some(k) || (k == 1 && playing);
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: br, radiusX: 8.0, radiusY: 8.0 },
+                    if active { &b_soft } else { &b_pill },
+                );
+            }
+            self.draw_str(&target, lbl, &btn_fmt, br, if k == 1 && playing { &b_accent } else { &b_text });
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+pub fn toggle_media_card(
+    info: NowPlayingInfo,
+    anchor_x: i32,
+    tb_top: i32,
+    tb_hwnd: HWND,
+    settings: &AppSettings,
+) {
+    unsafe {
+        let mut raw = MEDIA_CARD_HWND.load(Ordering::Relaxed);
+        if raw != 0 && IsWindow(HWND(raw as *mut c_void)).as_bool() {
+            let h = HWND(raw as *mut c_void);
+            if IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_HIDE);
+                return;
+            }
+        }
+        if raw == 0 || !IsWindow(HWND(raw as *mut c_void)).as_bool() {
+            let Ok(instance) = GetModuleHandleW(None) else {
+                return;
+            };
+            let cls = w!("RustShellMediaCardClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(media_card_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+                return;
+            };
+            let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+                return;
+            };
+            let mk_fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
+                let f = dwrite.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("ru-ru"),
+                )?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                f.SetTextAlignment(align)?;
+                Ok(f)
+            };
+            let (Ok(player_fmt), Ok(title_fmt), Ok(artist_fmt), Ok(btn_fmt)) = (
+                mk_fmt(10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
+                mk_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
+                mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING),
+                mk_fmt(11.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
+            ) else {
+                return;
+            };
+            let d = GetDpiForWindow(tb_hwnd);
+            let dpi = if d > 0 { d as f32 } else { 96.0 };
+            let st = Box::new(MediaCardState {
+                hwnd: HWND::default(),
+                factory,
+                target: None,
+                dpi,
+                loaded_theme: None,
+                player_fmt,
+                title_fmt,
+                artist_fmt,
+                btn_fmt,
+                b_card: None,
+                b_pill: None,
+                b_soft: None,
+                b_border: None,
+                b_text: None,
+                b_muted: None,
+                b_accent: None,
+                settings: settings.clone(),
+                info: info.clone(),
+                hover_btn: None,
+                width: MC_W as u32,
+                height: MC_H as u32,
+                utf16_buf: Vec::with_capacity(128),
+            });
+            let ptr = Box::into_raw(st);
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                cls,
+                w!("Rust Media Card"),
+                WS_POPUP,
+                0,
+                0,
+                MC_W,
+                MC_H,
+                None,
+                None,
+                instance,
+                Some(ptr as *const c_void),
+            ) else {
+                let _ = Box::from_raw(ptr);
+                return;
+            };
+            apply_tp_backdrop(hwnd, settings);
+            raw = hwnd.0 as isize;
+            MEDIA_CARD_HWND.store(raw, Ordering::Relaxed);
+        }
+
+        let hwnd = HWND(raw as *mut c_void);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MediaCardState;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        let d = GetDpiForWindow(tb_hwnd);
+        if d > 0 {
+            st.dpi = d as f32;
+        }
+        let scale = (st.dpi / 96.0).max(1.0);
+        let phys_w = ((MC_W as f32) * scale).round() as i32;
+        let phys_h = ((MC_H as f32) * scale).round() as i32;
+        st.width = phys_w.max(1) as u32;
+        st.height = phys_h.max(1) as u32;
+        st.settings = settings.clone();
+        st.loaded_theme = None;
+        st.info = info;
+        st.hover_btn = None;
+        apply_tp_backdrop(hwnd, settings);
+        if let Some(ref target) = st.target {
+            target.SetDpi(st.dpi, st.dpi);
+            let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+        }
+
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let x = (anchor_x - phys_w / 2).clamp(8, sw - phys_w - 8);
+        let y = (tb_top - phys_h - 10).max(8);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe extern "system" fn media_card_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut MediaCardState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MediaCardState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    let scale = (st.dpi / 96.0).max(1.0);
+    let w = st.width as f32 / scale;
+    let h = st.height as f32 / scale;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let hb = if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
+                let bw = (w - 28.0 - 16.0) / 3.0;
+                let idx = ((x - 14.0) / (bw + 8.0)).floor() as i32;
+                if (0..=2).contains(&idx) { Some(idx as u8) } else { None }
+            } else {
+                None
+            };
+            if hb != st.hover_btn {
+                st.hover_btn = hb;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
+                let bw = (w - 28.0 - 16.0) / 3.0;
+                let idx = ((x - 14.0) / (bw + 8.0)).floor() as i32;
+                if (0..=2).contains(&idx) {
+                    send_media_key(idx as u8);
+                    if idx == 1 {
+                        st.info.playing = !st.info.playing;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                focus_active_media_player();
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = st.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            MEDIA_CARD_HWND.store(0, Ordering::Relaxed);
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
