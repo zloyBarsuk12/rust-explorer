@@ -6,7 +6,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_S, VK_Z,
@@ -442,10 +445,40 @@ impl OverlayState {
                 rt.DrawRectangle(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }, &b_accent, 2.0, None);
             }
 
-            // Live dimensions badge
+            // Determine the exact monitor work area (above taskbar, per-monitor in multi-mon!)
+            let (ml, mt, mr, mb) = unsafe {
+                let pt = POINT {
+                    x: self.vx + ((l + r) * 0.5) as i32,
+                    y: self.vy + ((t + b) * 0.5) as i32,
+                };
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let rc = mi.rcWork;
+                    (
+                        ((rc.left - self.vx) as f32).clamp(0.0, w),
+                        ((rc.top - self.vy) as f32).clamp(0.0, h),
+                        ((rc.right - self.vx) as f32).clamp(0.0, w),
+                        ((rc.bottom - self.vy) as f32).clamp(0.0, h),
+                    )
+                } else {
+                    (0.0, 0.0, w, (h - 60.0).max(200.0))
+                }
+            };
+            let mon_w = (mr - ml).max(300.0);
+
+            // Live dimensions badge (clamped inside monitor work area)
             let sz_txt = format!("{} × {}", sw.round() as i32, sh.round() as i32);
-            let badge_y = if t > 34.0 { t - 30.0 } else { t + 6.0 };
-            let badge_r = D2D_RECT_F { left: l, top: badge_y, right: l + 96.0, bottom: badge_y + 24.0 };
+            let badge_x = l.clamp(ml + 6.0, (mr - 102.0).max(ml + 6.0));
+            let badge_y = if t - 30.0 >= mt + 4.0 {
+                t - 30.0
+            } else {
+                (t + 6.0).clamp(mt + 6.0, (mb - 30.0).max(mt + 6.0))
+            };
+            let badge_r = D2D_RECT_F { left: badge_x, top: badge_y, right: badge_x + 96.0, bottom: badge_y + 24.0 };
             unsafe {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 6.0, radiusY: 6.0 }, &b_bar);
             }
@@ -453,15 +486,15 @@ impl OverlayState {
 
             // ShareX-style 2-Row Floating Annotation & Action Toolbar!
             if self.has_sel && !self.dragging_sel {
-                let bar_w = 772.0_f32.min(w - 20.0);
+                let bar_w = 772.0_f32.min(mon_w - 20.0);
                 let bar_h = 78.0;
-                let bar_x = ((l + r - bar_w) * 0.5).clamp(10.0, (w - bar_w - 10.0).max(10.0));
-                let bar_y = if b + bar_h + 14.0 < h {
+                let bar_x = ((l + r - bar_w) * 0.5).clamp(ml + 10.0, (mr - bar_w - 10.0).max(ml + 10.0));
+                let bar_y = if b + bar_h + 14.0 <= mb {
                     b + 10.0
-                } else if t > bar_h + 16.0 {
+                } else if t - bar_h - 14.0 >= mt {
                     t - bar_h - 10.0
                 } else {
-                    (h - bar_h - 12.0).max(10.0)
+                    (mb - bar_h - 12.0).max(mt + 10.0)
                 };
                 let bar_r = D2D_RECT_F { left: bar_x, top: bar_y, right: bar_x + bar_w, bottom: bar_y + bar_h };
                 unsafe {
