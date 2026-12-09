@@ -1185,6 +1185,24 @@ impl MediaCardState {
     }
 }
 
+pub fn update_media_card_info(info: NowPlayingInfo) {
+    let raw = MEDIA_CARD_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut c_void);
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MediaCardState;
+        if !ptr.is_null() {
+            (*ptr).info = info;
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
 pub fn toggle_media_card(
     info: NowPlayingInfo,
     anchor_x: i32,

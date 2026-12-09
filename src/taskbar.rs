@@ -39,7 +39,7 @@ use crate::tray_host::{
 };
 use crate::tray_popup::{
     build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_media_card,
-    toggle_tray_popup, update_tray_popup_settings,
+    toggle_tray_popup, update_media_card_info, update_tray_popup_settings,
 };
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
@@ -2934,6 +2934,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 state.audio_playing = true;
                 state.audio_hold_ticks = 3;
             }
+            update_media_card_info(np.clone());
             state.now_playing = np;
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
