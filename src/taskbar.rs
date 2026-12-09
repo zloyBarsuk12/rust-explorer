@@ -356,6 +356,7 @@ pub struct TaskbarState {
 
 /// Ensures Windows' desktop WorkArea bottom edge sits exactly at `target_bottom` (the top of
 /// Rust Taskbar) so maximized, snapped, and newly opened windows never slide underneath it.
+/// Uses non-blocking flag `0` + async `SendNotifyMessageW` so it can NEVER deadlock the UI thread.
 unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
     let mut cur = RECT::default();
     let got = SystemParametersInfoW(
@@ -378,7 +379,13 @@ unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
         SPI_SETWORKAREA,
         0,
         Some(&mut work as *mut _ as *mut c_void),
-        SPIF_SENDCHANGE,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    let _ = SendNotifyMessageW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        WPARAM(SPI_SETWORKAREA.0 as usize),
+        LPARAM(0),
     );
 }
 
@@ -789,10 +796,6 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         if settings.taskbar_enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            if settings.hide_windows_taskbar {
-                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-                ensure_work_area(sw, y);
-            }
         }
     }
 
@@ -3036,8 +3039,15 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             reposition_taskbar_to_display(hwnd, state);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Ignore our own SPI_SETWORKAREA broadcast to prevent feedback loops
+            if wparam.0 as u32 != SPI_SETWORKAREA.0 {
+                reposition_taskbar_to_display(hwnd, state);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -3048,7 +3058,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if wparam.0 == 7 {
                 if state.audio_playing {
                     state.vinyl_angle = (state.vinyl_angle + 0.11) % std::f32::consts::TAU;
-                    let peak = get_audio_peak_level();
+                    let peak = get_cached_audio_peak();
                     let target_lvl = (peak * 1.45).clamp(0.0, 1.0);
                     state.viz_level = state.viz_level * 0.62 + target_lvl * 0.38;
                     let _ = InvalidateRect(hwnd, None, false);

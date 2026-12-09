@@ -233,6 +233,11 @@ static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
 static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static MEDIA_ONLY_PATEFON: AtomicBool = AtomicBool::new(true);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
+static CACHED_AUDIO_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn get_cached_audio_peak() -> f32 {
+    f32::from_bits(CACHED_AUDIO_PEAK_BITS.load(Ordering::Relaxed))
+}
 
 pub fn set_media_only_patefon(only: bool) {
     MEDIA_ONLY_PATEFON.store(only, Ordering::Relaxed);
@@ -525,6 +530,27 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
         return;
     }
     let raw_tb = tb_hwnd.0 as isize;
+    // Lightweight background audio peak sampler (0 COM calls on the UI thread!)
+    std::thread::spawn(|| {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        loop {
+            let playing = NOW_PLAYING
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|i| i.playing))
+                .unwrap_or(false);
+            if playing {
+                let peak = get_audio_peak_level();
+                CACHED_AUDIO_PEAK_BITS.store(peak.to_bits(), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            } else {
+                CACHED_AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    });
     std::thread::spawn(move || loop {
         let info = query_now_playing_once();
         let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
