@@ -224,7 +224,7 @@ pub fn get_now_playing() -> NowPlayingInfo {
 
 fn friendly_player_name(raw: &str) -> String {
     let l = raw.to_lowercase();
-    if l.contains("patefon") || l.contains("патефон") {
+    if l.contains("patefon") || l.contains("patephon") || l.contains("патефон") || l.contains("unison") {
         "Патефонъ".to_string()
     } else if l.contains("spotify") {
         "Spotify".to_string()
@@ -269,13 +269,16 @@ fn pick_best_smtc_session(
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             let Ok(s) = sessions.GetAt(i) else { continue };
+            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            if is_non_player_audio_exe(&app_id) {
+                continue;
+            }
             let playing = s
                 .GetPlaybackInfo()
                 .ok()
                 .and_then(|pi| pi.PlaybackStatus().ok())
                 .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                 .unwrap_or(false);
-            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
             let dedicated = is_dedicated_player_id(&app_id);
             let score = match (playing, dedicated) {
                 (true, true) => 4,
@@ -292,13 +295,16 @@ fn pick_best_smtc_session(
         return Some((s, pl, id));
     }
     let s = mgr.GetCurrentSession().ok()?;
+    let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    if is_non_player_audio_exe(&app_id) {
+        return None;
+    }
     let playing = s
         .GetPlaybackInfo()
         .ok()
         .and_then(|pi| pi.PlaybackStatus().ok())
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
-    let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
     Some((s, playing, app_id))
 }
 
@@ -441,6 +447,7 @@ fn is_dedicated_player_id(id: &str) -> bool {
     l.contains("patefon")
         || l.contains("patephon")
         || l.contains("патефон")
+        || l.contains("unison")
         || l.contains("aimp")
         || l.contains("foobar")
         || l.contains("spotify")
@@ -457,7 +464,15 @@ fn is_dedicated_player_id(id: &str) -> bool {
 
 fn is_non_player_audio_exe(exe_path: &str) -> bool {
     let l = exe_path.to_lowercase();
-    l.contains("bitrix")
+    l.contains("firefox")
+        || l.contains("chrome")
+        || l.contains("msedge")
+        || l.contains("edge.exe")
+        || l.contains("brave")
+        || l.contains("opera")
+        || l.contains("vivaldi")
+        || l.contains("browser.exe")
+        || l.contains("bitrix")
         || l.contains("telegram")
         || l.contains("discord")
         || l.contains("teams")
