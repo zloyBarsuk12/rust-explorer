@@ -347,20 +347,34 @@ fn query_now_playing_once() -> NowPlayingInfo {
                         let raw_t = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
                         let player = friendly_player_name(&exe_s);
                         if !raw_t.is_empty() {
-                            let (artist, title) = if let Some((a, b)) = raw_t.split_once(" - ") {
+                            // Strip trailing player suffix like " · Патефонъ" or " - Патефонъ"
+                            let cleaned = raw_t
+                                .strip_suffix(&format!(" · {}", player))
+                                .or_else(|| raw_t.strip_suffix(&format!(" — {}", player)))
+                                .or_else(|| raw_t.strip_suffix(&format!(" - {}", player)))
+                                .unwrap_or(&raw_t)
+                                .trim()
+                                .to_string();
+                            let (artist, title) = if let Some((a, b)) = cleaned.split_once(" — ") {
                                 (a.trim().to_string(), b.trim().to_string())
-                            } else if let Some((a, b)) = raw_t.split_once(" — ") {
+                            } else if let Some((a, b)) = cleaned.split_once(" - ") {
                                 (a.trim().to_string(), b.trim().to_string())
-                            } else if let Some((a, b)) = raw_t.split_once(" – ") {
+                            } else if let Some((a, b)) = cleaned.split_once(" – ") {
                                 (a.trim().to_string(), b.trim().to_string())
                             } else {
-                                (String::new(), raw_t)
+                                (String::new(), cleaned)
+                            };
+                            let playing = is_active_audio || get_audio_peak_level() > 0.0005;
+                            let artist_final = if artist.is_empty() && title.eq_ignore_ascii_case(&player) {
+                                if playing { "Воспроизведение".to_string() } else { "Пауза".to_string() }
+                            } else {
+                                artist
                             };
                             return NowPlayingInfo {
                                 title,
-                                artist,
+                                artist: artist_final,
                                 player,
-                                playing: is_active_audio || get_audio_peak_level() > 0.0005,
+                                playing,
                             };
                         }
                     }
