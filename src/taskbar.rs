@@ -351,6 +351,34 @@ pub struct TaskbarState {
     utf16_buf: Vec<u16>,
 }
 
+/// Ensures Windows' desktop WorkArea bottom edge sits exactly at `target_bottom` (the top of
+/// Rust Taskbar) so maximized, snapped, and newly opened windows never slide underneath it.
+unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
+    let mut cur = RECT::default();
+    let got = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut cur as *mut _ as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok();
+    if got && cur.left == 0 && cur.top == 0 && cur.right == sw && cur.bottom == target_bottom {
+        return;
+    }
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: sw,
+        bottom: target_bottom.max(200),
+    };
+    let _ = SystemParametersInfoW(
+        SPI_SETWORKAREA,
+        0,
+        Some(&mut work as *mut _ as *mut c_void),
+        SPIF_SENDCHANGE,
+    );
+}
+
 pub fn set_windows_taskbar_visible(visible: bool) {
     unsafe {
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
@@ -363,17 +391,6 @@ pub fn set_windows_taskbar_visible(visible: bool) {
             if !hwnd2.0.is_null() {
                 let _ = ShowWindow(hwnd2, cmd);
             }
-        }
-        if !visible {
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - 54 };
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some(&mut work as *mut _ as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
         }
     }
 }
@@ -766,6 +783,10 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         if settings.taskbar_enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if settings.hide_windows_taskbar {
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                ensure_work_area(sw, y);
+            }
         }
     }
 
@@ -834,16 +855,9 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
             target.SetDpi(state.dpi, state.dpi);
             let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
         }
-        if settings.hide_windows_taskbar {
+        if settings.taskbar_enabled && settings.hide_windows_taskbar {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - h };
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some(&mut work as *mut _ as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
+            ensure_work_area(sw, y);
         }
         apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
         let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -2852,14 +2866,8 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
     apply_taskbar_backdrop(hwnd, &state.settings, state.settings.taskbar_style == TaskbarStyle::FloatingDock);
 
-    if state.settings.hide_windows_taskbar {
-        let mut work = RECT { left: 0, top: 0, right: sw, bottom: sh - h };
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut work as *mut _ as *mut c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+    if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
+        ensure_work_area(sw, y);
     }
     if state.settings.taskbar_enabled {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -2981,6 +2989,8 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             if (cur_sw, cur_sh) != state.last_screen || dpi_changed || rect_mismatch || hidden_unexpectedly {
                 reposition_taskbar_to_display(hwnd, state);
+            } else if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
+                ensure_work_area(cur_sw, exp_y);
             }
             refresh_windows(state);
             let _ = InvalidateRect(hwnd, None, false);
