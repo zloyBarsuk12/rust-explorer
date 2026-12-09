@@ -51,6 +51,7 @@ struct TaskGroup {
     pid: u32,
     count: usize,
     title: String,
+    windows: Vec<(HWND, String)>,
     active: bool,
     hicon: isize,
     unread_count: u32,
@@ -1063,6 +1064,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         if let Some(existing) = ctx.groups.iter_mut().find(|g| g.pid == pid && pid != 0) {
             existing.count += 1;
             existing.unread_count = existing.unread_count.max(unread);
+            existing.windows.push((hwnd, title.clone()));
             if is_active {
                 existing.active = true;
                 existing.primary_hwnd = hwnd;
@@ -1076,6 +1078,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 primary_hwnd: hwnd,
                 pid,
                 count: 1,
+                windows: vec![(hwnd, title.clone())],
                 title,
                 active: is_active,
                 hicon,
@@ -1103,6 +1106,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 pid: 0,
                 count: 0,
                 title: "Rust Explorer".to_string(),
+                windows: vec![(state.main_hwnd, "Rust Explorer".to_string())],
                 active: false,
                 hicon: 0,
                 unread_count: 0,
@@ -2690,31 +2694,66 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(_dpid) = state.drag_pid.take() {
+            if let Some(dpid) = state.drag_pid.take() {
                 let _ = ReleaseCapture();
                 let was_dragging = state.dragging;
                 state.dragging = false;
                 if !was_dragging && !state.drag_hwnd.0.is_null() {
-                    let target = state.drag_hwnd;
-                    hide_all_flyouts(state);
-                    let fg = GetForegroundWindow();
-                    if !IsWindowVisible(target).as_bool() {
-                        let _ = ShowWindow(target, SW_SHOW);
-                        let _ = SetForegroundWindow(target);
-                    } else if target == fg && !IsIconic(target).as_bool() {
-                        if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                            let _ = ShowWindow(target, SW_HIDE);
-                        } else {
-                            let _ = ShowWindow(target, SW_MINIMIZE);
+                    // If this app has 2+ open windows, show a glass window-switcher list on click!
+                    let multi_wins: Option<Vec<(HWND, String)>> = state
+                        .groups
+                        .iter()
+                        .find(|g| g.pid == dpid && g.windows.len() > 1)
+                        .map(|g| g.windows.clone());
+
+                    if let Some(wins) = multi_wins {
+                        let was_vis = IsWindowVisible(state.tm_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis {
+                            let fg = GetForegroundWindow();
+                            let mut items: Vec<TmItem> = Vec::with_capacity(wins.len() + 1);
+                            for (wh, wt) in wins.iter().take(14) {
+                                let short: String = wt.chars().take(28).collect();
+                                let prefix = if *wh == fg { "● " } else { "○ " };
+                                items.push(TmItem {
+                                    label: format!("{}{}", prefix, if short.is_empty() { "Окно" } else { &short }),
+                                    danger: false,
+                                    action: TmAction::Restore(*wh),
+                                });
+                            }
+                            let all_hwnds: Vec<HWND> = wins.iter().map(|(wh, _)| *wh).collect();
+                            items.push(TmItem {
+                                label: format!("Закрыть все окна ({})", all_hwnds.len()),
+                                danger: true,
+                                action: TmAction::CloseAll(all_hwnds),
+                            });
+                            let mut tb_rect = RECT::default();
+                            let _ = GetWindowRect(hwnd, &mut tb_rect);
+                            let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                            show_task_menu(state.tm_hwnd, tb_rect.left + click_x, tb_rect.top, items);
                         }
                     } else {
-                        if IsIconic(target).as_bool() {
-                            let _ = ShowWindow(target, SW_RESTORE);
+                        let target = state.drag_hwnd;
+                        hide_all_flyouts(state);
+                        let fg = GetForegroundWindow();
+                        if !IsWindowVisible(target).as_bool() {
+                            let _ = ShowWindow(target, SW_SHOW);
+                            let _ = SetForegroundWindow(target);
+                        } else if target == fg && !IsIconic(target).as_bool() {
+                            if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                                let _ = ShowWindow(target, SW_HIDE);
+                            } else {
+                                let _ = ShowWindow(target, SW_MINIMIZE);
+                            }
+                        } else {
+                            if IsIconic(target).as_bool() {
+                                let _ = ShowWindow(target, SW_RESTORE);
+                            }
+                            let _ = SetForegroundWindow(target);
+                            SwitchToThisWindow(target, true);
                         }
-                        let _ = SetForegroundWindow(target);
-                        SwitchToThisWindow(target, true);
+                        refresh_windows(state);
                     }
-                    refresh_windows(state);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }

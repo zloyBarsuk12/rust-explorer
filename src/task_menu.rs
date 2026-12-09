@@ -32,6 +32,7 @@ pub enum TmAction {
     TogglePin(String),
     OpenExeFolder(PathBuf),
     CloseWindow(HWND),
+    CloseAll(Vec<HWND>),
     KillProcess(u32),
     LaunchExe(PathBuf),
     OpenTaskManager,
@@ -350,7 +351,13 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match act {
                     TmAction::Restore(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        let _ = ShowWindow(t, SW_RESTORE);
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        if !IsWindowVisible(t).as_bool() {
+                            let _ = ShowWindow(t, SW_SHOW);
+                        }
+                        if IsIconic(t).as_bool() {
+                            let _ = ShowWindow(t, SW_RESTORE);
+                        }
                         let _ = SetForegroundWindow(t);
                         SwitchToThisWindow(t, true);
                     }
@@ -388,6 +395,12 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::CloseWindow(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = PostMessageW(t, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    TmAction::CloseAll(list) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        for t in list {
+                            let _ = PostMessageW(t, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
                     }
                     TmAction::KillProcess(pid) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
