@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -19,7 +20,7 @@ use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
 use crate::task_menu::{show_task_menu, TmAction, TmItem};
 use crate::tray_host::{
     get_tray_icons, rebroadcast_taskbar_created, send_tray_icon_click, TrayIconEntry,
-    TrayIconSource, WM_APP_TRAY_REFRESH,
+    TrayIconSource, TrayToast, WM_APP_TRAY_REFRESH,
 };
 
 const TP_W: i32 = 296;
@@ -575,6 +576,398 @@ unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TP_REFRESH_TIMER);
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------------- GLASS TRAY TOAST NOTIFICATION (NIF_INFO) ----------------
+
+const TOAST_W: i32 = 344;
+const TOAST_H: i32 = 88;
+const TOAST_TIMER: usize = 92;
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+
+struct TrayToastState {
+    hwnd: HWND,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
+    loaded_theme: Option<ThemeId>,
+    title_fmt: IDWriteTextFormat,
+    body_fmt: IDWriteTextFormat,
+    app_fmt: IDWriteTextFormat,
+    b_card: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    icon_bmp: Option<ID2D1Bitmap>,
+    icon_pid: u32,
+    settings: AppSettings,
+    toast: TrayToast,
+    width: u32,
+    height: u32,
+    utf16_buf: Vec<u16>,
+}
+
+impl TrayToastState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: self.width.max(1),
+                    height: self.height.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+            self.icon_bmp = None;
+            self.icon_pid = 0;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            self.b_card = Some(mk(p.dock)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(
+                &self.utf16_buf,
+                fmt,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w = self.width as f32 / scale;
+        let h = self.height as f32 / scale;
+
+        if self.toast.pid != 0 && self.icon_pid != self.toast.pid {
+            self.icon_bmp = None;
+            if let Some(exe) = get_process_exe_path(self.toast.pid) {
+                let hi = extract_hires_exe_hicon(&exe, 48);
+                if hi != 0 {
+                    self.icon_bmp = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 48) };
+                    unsafe {
+                        let _ = DestroyIcon(HICON(hi as *mut c_void));
+                    }
+                }
+            }
+            self.icon_pid = self.toast.pid;
+        }
+
+        let b_card = self.b_card.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let title_fmt = self.title_fmt.clone();
+        let body_fmt = self.body_fmt.clone();
+        let app_fmt = self.app_fmt.clone();
+        let icon_bmp = self.icon_bmp.clone();
+        let app_name = self.toast.app_name.clone();
+        let title = if self.toast.title.is_empty() {
+            app_name.clone()
+        } else {
+            self.toast.title.clone()
+        };
+        let body = self.toast.body.clone();
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
+            target.DrawRectangle(&D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, &b_border, 1.0, None);
+            // Left accent stripe
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 6.0, top: 12.0, right: 9.5, bottom: h - 12.0 },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &b_accent,
+            );
+            if let Some(ref bmp) = icon_bmp {
+                target.DrawBitmap(
+                    bmp,
+                    Some(&D2D_RECT_F { left: 18.0, top: 22.0, right: 50.0, bottom: 54.0 }),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                draw_gear_icon(&target, 34.0, 38.0, &b_accent);
+            }
+        }
+
+        self.draw_str(
+            &target,
+            &title,
+            &title_fmt,
+            D2D_RECT_F { left: 60.0, top: 10.0, right: w - 14.0, bottom: 29.0 },
+            &b_text,
+        );
+        self.draw_str(
+            &target,
+            &body,
+            &body_fmt,
+            D2D_RECT_F { left: 60.0, top: 30.0, right: w - 14.0, bottom: h - 22.0 },
+            &b_muted,
+        );
+        if !app_name.is_empty() && app_name != title {
+            self.draw_str(
+                &target,
+                &app_name,
+                &app_fmt,
+                D2D_RECT_F { left: 60.0, top: h - 20.0, right: w - 14.0, bottom: h - 6.0 },
+                &b_accent,
+            );
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+pub fn show_tray_toast(toast: TrayToast, tb_hwnd: HWND, settings: &AppSettings) {
+    unsafe {
+        let mut raw = TOAST_HWND.load(Ordering::Relaxed);
+        if raw == 0 || !IsWindow(HWND(raw as *mut c_void)).as_bool() {
+            let Ok(instance) = GetModuleHandleW(None) else {
+                return;
+            };
+            let cls = w!("RustShellTrayToastClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(toast_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+                return;
+            };
+            let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+                return;
+            };
+            let mk_fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, wrap: DWRITE_WORD_WRAPPING| -> Result<IDWriteTextFormat> {
+                let f = dwrite.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("ru-ru"),
+                )?;
+                f.SetWordWrapping(wrap)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                Ok(f)
+            };
+            let (Ok(title_fmt), Ok(body_fmt), Ok(app_fmt)) = (
+                mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP),
+                mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_WORD_WRAPPING_WRAP),
+                mk_fmt(10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_WORD_WRAPPING_NO_WRAP),
+            ) else {
+                return;
+            };
+
+            let d = GetDpiForWindow(tb_hwnd);
+            let dpi = if d > 0 { d as f32 } else { 96.0 };
+            let st = Box::new(TrayToastState {
+                hwnd: HWND::default(),
+                factory,
+                target: None,
+                dpi,
+                loaded_theme: None,
+                title_fmt,
+                body_fmt,
+                app_fmt,
+                b_card: None,
+                b_border: None,
+                b_text: None,
+                b_muted: None,
+                b_accent: None,
+                icon_bmp: None,
+                icon_pid: 0,
+                settings: settings.clone(),
+                toast: toast.clone(),
+                width: TOAST_W as u32,
+                height: TOAST_H as u32,
+                utf16_buf: Vec::with_capacity(256),
+            });
+            let ptr = Box::into_raw(st);
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls,
+                w!("Rust Tray Notification"),
+                WS_POPUP,
+                0,
+                0,
+                TOAST_W,
+                TOAST_H,
+                None,
+                None,
+                instance,
+                Some(ptr as *const c_void),
+            ) else {
+                let _ = Box::from_raw(ptr);
+                return;
+            };
+            apply_tp_backdrop(hwnd, settings);
+            raw = hwnd.0 as isize;
+            TOAST_HWND.store(raw, Ordering::Relaxed);
+        }
+
+        let hwnd = HWND(raw as *mut c_void);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayToastState;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        let d = GetDpiForWindow(tb_hwnd);
+        if d > 0 {
+            st.dpi = d as f32;
+        }
+        let scale = (st.dpi / 96.0).max(1.0);
+        let phys_w = ((TOAST_W as f32) * scale).round() as i32;
+        let phys_h = ((TOAST_H as f32) * scale).round() as i32;
+        st.width = phys_w.max(1) as u32;
+        st.height = phys_h.max(1) as u32;
+        st.settings = settings.clone();
+        st.loaded_theme = None;
+        st.toast = toast;
+        apply_tp_backdrop(hwnd, settings);
+        if let Some(ref target) = st.target {
+            target.SetDpi(st.dpi, st.dpi);
+            let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+        }
+
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let mut tb_rect = RECT::default();
+        let tb_top = if GetWindowRect(tb_hwnd, &mut tb_rect).is_ok() && tb_rect.top > 100 {
+            tb_rect.top
+        } else {
+            sh - ((56.0 * scale).round() as i32)
+        };
+        let margin = (14.0 * scale).round() as i32;
+        let x = (sw - phys_w - margin).max(8);
+        let y = (tb_top - phys_h - margin).max(8);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = SetTimer(hwnd, TOAST_TIMER, 5500, None);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut TrayToastState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayToastState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            if wparam.0 == TOAST_TIMER {
+                let _ = KillTimer(hwnd, TOAST_TIMER);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = KillTimer(hwnd, TOAST_TIMER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let _ = KillTimer(hwnd, TOAST_TIMER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let target = HWND(st.toast.owner_hwnd as *mut c_void);
+            if !target.0.is_null() && IsWindow(target).as_bool() {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = ShowWindow(target, SW_SHOW);
+                if IsIconic(target).as_bool() {
+                    let _ = ShowWindow(target, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(target);
+                SwitchToThisWindow(target, true);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = st.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TOAST_TIMER);
+            TOAST_HWND.store(0, Ordering::Relaxed);
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)

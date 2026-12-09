@@ -33,11 +33,12 @@ use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
 use crate::tray_host::{
-    destroy_tray_host, get_tray_icons, init_tray_host, send_tray_icon_click, TrayIconEntry,
-    TrayIconSource, WM_APP_TRAY_REFRESH,
+    destroy_tray_host, get_tray_icons, init_tray_host, send_tray_icon_click, take_pending_toast,
+    TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
-    build_background_tray_menu, create_tray_popup, toggle_tray_popup, update_tray_popup_settings,
+    build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_tray_popup,
+    update_tray_popup_settings,
 };
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
@@ -52,7 +53,38 @@ struct TaskGroup {
     title: String,
     active: bool,
     hicon: isize,
+    unread_count: u32,
     is_self: bool,
+}
+
+/// Extracts unread message counter from app titles like `(3) Битрикс24`, `Битрикс24 (3)`, `(12) Telegram`, `[5] Slack`.
+fn parse_unread_badge(title: &str) -> u32 {
+    let t = title.trim();
+    // Leading "(N)" or "[N]"
+    if let Some(rest) = t.strip_prefix('(').or_else(|| t.strip_prefix('[')) {
+        let end_ch = if t.starts_with('(') { ')' } else { ']' };
+        if let Some(idx) = rest.find(end_ch) {
+            let num_s = rest[..idx].trim().trim_end_matches('+');
+            if let Ok(n) = num_s.parse::<u32>() {
+                if (1..=999).contains(&n) {
+                    return n;
+                }
+            }
+        }
+    }
+    // Trailing "(N)" or "[N]"
+    if t.ends_with(')') || t.ends_with(']') {
+        let open_ch = if t.ends_with(')') { '(' } else { '[' };
+        if let Some(pos) = t.rfind(open_ch) {
+            let num_s = t[pos + 1..t.len() - 1].trim().trim_end_matches('+');
+            if let Ok(n) = num_s.parse::<u32>() {
+                if (1..=999).contains(&n) {
+                    return n;
+                }
+            }
+        }
+    }
+    0
 }
 
 #[derive(Clone)]
@@ -252,6 +284,7 @@ pub struct TaskbarState {
     loaded_theme: Option<ThemeId>,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
     pid_bitmap_cache: HashMap<u32, ID2D1Bitmap>,
+    pid_initial_hicon: HashMap<u32, isize>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
     tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
     dpi: f32,
@@ -607,6 +640,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         loaded_theme: None,
         icon_cache: HashMap::with_capacity(32),
         pid_bitmap_cache: HashMap::with_capacity(32),
+        pid_initial_hicon: HashMap::with_capacity(32),
         pinned_icon_cache: HashMap::with_capacity(16),
         tray_icon_cache: HashMap::with_capacity(32),
         dpi: init_dpi,
@@ -1024,9 +1058,11 @@ fn refresh_windows(state: &mut TaskbarState) {
         let is_self = hwnd == st.main_hwnd;
         let is_active = hwnd == ctx.fg;
         let hicon = if is_self { 0 } else { get_window_hicon(hwnd) };
+        let unread = if is_self { 0 } else { parse_unread_badge(&title) };
 
         if let Some(existing) = ctx.groups.iter_mut().find(|g| g.pid == pid && pid != 0) {
             existing.count += 1;
+            existing.unread_count = existing.unread_count.max(unread);
             if is_active {
                 existing.active = true;
                 existing.primary_hwnd = hwnd;
@@ -1043,6 +1079,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 title,
                 active: is_active,
                 hicon,
+                unread_count: unread,
                 is_self,
             });
         }
@@ -1068,6 +1105,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 title: "Rust Explorer".to_string(),
                 active: false,
                 hicon: 0,
+                unread_count: 0,
                 is_self: true,
             },
         );
@@ -1091,6 +1129,9 @@ fn refresh_windows(state: &mut TaskbarState) {
         .retain(|pid| local_groups.iter().any(|g| !g.is_self && g.pid == *pid));
     state
         .pid_hicons
+        .retain(|pid, _| state.pid_order.contains(pid));
+    state
+        .pid_initial_hicon
         .retain(|pid, _| state.pid_order.contains(pid));
 
     local_groups.sort_by_key(|g| {
@@ -1241,24 +1282,36 @@ impl TaskbarState {
         }
         let groups = self.groups.clone();
         for g in &groups {
-            if !g.is_self && g.pid != 0 && !self.pid_bitmap_cache.contains_key(&g.pid) {
-                // Prefer native 64x64 exe icon for razor-sharp Hi-DPI rendering!
-                let mut inserted = false;
-                if let Some(exe_path) = get_process_exe_path(g.pid) {
-                    let hi = extract_hires_exe_hicon(&exe_path, 64);
-                    if hi != 0 {
-                        if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 64) } {
-                            self.pid_bitmap_cache.insert(g.pid, bmp);
-                            inserted = true;
-                        }
-                        unsafe {
-                            let _ = DestroyIcon(HICON(hi as *mut c_void));
+            if !g.is_self && g.pid != 0 {
+                // Track initial WM_GETICON; if an app (Bitrix24, Telegram, Discord) dynamically
+                // changes its HICON to draw an unread badge, cache and prefer that dynamic icon!
+                if g.hicon != 0 {
+                    let init_hi = *self.pid_initial_hicon.entry(g.pid).or_insert(g.hicon);
+                    if g.hicon != init_hi && !self.icon_cache.contains_key(&g.hicon) {
+                        if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.hicon, 64) } {
+                            self.icon_cache.insert(g.hicon, bmp);
                         }
                     }
                 }
-                if !inserted && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.hicon, 64) } {
-                        self.icon_cache.insert(g.hicon, bmp);
+                if !self.pid_bitmap_cache.contains_key(&g.pid) {
+                    // Prefer native 64x64 exe icon for razor-sharp Hi-DPI rendering!
+                    let mut inserted = false;
+                    if let Some(exe_path) = get_process_exe_path(g.pid) {
+                        let hi = extract_hires_exe_hicon(&exe_path, 64);
+                        if hi != 0 {
+                            if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 64) } {
+                                self.pid_bitmap_cache.insert(g.pid, bmp);
+                                inserted = true;
+                            }
+                            unsafe {
+                                let _ = DestroyIcon(HICON(hi as *mut c_void));
+                            }
+                        }
+                    }
+                    if !inserted && g.hicon != 0 && !self.icon_cache.contains_key(&g.hicon) {
+                        if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.hicon, 64) } {
+                            self.icon_cache.insert(g.hicon, bmp);
+                        }
                     }
                 }
             }
@@ -1418,9 +1471,21 @@ impl TaskbarState {
                 let ix = (if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5 - 1.0).round();
 
+                let is_dynamic_icon = g.hicon != 0
+                    && self
+                        .pid_initial_hicon
+                        .get(&g.pid)
+                        .map(|&init| init != g.hicon)
+                        .unwrap_or(false);
+                let chosen_bmp = if is_dynamic_icon {
+                    self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                } else {
+                    self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
+                };
+
                 if g.is_self {
                     draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_fback, &b_ffront);
-                } else if let Some(bmp) = self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon)) {
+                } else if let Some(bmp) = chosen_bmp {
                     target.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
@@ -1441,18 +1506,28 @@ impl TaskbarState {
                             radiusX: 1.5,
                             radiusY: 1.5,
                         },
-                        if g.active { &b_accent } else { &b_muted },
+                        if g.unread_count > 0 { &b_danger } else if g.active { &b_accent } else { &b_muted },
                     );
                 }
 
-                if g.count > 1 {
+                if g.unread_count > 0 {
+                    let bw = if g.unread_count > 9 { 19.0 } else { 14.0 };
+                    let bx0 = x + item_w - bw - 2.0;
+                    let badge_r = D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + bw, bottom: 17.0 };
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.0, radiusY: 7.0 }, &b_danger);
+                } else if g.count > 1 {
                     let bx0 = x + item_w - 15.0;
                     let badge_r = D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 };
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 6.5, radiusY: 6.5 }, &b_accent);
                 }
             }
 
-            if g.count > 1 {
+            if g.unread_count > 0 {
+                let bw = if g.unread_count > 9 { 19.0 } else { 14.0 };
+                let bx0 = x + item_w - bw - 2.0;
+                let badge_txt = if g.unread_count > 99 { "99".to_string() } else { format!("{}", g.unread_count) };
+                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + bw, bottom: 17.0 }, &b_text);
+            } else if g.count > 1 {
                 let bx0 = x + item_w - 15.0;
                 let badge_txt = format!("{}", g.count.min(9));
                 self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 4.0, right: bx0 + 13.0, bottom: 17.0 }, &b_dock);
@@ -2476,6 +2551,12 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_APP_TRAY_TOAST => {
+            if let Some(toast) = take_pending_toast() {
+                show_tray_toast(toast, hwnd, &state.settings);
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             reposition_taskbar_to_display(hwnd, state);
             LRESULT(0)

@@ -26,11 +26,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
 
 pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
+pub const WM_APP_TRAY_TOAST: u32 = WM_APP + 22;
 
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 const NIF_STATE: u32 = 0x0000_0008;
+const NIF_INFO: u32 = 0x0000_0010;
 const NIF_GUID: u32 = 0x0000_0020;
 const NIS_HIDDEN: u32 = 0x0000_0001;
 
@@ -79,10 +81,41 @@ impl TrayIconEntry {
     }
 }
 
+#[derive(Clone)]
+pub struct TrayToast {
+    pub owner_hwnd: isize,
+    pub pid: u32,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+}
+
 static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
+static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn take_pending_toast() -> Option<TrayToast> {
+    PENDING_TOAST.lock().ok().and_then(|mut g| g.take())
+}
+
+fn push_tray_toast(toast: TrayToast) {
+    if let Ok(mut g) = PENDING_TOAST.lock() {
+        *g = Some(toast);
+    }
+    let tb = NOTIFY_TB_HWND.load(Ordering::Relaxed);
+    if tb != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(tb as *mut c_void),
+                WM_APP_TRAY_TOAST,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 #[repr(C)]
 struct ShellTrayDataHeader {
@@ -1269,7 +1302,17 @@ unsafe extern "system" fn shell_tray_proc(
 
                 let dw_state = read_u32_le(payload, 280).unwrap_or(0);
                 let dw_state_mask = read_u32_le(payload, 284).unwrap_or(0);
+                let info_body = if (flags & NIF_INFO) != 0 && payload.len() >= 800 {
+                    decode_utf16_bytes(&payload[288..800])
+                } else {
+                    String::new()
+                };
                 let timeout_or_ver = read_u32_le(payload, 800);
+                let info_title = if (flags & NIF_INFO) != 0 && payload.len() >= 932 {
+                    decode_utf16_bytes(&payload[804..932])
+                } else {
+                    String::new()
+                };
                 let guid = if (flags & NIF_GUID) != 0 && payload.len() >= 952 {
                     let mut g = [0u8; 16];
                     g.copy_from_slice(&payload[936..952]);
@@ -1296,6 +1339,8 @@ unsafe extern "system" fn shell_tray_proc(
                     e.hwnd_raw == owner_hwnd.0 as isize && e.u_id == uid
                 };
 
+                let mut pending_toast: Option<TrayToast> = None;
+
                 if let Ok(mut list) = TRAY_ICONS.lock() {
                     match hdr.dw_message {
                         NIM_ADD | NIM_MODIFY => {
@@ -1306,7 +1351,7 @@ unsafe extern "system" fn shell_tray_proc(
                                 0
                             };
 
-                            if let Some(existing) = list.iter_mut().find(|e| matches_entry(e)) {
+                            let resolved_app_name = if let Some(existing) = list.iter_mut().find(|e| matches_entry(e)) {
                                 if (flags & NIF_MESSAGE) != 0 {
                                     existing.callback_msg = cb_msg;
                                 }
@@ -1330,6 +1375,7 @@ unsafe extern "system" fn shell_tray_proc(
                                 if existing.exe_path.is_none() {
                                     existing.exe_path = exe_path;
                                 }
+                                existing.tooltip.clone()
                             } else {
                                 let mut hicon = new_icon;
                                 if hicon == 0 {
@@ -1348,6 +1394,7 @@ unsafe extern "system" fn shell_tray_proc(
                                 let hidden = (flags & NIF_STATE) != 0
                                     && (dw_state_mask & NIS_HIDDEN) != 0
                                     && (dw_state & NIS_HIDDEN) != 0;
+                                let app_lbl = tooltip.clone();
                                 list.push(TrayIconEntry {
                                     hwnd_raw: owner_hwnd.0 as isize,
                                     u_id: uid,
@@ -1360,6 +1407,17 @@ unsafe extern "system" fn shell_tray_proc(
                                     guid,
                                     exe_path,
                                     source: TrayIconSource::NativeHost,
+                                });
+                                app_lbl
+                            };
+
+                            if (flags & NIF_INFO) != 0 && (!info_body.is_empty() || !info_title.is_empty()) {
+                                pending_toast = Some(TrayToast {
+                                    owner_hwnd: owner_hwnd.0 as isize,
+                                    pid,
+                                    app_name: resolved_app_name,
+                                    title: info_title,
+                                    body: info_body,
                                 });
                             }
                         }
@@ -1380,6 +1438,9 @@ unsafe extern "system" fn shell_tray_proc(
                         }
                         _ => {}
                     }
+                }
+                if let Some(toast) = pending_toast {
+                    push_tray_toast(toast);
                 }
                 notify_ui_refresh();
                 return LRESULT(1);
