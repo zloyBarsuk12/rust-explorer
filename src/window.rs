@@ -245,6 +245,25 @@ const HOTKEY_PUNTO_ALT: i32 = 105;
 const HOTKEY_SHOT_REGION: i32 = 106;
 const HOTKEY_SHOT_FULL: i32 = 107;
 const HOTKEY_SHOT_RECORD: i32 = 108;
+const HOTKEY_SHOT_CUSTOM: i32 = 109;
+
+unsafe fn sync_custom_shot_hotkey(hwnd: HWND, mods: u32, vk: u32) {
+    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
+    if vk == 0 || (mods == 0 && vk == VK_SNAPSHOT.0 as u32) {
+        return;
+    }
+    let mut win_mods = MOD_NOREPEAT.0;
+    if (mods & 1) != 0 {
+        win_mods |= MOD_CONTROL.0;
+    }
+    if (mods & 2) != 0 {
+        win_mods |= MOD_ALT.0;
+    }
+    if (mods & 4) != 0 {
+        win_mods |= MOD_SHIFT.0;
+    }
+    let _ = RegisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM, HOT_KEY_MODIFIERS(win_mods), vk);
+}
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
@@ -1062,6 +1081,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
             st.settings.shot_hotkey_mods,
             st.settings.shot_hotkey_vk,
         );
+        sync_custom_shot_hotkey(hwnd, st.settings.shot_hotkey_mods, st.settings.shot_hotkey_vk);
         install_punto_hook();
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
@@ -1350,7 +1370,7 @@ unsafe extern "system" fn wnd_proc(
                 trigger_rollback_from_taskbar(hwnd);
             } else if wparam.0 as i32 == HOTKEY_PUNTO_PAUSE || wparam.0 as i32 == HOTKEY_PUNTO_ALT {
                 trigger_convert_selection_or_word();
-            } else if wparam.0 as i32 == HOTKEY_SHOT_REGION {
+            } else if wparam.0 as i32 == HOTKEY_SHOT_REGION || wparam.0 as i32 == HOTKEY_SHOT_CUSTOM {
                 start_region_shot(hwnd);
             } else if wparam.0 as i32 == HOTKEY_SHOT_FULL {
                 start_fullscreen_shot(hwnd);
@@ -2084,6 +2104,7 @@ unsafe extern "system" fn wnd_proc(
                     state.settings.shot_hotkey_mods,
                     state.settings.shot_hotkey_vk,
                 );
+                sync_custom_shot_hotkey(hwnd, state.settings.shot_hotkey_mods, state.settings.shot_hotkey_vk);
                 state.sync_settings(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -2345,6 +2366,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_ALT);
             let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_REGION);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
             let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_FULL);
             let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_RECORD);
             if state.settings.hide_windows_taskbar && !state.force_exit {
