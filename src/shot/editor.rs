@@ -17,11 +17,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_S, VK_Y, VK_Z,
+    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_G, VK_RETURN, VK_S, VK_Y,
+    VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::shot::capture::{next_shot_path, shot_library_root, CapturedImage};
+use crate::shot::capture::{next_shot_path, shot_library_root, CapturedImage, FramePreset};
 use crate::shot::ocr::recognize_text_windows_ocr;
 use crate::shot::pin::open_pinned_screenshot;
 use crate::window::navigate_from_taskbar;
@@ -130,6 +131,7 @@ enum EdAction {
     Tool(ShotTool),
     Color(usize),
     Stroke(f32),
+    CycleFrame,
     Undo,
     Redo,
     DeleteSel,
@@ -172,6 +174,7 @@ struct EditorState {
     tool: ShotTool,
     color_idx: usize,
     stroke: f32,
+    frame_preset: FramePreset,
     next_step: u32,
     selected_layer: Option<usize>,
     editing_text: Option<usize>,
@@ -211,14 +214,14 @@ const WM_APP_OCR_DONE: u32 = WM_APP + 30;
 
 /// Opens the full Direct2D Vector Layer Editor for `img`.
 pub fn open_shot_editor(img: CapturedImage, main_hwnd: HWND) {
-    open_shot_editor_with_layers(img, Vec::new(), 1, main_hwnd);
+    open_shot_editor_with_layers_and_frame(img, Vec::new(), 1, FramePreset::None, main_hwnd);
 }
 
-/// Opens the Vector Layer Editor carrying over any layers already drawn on the overlay.
-pub fn open_shot_editor_with_layers(
+pub fn open_shot_editor_with_layers_and_frame(
     img: CapturedImage,
     layers: Vec<ShotLayer>,
     next_step: u32,
+    frame_preset: FramePreset,
     main_hwnd: HWND,
 ) {
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
@@ -291,6 +294,7 @@ pub fn open_shot_editor_with_layers(
         tool: ShotTool::Arrow,
         color_idx: 0,
         stroke: 4.0,
+        frame_preset,
         next_step,
         selected_layer: None,
         editing_text: None,
@@ -711,6 +715,11 @@ impl EditorState {
     fn flatten_to_image(&self) -> CapturedImage {
         flatten_layers_to_image(&self.factory, &self.img, &self.layers, &self.step_fmt, &self.text_layer_fmt)
     }
+
+    fn export_image(&self) -> (CapturedImage, bool) {
+        let flat = self.flatten_to_image();
+        flat.apply_frame_preset(self.frame_preset)
+    }
 }
 
 /// Public helper to bake base image + vector layers into a 1:1 `CapturedImage` (used by both Overlay & Editor).
@@ -847,6 +856,38 @@ impl EditorState {
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
             if let Some(ref bmp) = self.base_bitmap {
+                if self.frame_preset != FramePreset::None {
+                    let fpad = (22.0 * self.zoom).max(8.0);
+                    let fr = D2D_RECT_F {
+                        left: ox - fpad,
+                        top: oy - fpad * 0.88,
+                        right: ox + iw + fpad,
+                        bottom: oy + ih + fpad * 1.12,
+                    };
+                    let fcol = match self.frame_preset {
+                        FramePreset::Ocean => D2D1_COLOR_F { r: 0.09, g: 0.44, b: 0.72, a: 0.92 },
+                        FramePreset::Mint => D2D1_COLOR_F { r: 0.11, g: 0.68, b: 0.54, a: 0.92 },
+                        FramePreset::Sunset => D2D1_COLOR_F { r: 0.96, g: 0.42, b: 0.36, a: 0.92 },
+                        FramePreset::Graphite => D2D1_COLOR_F { r: 0.15, g: 0.18, b: 0.23, a: 0.95 },
+                        FramePreset::Shadow | FramePreset::None => D2D1_COLOR_F { r: 0.94, g: 0.96, b: 0.99, a: 0.14 },
+                    };
+                    if let Ok(fbr) = base_rt.CreateSolidColorBrush(&fcol, None) {
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: fr, radiusX: 12.0 * self.zoom, radiusY: 12.0 * self.zoom },
+                            &fbr,
+                        );
+                    }
+                    if let Ok(shbr) = base_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.38 }, None) {
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: ox - 2.0, top: oy + 4.0, right: ox + iw + 2.0, bottom: oy + ih + 8.0 },
+                                radiusX: 8.0 * self.zoom,
+                                radiusY: 8.0 * self.zoom,
+                            },
+                            &shbr,
+                        );
+                    }
+                }
                 target.DrawBitmap(
                     bmp,
                     Some(&D2D_RECT_F { left: ox, top: oy, right: ox + iw, bottom: oy + ih }),
@@ -971,15 +1012,17 @@ impl EditorState {
         }
         cx += 8.0;
 
-        let actions: [(&str, EdAction, f32, bool); 8] = [
-            ("↶", EdAction::Undo, 30.0, false),
-            ("↷", EdAction::Redo, 30.0, false),
-            ("Удал.", EdAction::DeleteSel, 48.0, false),
-            ("Копировать", EdAction::Copy, 86.0, true),
-            ("Сохранить", EdAction::Save, 82.0, true),
-            ("Закрепить", EdAction::Pin, 80.0, false),
-            ("OCR Текст", EdAction::Ocr, 78.0, false),
-            ("Папка", EdAction::OpenLib, 56.0, false),
+        let frame_lbl = self.frame_preset.short_btn();
+        let actions: [(&str, EdAction, f32, bool); 9] = [
+            ("↶", EdAction::Undo, 28.0, false),
+            ("↷", EdAction::Redo, 28.0, false),
+            ("Удал.", EdAction::DeleteSel, 46.0, false),
+            (frame_lbl, EdAction::CycleFrame, 76.0, self.frame_preset != FramePreset::None),
+            ("Копировать", EdAction::Copy, 82.0, true),
+            ("Сохранить", EdAction::Save, 78.0, true),
+            ("Закрепить", EdAction::Pin, 74.0, false),
+            ("OCR", EdAction::Ocr, 48.0, false),
+            ("Папка", EdAction::OpenLib, 52.0, false),
         ];
         for (lbl, act, bw, accent) in actions {
             let r = D2D_RECT_F { left: cx, top: 44.0, right: cx + bw, bottom: 70.0 };
@@ -989,7 +1032,7 @@ impl EditorState {
             }
             self.draw_str(&base_rt, lbl, &center_fmt, r, &b_text);
             self.hits.push(EdHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
-            cx += bw + 5.0;
+            cx += bw + 4.0;
         }
 
         // Status Bar
@@ -1110,6 +1153,10 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                             }
                         }
                     }
+                    EdAction::CycleFrame => {
+                        st.frame_preset = st.frame_preset.next();
+                        st.toast = format!("Оформление снимка: {}", st.frame_preset.label());
+                    }
                     EdAction::Undo => st.undo(),
                     EdAction::Redo => st.redo(),
                     EdAction::DeleteSel => {
@@ -1121,25 +1168,29 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         }
                     }
                     EdAction::Copy => {
-                        let flat = st.flatten_to_image();
-                        if flat.copy_to_clipboard() {
-                            st.toast = "Снимок скопирован в буфер обмена (Ctrl+V)".to_string();
+                        let (out, has_alpha) = st.export_image();
+                        if out.copy_to_clipboard_with_alpha(has_alpha) {
+                            st.toast = if has_alpha {
+                                "Скопировано в буфер (PNG с прозрачной тенью + DIB)".to_string()
+                            } else {
+                                "Снимок скопирован в буфер обмена (PNG + DIB, Ctrl+V)".to_string()
+                            };
                         }
                     }
                     EdAction::Save => {
-                        let flat = st.flatten_to_image();
+                        let (out, _) = st.export_image();
                         let path = next_shot_path("shot", "png");
-                        if flat.save_png(&path).is_ok() {
+                        if out.save_png(&path).is_ok() {
                             st.toast = format!("Сохранено: {}", path.file_name().unwrap_or_default().to_string_lossy());
                         } else {
                             st.toast = "Ошибка сохранения PNG".to_string();
                         }
                     }
                     EdAction::Pin => {
-                        let flat = st.flatten_to_image();
+                        let (out, _) = st.export_image();
                         let mut rc = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut rc);
-                        open_pinned_screenshot(flat, rc.left + 40, rc.top + 60);
+                        open_pinned_screenshot(out, rc.left + 40, rc.top + 60);
                         st.toast = "Снимок закреплён поверх всех окон".to_string();
                     }
                     EdAction::Ocr => {
@@ -1329,18 +1380,22 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 st.redo();
                 let _ = InvalidateRect(hwnd, None, false);
             } else if ctrl && vk == VK_C.0 {
-                let flat = st.flatten_to_image();
-                if flat.copy_to_clipboard() {
-                    st.toast = "Снимок скопирован в буфер обмена (Ctrl+V)".to_string();
+                let (out, has_alpha) = st.export_image();
+                if out.copy_to_clipboard_with_alpha(has_alpha) {
+                    st.toast = "Снимок скопирован в буфер обмена (PNG + DIB, Ctrl+V)".to_string();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             } else if ctrl && vk == VK_S.0 {
-                let flat = st.flatten_to_image();
+                let (out, _) = st.export_image();
                 let path = next_shot_path("shot", "png");
-                if flat.save_png(&path).is_ok() {
+                if out.save_png(&path).is_ok() {
                     st.toast = format!("Сохранено: {}", path.file_name().unwrap_or_default().to_string_lossy());
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            } else if !ctrl && vk == VK_G.0 {
+                st.frame_preset = st.frame_preset.next();
+                st.toast = format!("Оформление снимка: {}", st.frame_preset.label());
+                let _ = InvalidateRect(hwnd, None, false);
             } else if vk == VK_DELETE.0 || vk == VK_BACK.0 {
                 if let Some(sel) = st.selected_layer.take() {
                     if sel < st.layers.len() {

@@ -34,6 +34,7 @@ static PUNTO_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
 static HOOK_MOD_TIME: AtomicU64 = AtomicU64::new(0);
+static SWALLOW_UP_VK: AtomicU32 = AtomicU32::new(0);
 const WM_HOOK_REFRESH: u32 = WM_APP + 99;
 static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
@@ -501,6 +502,10 @@ fn get_clipboard_text() -> Option<String> {
     }
 }
 
+pub fn copy_text_to_clipboard(text: &str) {
+    set_clipboard_text(text);
+}
+
 fn set_clipboard_text(text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
@@ -605,6 +610,13 @@ fn modifier_bit_for_vk(vk: u32) -> u32 {
     }
 }
 
+/// Taps unassigned virtual key `0xE8` so Windows sees a non-menu key between Alt/Win down and up,
+/// preventing foreground menu-bar focus or Start Menu popup when swallowing modified chords.
+unsafe fn tap_mask_menu() {
+    send_vk(VIRTUAL_KEY(0xE8), false);
+    send_vk(VIRTUAL_KEY(0xE8), true);
+}
+
 unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
@@ -617,6 +629,18 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     HOOK_MOD_TIME.store(kb.time as u64, Ordering::Relaxed);
                 } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                     HOOK_MOD_BITS.fetch_and(!mod_bit, Ordering::Relaxed);
+                }
+            }
+
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_up && kb.vkCode != 0 {
+                // Swallow matching key-up of a captured hotkey so Windows Snipping Tool (PrintScreen up)
+                // or app accelerators never fire on release!
+                if SWALLOW_UP_VK
+                    .compare_exchange(kb.vkCode, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return LRESULT(1);
                 }
             }
 
@@ -651,6 +675,10 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 if !SHOT_HK_NATIVE.load(Ordering::Relaxed) {
                     let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
                     if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
+                        SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
+                        if alt {
+                            tap_mask_menu();
+                        }
                         let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
                         if target != 0 {
                             let _ = PostMessageW(
@@ -668,6 +696,10 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     // 2. User-configured custom layout switch hotkey (e.g. CapsLock, F8, Ctrl+Space)
                     let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
                     if l_vk != 0 && !win && kb.vkCode == l_vk && cur_mods == LAYOUT_HK_MODS.load(Ordering::Relaxed) {
+                        SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
+                        if alt {
+                            tap_mask_menu();
+                        }
                         if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
                             std::thread::spawn(|| {
                                 std::thread::sleep(Duration::from_millis(15));
@@ -685,6 +717,10 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     if !PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
                         let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
                         if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
+                            SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
+                            if alt {
+                                tap_mask_menu();
+                            }
                             trigger_convert_selection_or_word();
                             return LRESULT(1);
                         }

@@ -14,21 +14,24 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetActiveWindow, SetFocus, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE,
-    VK_RETURN, VK_S, VK_Z,
+    GetKeyState, SetActiveWindow, SetFocus, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_G,
+    VK_RETURN, VK_S, VK_SHIFT, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::punto::copy_text_to_clipboard;
 use crate::shot::capture::{
-    capture_scrolling_region, capture_virtual_screen, next_shot_path, CapturedImage,
+    capture_scrolling_region, capture_virtual_screen, collect_visible_window_rects, format_css_rgb,
+    format_hex_rgb, next_shot_path, CapturedImage, FramePreset,
 };
 use crate::shot::editor::{
-    draw_shot_layers, flatten_layers_to_image, open_shot_editor_with_layers, LayerKind, ShotLayer,
-    ShotTool, PALETTE,
+    draw_shot_layers, flatten_layers_to_image, open_shot_editor_with_layers_and_frame, LayerKind,
+    ShotLayer, ShotTool, PALETTE,
 };
 use crate::shot::ocr::recognize_text_windows_ocr;
 use crate::shot::pin::open_pinned_screenshot;
 use crate::shot::recorder::start_screen_recording;
+use crate::tray_host::notify_shell_toast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
@@ -41,6 +44,7 @@ enum OvAction {
     Tool(ShotTool),
     Color(usize),
     Stroke(f32),
+    CycleFrame,
     Undo,
     Edit,
     Copy,
@@ -78,6 +82,7 @@ struct OverlayState {
     bitmap: Option<ID2D1Bitmap>,
     bitmap_dirty: bool,
     fmt: IDWriteTextFormat,
+    tiny_fmt: IDWriteTextFormat,
     step_fmt: IDWriteTextFormat,
     text_fmt: IDWriteTextFormat,
     b_dim: Option<ID2D1SolidColorBrush>,
@@ -87,6 +92,9 @@ struct OverlayState {
     b_soft: Option<ID2D1SolidColorBrush>,
     b_text: Option<ID2D1SolidColorBrush>,
     b_border: Option<ID2D1SolidColorBrush>,
+    window_rects: Vec<RECT>,
+    cursor_pos: (f32, f32),
+    hover_win: Option<(f32, f32, f32, f32)>,
     dragging_sel: bool,
     has_sel: bool,
     sel_start: (f32, f32),
@@ -95,6 +103,7 @@ struct OverlayState {
     tool: ShotTool,
     color_idx: usize,
     stroke: f32,
+    frame_preset: FramePreset,
     next_step: u32,
     layers: Vec<ShotLayer>,
     undo_stack: Vec<OvUndo>,
@@ -186,6 +195,15 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
+    let window_rects = collect_visible_window_rects();
+    let init_cursor = unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        (
+            ((pt.x - vx) as f32).clamp(0.0, img.width.saturating_sub(1) as f32),
+            ((pt.y - vy) as f32).clamp(0.0, img.height.saturating_sub(1) as f32),
+        )
+    };
 
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
         OVERLAY_OPENING.store(false, Ordering::SeqCst);
@@ -232,8 +250,9 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
             Some(f)
         }
     };
-    let (Some(fmt), Some(step_fmt), Some(text_fmt)) = (
+    let (Some(fmt), Some(tiny_fmt), Some(step_fmt), Some(text_fmt)) = (
         mk_fmt(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
+        mk_fmt(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
         mk_fmt(14.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
         mk_fmt(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
     ) else {
@@ -243,7 +262,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
 
     let w = img.width as i32;
     let h = img.height as i32;
-    let st = Box::new(OverlayState {
+    let mut st = Box::new(OverlayState {
         hwnd: HWND::default(),
         main_hwnd,
         mode,
@@ -255,6 +274,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         bitmap: None,
         bitmap_dirty: true,
         fmt,
+        tiny_fmt,
         step_fmt,
         text_fmt,
         b_dim: None,
@@ -264,6 +284,9 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         b_soft: None,
         b_text: None,
         b_border: None,
+        window_rects,
+        cursor_pos: init_cursor,
+        hover_win: None,
         dragging_sel: false,
         has_sel: false,
         sel_start: (0.0, 0.0),
@@ -271,6 +294,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         tool: ShotTool::Arrow,
         color_idx: 0,
         stroke: 4.0,
+        frame_preset: FramePreset::None,
         next_step: 1,
         layers: Vec::new(),
         undo_stack: Vec::new(),
@@ -280,10 +304,11 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         draw_start: (0.0, 0.0),
         draw_cur: (0.0, 0.0),
         active_pen: Vec::new(),
-        hits: Vec::with_capacity(48),
+        hits: Vec::with_capacity(56),
         hover_hit: None,
         utf16_buf: Vec::with_capacity(64),
     });
+    st.update_hover_win();
     let ptr = Box::into_raw(st);
 
     if let Ok(hwnd) = unsafe {
@@ -331,6 +356,32 @@ impl OverlayState {
     fn flattened_selection(&self) -> CapturedImage {
         let raw = self.cropped_raw();
         flatten_layers_to_image(&self.factory, &raw, &self.layers, &self.step_fmt, &self.text_fmt)
+    }
+
+    fn exported_selection(&self) -> (CapturedImage, bool) {
+        let flat = self.flattened_selection();
+        flat.apply_frame_preset(self.frame_preset)
+    }
+
+    fn update_hover_win(&mut self) {
+        let sx = self.vx + self.cursor_pos.0.round() as i32;
+        let sy = self.vy + self.cursor_pos.1.round() as i32;
+        let max_w = self.img.width as f32;
+        let max_h = self.img.height as f32;
+        let mut found = None;
+        for rc in &self.window_rects {
+            if sx >= rc.left && sx < rc.right && sy >= rc.top && sy < rc.bottom {
+                let l = ((rc.left - self.vx) as f32).clamp(0.0, max_w);
+                let t = ((rc.top - self.vy) as f32).clamp(0.0, max_h);
+                let r = ((rc.right - self.vx) as f32).clamp(0.0, max_w);
+                let b = ((rc.bottom - self.vy) as f32).clamp(0.0, max_h);
+                if (r - l) >= 24.0 && (b - t) >= 24.0 {
+                    found = Some((l, t, r, b));
+                    break;
+                }
+            }
+        }
+        self.hover_win = found;
     }
 
     fn screen_sel_rect(&self) -> RECT {
@@ -432,6 +483,159 @@ impl OverlayState {
         }
     }
 
+    fn draw_tiny_str(&mut self, rt: &ID2D1HwndRenderTarget, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            rt.DrawText(&self.utf16_buf, &self.tiny_fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// Renders the 13×13 Pixel Magnifier Loupe + live HEX/RGB Eyedropper card near the cursor
+    /// (ported from Шот v1.2.0: `C` copies `#RRGGBB`, `Shift+C` copies `rgb(R, G, B)`).
+    fn draw_pixel_loupe(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        base_rt: &ID2D1RenderTarget,
+        bmp: &ID2D1Bitmap,
+        b_bar: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+    ) {
+        let w = self.img.width as f32;
+        let h = self.img.height as f32;
+        let cx_px = (self.cursor_pos.0.round() as i32).clamp(0, self.img.width.saturating_sub(1) as i32);
+        let cy_px = (self.cursor_pos.1.round() as i32).clamp(0, self.img.height.saturating_sub(1) as i32);
+
+        let card_w = 146.0f32;
+        let grid_sz = 130.0f32; // 13 × 13 pixels @ 10x magnification
+        let card_h = 186.0f32;
+
+        let mut lx = self.cursor_pos.0 + 24.0;
+        let mut ly = self.cursor_pos.1 + 24.0;
+        if lx + card_w + 12.0 > w {
+            lx = (self.cursor_pos.0 - card_w - 24.0).max(8.0);
+        }
+        if ly + card_h + 12.0 > h {
+            ly = (self.cursor_pos.1 - card_h - 24.0).max(8.0);
+        }
+
+        let card_r = D2D_RECT_F { left: lx, top: ly, right: lx + card_w, bottom: ly + card_h };
+        let grid_l = lx + 8.0;
+        let grid_t = ly + 8.0;
+        let grid_r = D2D_RECT_F {
+            left: grid_l,
+            top: grid_t,
+            right: grid_l + grid_sz,
+            bottom: grid_t + grid_sz,
+        };
+
+        // Clamp 13×13 source window inside bitmap bounds
+        let max_sx = (self.img.width as i32 - 13).max(0);
+        let max_sy = (self.img.height as i32 - 13).max(0);
+        let sx0 = (cx_px - 6).clamp(0, max_sx);
+        let sy0 = (cy_px - 6).clamp(0, max_sy);
+        let focus_col = (cx_px - sx0).clamp(0, 12) as f32;
+        let focus_row = (cy_px - sy0).clamp(0, 12) as f32;
+        let src_r = D2D_RECT_F {
+            left: sx0 as f32,
+            top: sy0 as f32,
+            right: (sx0 + 13).min(self.img.width as i32) as f32,
+            bottom: (sy0 + 13).min(self.img.height as i32) as f32,
+        };
+
+        let (pr, pg, pb) = self.img.pixel_rgb(cx_px as u32, cy_px as u32);
+        let hex = format_hex_rgb(pr, pg, pb);
+        let coord_hex = format!("{}, {}  {}", self.vx + cx_px, self.vy + cy_px, hex);
+
+        unsafe {
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_bar);
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_accent, 1.1, None);
+
+            rt.PushAxisAlignedClip(&grid_r, D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.DrawBitmap(
+                bmp,
+                Some(&grid_r),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&src_r),
+            );
+            // Subtle 10px pixel grid lines
+            for i in 1..13 {
+                let off = i as f32 * 10.0;
+                rt.DrawLine(
+                    D2D_POINT_2F { x: grid_l + off, y: grid_t },
+                    D2D_POINT_2F { x: grid_l + off, y: grid_t + grid_sz },
+                    b_border,
+                    0.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: grid_l, y: grid_t + off },
+                    D2D_POINT_2F { x: grid_l + grid_sz, y: grid_t + off },
+                    b_border,
+                    0.5,
+                    None,
+                );
+            }
+            rt.PopAxisAlignedClip();
+            rt.DrawRectangle(&grid_r, b_border, 1.0, None);
+
+            // Highlight exact center pixel under cursor
+            let px_box = D2D_RECT_F {
+                left: grid_l + focus_col * 10.0,
+                top: grid_t + focus_row * 10.0,
+                right: grid_l + focus_col * 10.0 + 10.0,
+                bottom: grid_t + focus_row * 10.0 + 10.0,
+            };
+            rt.DrawRectangle(&px_box, b_accent, 1.8, None);
+
+            // Color swatch + coordinates + #HEX
+            let sw_r = D2D_RECT_F {
+                left: lx + 8.0,
+                top: grid_r.bottom + 7.0,
+                right: lx + 24.0,
+                bottom: grid_r.bottom + 23.0,
+            };
+            if let Ok(sw_br) = base_rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: pr as f32 / 255.0,
+                    g: pg as f32 / 255.0,
+                    b: pb as f32 / 255.0,
+                    a: 1.0,
+                },
+                None,
+            ) {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: 4.0, radiusY: 4.0 }, &sw_br);
+            }
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: 4.0, radiusY: 4.0 }, b_text, 1.0, None);
+        }
+
+        self.draw_tiny_str(
+            rt,
+            &coord_hex,
+            D2D_RECT_F {
+                left: lx + 26.0,
+                top: grid_r.bottom + 5.0,
+                right: lx + card_w - 6.0,
+                bottom: grid_r.bottom + 25.0,
+            },
+            b_text,
+        );
+        self.draw_tiny_str(
+            rt,
+            "C: #HEX • Shift+C: RGB",
+            D2D_RECT_F {
+                left: lx + 6.0,
+                top: grid_r.bottom + 24.0,
+                right: lx + card_w - 6.0,
+                bottom: ly + card_h - 4.0,
+            },
+            b_accent,
+        );
+    }
+
     fn render(&mut self) -> Result<()> {
         self.hits.clear();
         self.ensure_target()?;
@@ -517,6 +721,18 @@ impl OverlayState {
 
             unsafe {
                 rt.PopAxisAlignedClip();
+                if self.frame_preset != FramePreset::None {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: l - 3.0, top: t - 3.0, right: r + 3.0, bottom: b + 3.0 },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        &b_soft,
+                        3.5,
+                        None,
+                    );
+                }
                 rt.DrawRectangle(&D2D_RECT_F { left: l, top: t, right: r, bottom: b }, &b_accent, 2.0, None);
             }
 
@@ -561,7 +777,7 @@ impl OverlayState {
 
             // ShareX-style 2-Row Floating Annotation & Action Toolbar!
             if self.has_sel && !self.dragging_sel {
-                let bar_w = 772.0_f32.min(mon_w - 20.0);
+                let bar_w = 824.0_f32.min(mon_w - 16.0);
                 let bar_h = 78.0;
                 let bar_x = ((l + r - bar_w) * 0.5).clamp(ml + 10.0, (mr - bar_w - 10.0).max(ml + 10.0));
                 let bar_y = if b + bar_h + 14.0 <= mb {
@@ -612,40 +828,42 @@ impl OverlayState {
                     bx += bw + 5.0;
                 }
 
-                // Row 2: 8 Colors + Thickness + Export Actions
+                // Row 2: 8 Colors + Thickness + Frame Preset + Export Actions
                 let mut cx = bar_x + 8.0;
                 for (i, col) in PALETTE.iter().enumerate() {
-                    let cr = D2D_RECT_F { left: cx, top: bar_y + 45.0, right: cx + 20.0, bottom: bar_y + 65.0 };
+                    let cr = D2D_RECT_F { left: cx, top: bar_y + 45.0, right: cx + 19.0, bottom: bar_y + 64.0 };
                     if let Ok(cbr) = unsafe { base_rt.CreateSolidColorBrush(col, None) } {
                         unsafe {
-                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &cbr);
+                            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 9.5, radiusY: 9.5 }, &cbr);
                             if self.color_idx == i {
-                                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_text, 2.0, None);
+                                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 9.5, radiusY: 9.5 }, &b_text, 2.0, None);
                             }
                         }
                     }
                     self.hits.push(OvHit { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom, action: OvAction::Color(i) });
-                    cx += 23.0;
+                    cx += 22.0;
                 }
-                cx += 4.0;
+                cx += 3.0;
                 for (lbl, sz) in [("S", 2.0f32), ("M", 4.0), ("L", 7.0)] {
-                    let sr = D2D_RECT_F { left: cx, top: bar_y + 42.0, right: cx + 24.0, bottom: bar_y + 68.0 };
+                    let sr = D2D_RECT_F { left: cx, top: bar_y + 42.0, right: cx + 23.0, bottom: bar_y + 68.0 };
                     unsafe {
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.0, radiusY: 6.0 }, if (self.stroke - sz).abs() < 0.5 { &b_soft } else { &b_pill });
                     }
                     self.draw_str(&rt, lbl, sr, &b_text);
                     self.hits.push(OvHit { left: sr.left, top: sr.top, right: sr.right, bottom: sr.bottom, action: OvAction::Stroke(sz) });
-                    cx += 27.0;
+                    cx += 26.0;
                 }
-                cx += 6.0;
+                cx += 5.0;
 
-                let acts: [(&str, OvAction, f32, bool); 7] = [
-                    ("Копировать", OvAction::Copy, 86.0, true),
-                    ("Сохранить", OvAction::Save, 78.0, true),
-                    ("Закрепить", OvAction::Pin, 74.0, false),
-                    ("Длинный", OvAction::Scroll, 68.0, false),
-                    ("OCR", OvAction::Ocr, 44.0, false),
-                    ("Редактор", OvAction::Edit, 70.0, false),
+                let frame_lbl = self.frame_preset.short_btn();
+                let acts: [(&str, OvAction, f32, bool); 8] = [
+                    (frame_lbl, OvAction::CycleFrame, 74.0, self.frame_preset != FramePreset::None),
+                    ("Копировать", OvAction::Copy, 82.0, true),
+                    ("Сохранить", OvAction::Save, 76.0, true),
+                    ("Закрепить", OvAction::Pin, 70.0, false),
+                    ("Длинный", OvAction::Scroll, 64.0, false),
+                    ("OCR", OvAction::Ocr, 42.0, false),
+                    ("Редактор", OvAction::Edit, 68.0, false),
                     ("✕", OvAction::Cancel, 28.0, false),
                 ];
                 for (lbl, act, bw, primary) in acts {
@@ -659,23 +877,49 @@ impl OverlayState {
                     }
                     self.draw_str(&rt, lbl, ar, &b_text);
                     self.hits.push(OvHit { left: ar.left, top: ar.top, right: ar.right, bottom: ar.bottom, action: act });
-                    cx += bw + 5.0;
+                    cx += bw + 4.0;
                 }
+            } else if self.dragging_sel {
+                self.draw_pixel_loupe(&rt, &base_rt, &bmp, &b_bar, &b_accent, &b_text, &b_border);
             }
         } else {
-            unsafe {
-                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_dim);
+            if let Some((wl, wt, wr, wb)) = self.hover_win {
+                unsafe {
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: wt }, &b_dim);
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: wb, right: w, bottom: h }, &b_dim);
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: wt, right: wl, bottom: wb }, &b_dim);
+                    rt.FillRectangle(&D2D_RECT_F { left: wr, top: wt, right: w, bottom: wb }, &b_dim);
+                    rt.DrawRectangle(&D2D_RECT_F { left: wl, top: wt, right: wr, bottom: wb }, &b_accent, 2.2, None);
+                }
+                let win_lbl = format!(
+                    "Окно: {} × {}  (клик — выбрать)",
+                    (wr - wl).round() as i32,
+                    (wb - wt).round() as i32
+                );
+                let bx = wl.clamp(8.0, (w - 236.0).max(8.0));
+                let by = if wt >= 34.0 { wt - 30.0 } else { (wt + 8.0).min(h - 32.0) };
+                let br = D2D_RECT_F { left: bx, top: by, right: bx + 228.0, bottom: by + 24.0 };
+                unsafe {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 6.0, radiusY: 6.0 }, &b_bar);
+                    rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 6.0, radiusY: 6.0 }, &b_accent, 1.0, None);
+                }
+                self.draw_str(&rt, &win_lbl, br, &b_text);
+            } else {
+                unsafe {
+                    rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_dim);
+                }
             }
             let hint = if self.mode == OverlayMode::Record {
-                "Выделите область экрана для записи GIF / MP4 (Esc — отмена)"
+                "Кликните по окну или выделите область для записи GIF / MP4 (Esc — отмена)"
             } else {
-                "Выделите область — рисовать, ставить метки и блюрить можно сразу поверх! (Enter — весь экран, Esc — отмена)"
+                "Клик по окну или выделите область • C — пипетка #HEX (Shift+C — RGB) • Enter — весь экран • Esc — отмена"
             };
-            let hr = D2D_RECT_F { left: (w - 720.0) * 0.5, top: 28.0, right: (w + 720.0) * 0.5, bottom: 64.0 };
+            let hr = D2D_RECT_F { left: (w - 780.0) * 0.5, top: 24.0, right: (w + 780.0) * 0.5, bottom: 58.0 };
             unsafe {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hr, radiusX: 10.0, radiusY: 10.0 }, &b_bar);
             }
             self.draw_str(&rt, hint, hr, &b_text);
+            self.draw_pixel_loupe(&rt, &base_rt, &bmp, &b_bar, &b_accent, &b_text, &b_border);
         }
 
         if unsafe { rt.EndDraw(None, None) }.is_err() {
@@ -742,28 +986,41 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             if vk == VK_ESCAPE.0 {
                 let _ = DestroyWindow(hwnd);
+            } else if !ctrl && vk == VK_C.0 && (!st.has_sel || st.dragging_sel) {
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let px = (st.cursor_pos.0.round() as i32).clamp(0, st.img.width.saturating_sub(1) as i32) as u32;
+                let py = (st.cursor_pos.1.round() as i32).clamp(0, st.img.height.saturating_sub(1) as i32) as u32;
+                let (r, g, b) = st.img.pixel_rgb(px, py);
+                let val = if shift { format_css_rgb(r, g, b) } else { format_hex_rgb(r, g, b) };
+                let _ = DestroyWindow(hwnd);
+                copy_text_to_clipboard(&val);
+                notify_shell_toast("Пипетка Rust Shot", &format!("Цвет скопирован: {}", val));
+            } else if !ctrl && vk == VK_G.0 && st.has_sel {
+                st.frame_preset = st.frame_preset.next();
+                let _ = InvalidateRect(hwnd, None, false);
             } else if ctrl && vk == VK_Z.0 && st.has_sel {
                 st.undo();
                 let _ = InvalidateRect(hwnd, None, false);
             } else if ctrl && vk == VK_C.0 && st.has_sel {
-                let flat = st.flattened_selection();
+                let (out, has_alpha) = st.exported_selection();
                 let _ = DestroyWindow(hwnd);
-                let _ = flat.copy_to_clipboard();
+                let _ = out.copy_to_clipboard_with_alpha(has_alpha);
             } else if ctrl && vk == VK_S.0 && st.has_sel {
-                let flat = st.flattened_selection();
+                let (out, _) = st.exported_selection();
                 let _ = DestroyWindow(hwnd);
                 let path = next_shot_path("shot", "png");
-                let _ = flat.save_png(&path);
+                let _ = out.save_png(&path);
             } else if vk == VK_RETURN.0 {
                 if st.has_sel {
-                    let flat = st.flattened_selection();
+                    let (out, has_alpha) = st.exported_selection();
                     let _ = DestroyWindow(hwnd);
-                    let _ = flat.copy_to_clipboard();
+                    let _ = out.copy_to_clipboard_with_alpha(has_alpha);
                 } else {
                     let img = st.img.clone();
                     let main = st.main_hwnd;
+                    let fp = st.frame_preset;
                     let _ = DestroyWindow(hwnd);
-                    open_shot_editor_with_layers(img, Vec::new(), 1, main);
+                    open_shot_editor_with_layers_and_frame(img, Vec::new(), 1, fp, main);
                 }
             } else if (vk == VK_DELETE.0 || vk == VK_BACK.0) && st.has_sel {
                 if let Some(sel) = st.selected_layer.take() {
@@ -836,6 +1093,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let _ = InvalidateRect(hwnd, None, false);
                             return LRESULT(0);
                         }
+                        OvAction::CycleFrame => {
+                            st.frame_preset = st.frame_preset.next();
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
                         OvAction::Undo => {
                             st.undo();
                             let _ = InvalidateRect(hwnd, None, false);
@@ -846,36 +1108,38 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let raw = st.cropped_raw();
                             let layers = st.layers.clone();
                             let ns = st.next_step;
+                            let fp = st.frame_preset;
                             let _ = DestroyWindow(hwnd);
-                            open_shot_editor_with_layers(raw, layers, ns, main);
+                            open_shot_editor_with_layers_and_frame(raw, layers, ns, fp, main);
                             return LRESULT(0);
                         }
                         OvAction::Copy => {
-                            let flat = st.flattened_selection();
+                            let (out, has_alpha) = st.exported_selection();
                             let _ = DestroyWindow(hwnd);
-                            let _ = flat.copy_to_clipboard();
+                            let _ = out.copy_to_clipboard_with_alpha(has_alpha);
                             return LRESULT(0);
                         }
                         OvAction::Save => {
-                            let flat = st.flattened_selection();
+                            let (out, _) = st.exported_selection();
                             let _ = DestroyWindow(hwnd);
                             let path = next_shot_path("shot", "png");
-                            let _ = flat.save_png(&path);
+                            let _ = out.save_png(&path);
                             return LRESULT(0);
                         }
                         OvAction::Pin => {
-                            let flat = st.flattened_selection();
+                            let (out, _) = st.exported_selection();
                             let srect = st.screen_sel_rect();
                             let _ = DestroyWindow(hwnd);
-                            open_pinned_screenshot(flat, srect.left, srect.top);
+                            open_pinned_screenshot(out, srect.left, srect.top);
                             return LRESULT(0);
                         }
                         OvAction::Scroll => {
                             let main = st.main_hwnd;
                             let srect = st.screen_sel_rect();
+                            let fp = st.frame_preset;
                             let _ = DestroyWindow(hwnd);
                             if let Some(long_img) = capture_scrolling_region(srect) {
-                                open_shot_editor_with_layers(long_img, Vec::new(), 1, main);
+                                open_shot_editor_with_layers_and_frame(long_img, Vec::new(), 1, fp, main);
                             }
                             return LRESULT(0);
                         }
@@ -972,6 +1236,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            st.cursor_pos = (x, y);
             if st.dragging_sel {
                 st.sel_end = (x, y);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1004,6 +1269,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     st.hover_hit = hi;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            } else {
+                st.update_hover_win();
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1013,13 +1281,18 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let (l, t, r, b) = st.sel_rect();
                 if (r - l) > 10.0 && (b - t) > 10.0 {
                     st.has_sel = true;
-                    if st.mode == OverlayMode::Record {
-                        let srect = st.screen_sel_rect();
-                        let main = st.main_hwnd;
-                        let _ = DestroyWindow(hwnd);
-                        start_screen_recording(srect, main);
-                        return LRESULT(0);
-                    }
+                } else if let Some((wl, wt, wr, wb)) = st.hover_win {
+                    // Single click without drag -> snap immediately to the highlighted window under cursor!
+                    st.sel_start = (wl, wt);
+                    st.sel_end = (wr, wb);
+                    st.has_sel = true;
+                }
+                if st.has_sel && st.mode == OverlayMode::Record {
+                    let srect = st.screen_sel_rect();
+                    let main = st.main_hwnd;
+                    let _ = DestroyWindow(hwnd);
+                    start_screen_recording(srect, main);
+                    return LRESULT(0);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             } else if st.drawing {

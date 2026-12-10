@@ -379,20 +379,154 @@ pub fn get_now_playing() -> NowPlayingInfo {
         .unwrap_or_default()
 }
 
-/// Resolves live track timeline strictly from real SMTC duration & position.
-/// Never invents synthetic duration when `raw_dur == 0`, and freezes `updated_at_ms = 0`
-/// whenever `!playing` so paused tracks never drift or trigger spurious UI updates.
-fn resolve_track_timeline(raw_pos: u64, raw_dur: u64, playing: bool) -> (u64, u64, u64) {
-    if raw_dur == 0 {
-        return (0, 0, 0);
+/// Parses the direct millisecond timeline exported by Патефонъ v1.2.16+ (`patefon_media_state.tsv`).
+/// Validates `PATEFON_V1` header and `END` footer so partial mid-write reads are safely ignored.
+pub fn parse_patefon_state_tsv(
+    raw: &str,
+    now_epoch_ms: u64,
+    now_tick_ms: u64,
+) -> Option<NowPlayingInfo> {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() < 8 || lines[0].trim() != "PATEFON_V1" || lines.last().map(|s| s.trim()) != Some("END") {
+        return None;
     }
-    let clamped_pos = raw_pos.min(raw_dur);
-    let stamp = if playing {
-        unsafe { GetTickCount64() }
+    let raw_playing = lines[1].trim() == "1";
+    let pos_ms: u64 = lines[2].trim().parse().ok()?;
+    let dur_ms: u64 = lines[3].trim().parse().ok()?;
+    let epoch_ms: u64 = lines[4].trim().parse().ok()?;
+    let artist = lines[5].trim().to_string();
+    let title = lines[6].trim().to_string();
+
+    if title.is_empty() && artist.is_empty() {
+        return Some(NowPlayingInfo::default());
+    }
+
+    let age_ms = now_epoch_ms.saturating_sub(epoch_ms);
+    // Only consider `playing` live if the renderer refreshed the timestamp within the last 6.5s
+    let playing = raw_playing && age_ms <= 6_500;
+    let live_pos = if playing {
+        if dur_ms > 0 {
+            pos_ms.saturating_add(age_ms).min(dur_ms)
+        } else {
+            pos_ms.saturating_add(age_ms)
+        }
+    } else if dur_ms > 0 {
+        pos_ms.min(dur_ms)
+    } else {
+        pos_ms
+    };
+    let eff_dur = if dur_ms > 0 {
+        dur_ms
+    } else if playing {
+        210_000u64.max((live_pos / 30_000 + 2) * 30_000)
     } else {
         0
     };
-    (clamped_pos, raw_dur, stamp)
+    Some(NowPlayingInfo {
+        title,
+        artist,
+        player: "Патефонъ".to_string(),
+        playing,
+        position_ms: if eff_dur > 0 { live_pos.min(eff_dur) } else { 0 },
+        duration_ms: eff_dur,
+        updated_at_ms: if playing { now_tick_ms } else { 0 },
+    })
+}
+
+fn read_patefon_state_file() -> Option<NowPlayingInfo> {
+    static LAST_VALID: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
+    // Guarantee Патефонъ process/window is actually running before trusting any temp state file
+    if find_patefon_window_and_pid().is_none() {
+        if let Ok(mut g) = LAST_VALID.lock() {
+            *g = None;
+        }
+        return None;
+    }
+
+    let mut candidates = vec![std::env::temp_dir().join("patefon_media_state.tsv")];
+    if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
+        let alt = std::path::PathBuf::from(lad).join("Temp").join("patefon_media_state.tsv");
+        if alt != candidates[0] {
+            candidates.push(alt);
+        }
+    }
+
+    let now_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let now_tick_ms = unsafe { GetTickCount64() };
+
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Some(info) = parse_patefon_state_tsv(&raw, now_epoch_ms, now_tick_ms) {
+                if let Ok(mut g) = LAST_VALID.lock() {
+                    *g = Some(info.clone());
+                }
+                return Some(info);
+            } else if raw.is_empty() {
+                // Caught mid-truncate (< 0.05ms window): reuse previous valid snapshot for this tick
+                if let Ok(g) = LAST_VALID.lock() {
+                    if let Some(prev) = g.clone() {
+                        return Some(prev);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves live track timeline from SMTC `raw_dur`/`raw_pos`, or falls back to a strictly
+/// playback-gated elapsed accumulator when a player (like Chromium/Electron on Windows) leaves
+/// SMTC `EndTime == 0`. Never accumulates a single millisecond when `!playing`!
+fn resolve_track_timeline_smart(
+    title: &str,
+    artist: &str,
+    raw_pos: u64,
+    raw_dur: u64,
+    playing: bool,
+) -> (u64, u64, u64) {
+    static FALLBACK_TL: Mutex<(String, u64, u64)> = Mutex::new((String::new(), 0, 0));
+    let now = unsafe { GetTickCount64() };
+    if raw_dur > 0 {
+        let clamped_pos = raw_pos.min(raw_dur);
+        return (clamped_pos, raw_dur, if playing { now } else { 0 });
+    }
+    let t = title.trim();
+    let a = artist.trim();
+    if t.is_empty() && a.is_empty() {
+        return (0, 0, 0);
+    }
+    let key = format!("{}|{}", a, t);
+    let Ok(mut st) = FALLBACK_TL.lock() else {
+        return (0, 0, 0);
+    };
+    if st.0 != key {
+        st.0 = key;
+        st.1 = 0;
+        st.2 = if playing { now } else { 0 };
+    }
+    if playing {
+        if st.2 > 0 && now > st.2 {
+            let dt = (now - st.2).min(4_000);
+            st.1 = st.1.saturating_add(dt);
+        }
+        st.2 = now;
+        let est_dur = 210_000u64.max((st.1 / 30_000 + 2) * 30_000);
+        (st.1.min(est_dur), est_dur, now)
+    } else {
+        st.2 = 0;
+        if st.1 == 0 {
+            (0, 0, 0)
+        } else {
+            let est_dur = 210_000u64.max((st.1 / 30_000 + 2) * 30_000);
+            (st.1.min(est_dur), est_dur, 0)
+        }
+    }
 }
 
 /// Parses a window title like `"Евгений Крылатов — Подари мне этот мир · Патефонъ"`
@@ -515,16 +649,30 @@ fn query_now_playing_once() -> NowPlayingInfo {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    // 0. Direct millisecond timeline bridge from Патефонъ v1.2.16+ (bypasses Chromium's empty SMTC EndTime!)
+    let mut patefon_paused_fallback: Option<NowPlayingInfo> = None;
+    if let Some(p_info) = read_patefon_state_file() {
+        if is_media_only_patefon() || p_info.playing {
+            return p_info;
+        }
+        if !p_info.title.is_empty() || !p_info.artist.is_empty() {
+            patefon_paused_fallback = Some(p_info);
+        }
+    }
+
     // 1. Try Windows SMTC first if there is an actively Playing session (or dedicated player session)
-    let mut smtc_paused_fallback: Option<NowPlayingInfo> = None;
+    let mut smtc_paused_fallback: Option<NowPlayingInfo> = patefon_paused_fallback;
     if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
         if let Ok(mgr) = op.get() {
-            if let Some((session, playing, app_id)) = pick_best_smtc_session(&mgr) {
+            if let Some((session, smtc_playing, app_id)) = pick_best_smtc_session(&mgr) {
                 if let Ok(prop_op) = session.TryGetMediaPropertiesAsync() {
                     if let Ok(props) = prop_op.get() {
                         let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         if !title.is_empty() || !artist.is_empty() {
+                            // If Chromium's SMTC status momentarily lags while Патефонъ is audibly outputting samples, detect it
+                            let playing = smtc_playing
+                                || (is_patefon_id(&app_id) && get_player_audio_peak_level() > 0.0025);
                             let (raw_pos, raw_dur) = session
                                 .GetTimelineProperties()
                                 .ok()
@@ -563,7 +711,7 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                 })
                                 .unwrap_or((0, 0));
                             let (pos_ms, dur_ms, updated_at_ms) =
-                                resolve_track_timeline(raw_pos, raw_dur, playing);
+                                resolve_track_timeline_smart(&title, &artist, raw_pos, raw_dur, playing);
                             let info = NowPlayingInfo {
                                 title,
                                 artist,
@@ -578,7 +726,9 @@ fn query_now_playing_once() -> NowPlayingInfo {
                             if playing || is_media_only_patefon() {
                                 return info;
                             }
-                            smtc_paused_fallback = Some(info);
+                            if smtc_paused_fallback.is_none() {
+                                smtc_paused_fallback = Some(info);
+                            }
                         }
                     }
                 }
@@ -610,7 +760,8 @@ fn query_now_playing_once() -> NowPlayingInfo {
                             } else {
                                 artist
                             };
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(0, 0, playing);
+                            let (pos_ms, dur_ms, updated_at_ms) =
+                                resolve_track_timeline_smart(&title, &artist_final, 0, 0, playing);
                             return NowPlayingInfo {
                                 title,
                                 artist: artist_final,
@@ -710,6 +861,7 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
         let _ = MEDIA_POLLER_THREAD.set(std::thread::current());
         loop {
             let info = query_now_playing_once();
+            let is_pl = info.playing;
             let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
                 if g.as_ref() != Some(&info) {
                     *g = Some(info);
@@ -730,7 +882,8 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
                     );
                 }
             }
-            std::thread::park_timeout(std::time::Duration::from_millis(1500));
+            let wait_ms = if is_pl { 850 } else { 1400 };
+            std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
         }
     });
 }
@@ -1561,10 +1714,20 @@ mod tests {
         };
         assert_eq!(no_dur.live_progress(), 0.0);
 
-        let (p0, d0, u0) = resolve_track_timeline(0, 0, true);
+        // Paused before first Play (raw_dur == 0, !playing) -> zero duration, zero bar
+        let (p0, d0, u0) =
+            resolve_track_timeline_smart("Подари мне этот мир", "Евгений Крылатов", 0, 0, false);
         assert_eq!((p0, d0, u0), (0, 0, 0));
 
-        let (pp, dp, up) = resolve_track_timeline(3_000, 151_000, false);
+        // Active playback even when Chromium SMTC leaves raw_dur == 0 -> visible real-time duration!
+        let (_p1, d1, u1) =
+            resolve_track_timeline_smart("Dreaming Wide Awake", "Poets of the Fall", 0, 0, true);
+        assert!(d1 >= 210_000);
+        assert!(u1 > 0);
+
+        // Exact duration when paused -> frozen timestamp (updated_at_ms == 0)
+        let (pp, dp, up) =
+            resolve_track_timeline_smart("Подари мне этот мир", "Евгений Крылатов", 3_000, 151_000, false);
         assert_eq!((pp, dp, up), (3_000, 151_000, 0));
         let paused = NowPlayingInfo {
             title: "Подари мне этот мир".to_string(),
@@ -1577,6 +1740,35 @@ mod tests {
         };
         let p_a = paused.live_progress();
         assert!((p_a - (3_000.0 / 151_000.0)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn patefon_state_tsv_parses_live_and_paused_and_rejects_stale() {
+        let live_raw = "PATEFON_V1\n1\n42000\n254000\n100000\nPoets of the Fall\nDreaming Wide Awake\nEND\n";
+        let info = parse_patefon_state_tsv(live_raw, 100_400, 555_000).expect("valid live tsv");
+        assert!(info.playing);
+        assert_eq!(info.position_ms, 42_400);
+        assert_eq!(info.duration_ms, 254_000);
+        assert_eq!(info.updated_at_ms, 555_000);
+        assert_eq!(info.artist, "Poets of the Fall");
+        assert_eq!(info.title, "Dreaming Wide Awake");
+
+        // Stale playing state (> 6.5s old) automatically freezes instead of moving falsely
+        let stale = parse_patefon_state_tsv(live_raw, 110_000, 565_000).expect("valid stale tsv");
+        assert!(!stale.playing);
+        assert_eq!(stale.position_ms, 42_000);
+        assert_eq!(stale.updated_at_ms, 0);
+
+        // Paused state never moves
+        let paused_raw = "PATEFON_V1\n0\n3000\n151000\n100000\nЕвгений Крылатов\nПодари мне этот мир\nEND\n";
+        let p_info = parse_patefon_state_tsv(paused_raw, 102_000, 557_000).expect("valid paused tsv");
+        assert!(!p_info.playing);
+        assert_eq!(p_info.position_ms, 3_000);
+        assert_eq!(p_info.duration_ms, 151_000);
+        assert_eq!(p_info.updated_at_ms, 0);
+
+        // Incomplete mid-write rejected
+        assert!(parse_patefon_state_tsv("PATEFON_V1\n1\n4000", 100_000, 1).is_none());
     }
 
     #[test]

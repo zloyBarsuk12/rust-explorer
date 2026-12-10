@@ -337,6 +337,8 @@ pub struct TaskbarState {
     b_badge_white: Option<ID2D1SolidColorBrush>,
     b_badge_on_accent: Option<ID2D1SolidColorBrush>,
     b_badge_ring: Option<ID2D1SolidColorBrush>,
+    b_media_prog: Option<ID2D1SolidColorBrush>,
+    b_media_rail: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     groups: Vec<TaskGroup>,
     tray_icons: Vec<TrayIconEntry>,
@@ -760,6 +762,8 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_badge_white: None,
         b_badge_on_accent: None,
         b_badge_ring: None,
+        b_media_prog: None,
+        b_media_rail: None,
         settings: settings.clone(),
         groups: Vec::new(),
         tray_icons: Vec::new(),
@@ -1390,6 +1394,12 @@ impl TaskbarState {
                 D2D1_COLOR_F { r: 0.05, g: 0.07, b: 0.12, a: 0.88 }
             };
             self.b_badge_ring = Some(mk(ring_col)?);
+            let mut mprog = p.accent;
+            mprog.a = if self.settings.theme.is_light() { 0.24 } else { 0.34 };
+            self.b_media_prog = Some(mk(mprog)?);
+            let mut mrail = p.border;
+            mrail.a = if self.settings.theme.is_light() { 0.24 } else { 0.30 };
+            self.b_media_rail = Some(mk(mrail)?);
             self.loaded_theme = Some(self.settings.theme);
         }
         Ok(())
@@ -1418,6 +1428,8 @@ impl TaskbarState {
         let b_muted = self.b_muted.as_ref().unwrap().clone();
         let b_soft = self.b_soft.as_ref().unwrap().clone();
         let b_hover = self.b_hover.as_ref().unwrap().clone();
+        let b_media_prog = self.b_media_prog.as_ref().unwrap().clone();
+        let b_media_rail = self.b_media_rail.as_ref().unwrap().clone();
         let b_accent = self.b_accent.as_ref().unwrap().clone();
         let b_ffront = self.b_ffront.as_ref().unwrap().clone();
         let b_fback = self.b_fback.as_ref().unwrap().clone();
@@ -2079,42 +2091,74 @@ impl TaskbarState {
                 let ctrl_left = if use_expanded {
                     let info_r = D2D_RECT_F { left: med_r.left, top: med_r.top, right: med_r.right - compact_w, bottom: med_r.bottom };
                     let info_hit_i = self.hits.len();
-                    // Translucent progress-bar fill behind vinyl + song title & artist
+                    // Translucent progress-bar fill + bottom track rail behind vinyl, song title & artist
                     let prog = self.now_playing.live_progress();
-                    if prog > 0.003 {
-                        let pw = (info_r.right - info_r.left) * prog;
-                        let pr = D2D_RECT_F {
-                            left: info_r.left,
-                            top: info_r.top,
-                            right: (info_r.left + pw).min(info_r.right),
-                            bottom: info_r.bottom,
-                        };
+                    let show_rail = self.audio_playing
+                        || (self.now_playing.duration_ms > 0 && self.now_playing.position_ms > 800);
+                    if show_rail {
+                        let rail_l = info_r.left + 4.0;
+                        let rail_r = (info_r.right - 4.0).max(rail_l + 4.0);
                         unsafe {
-                            target.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect: pr, radiusX: 7.0, radiusY: 7.0 },
-                                &b_soft,
-                            );
-                            // Crisp leading edge + glowing bottom progress ribbon
-                            target.DrawLine(
-                                D2D_POINT_2F { x: pr.right, y: info_r.top + 3.0 },
-                                D2D_POINT_2F { x: pr.right, y: info_r.bottom - 3.0 },
-                                &b_accent,
-                                1.2,
-                                None,
-                            );
                             target.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
                                     rect: D2D_RECT_F {
-                                        left: info_r.left + 3.0,
-                                        top: info_r.bottom - 2.4,
-                                        right: pr.right.max(info_r.left + 5.0),
-                                        bottom: info_r.bottom - 0.4,
+                                        left: rail_l,
+                                        top: info_r.bottom - 3.2,
+                                        right: rail_r,
+                                        bottom: info_r.bottom - 0.6,
                                     },
-                                    radiusX: 1.0,
-                                    radiusY: 1.0,
+                                    radiusX: 1.3,
+                                    radiusY: 1.3,
                                 },
-                                &b_accent,
+                                &b_media_rail,
                             );
+                        }
+                        if prog > 0.002 {
+                            let iw = (info_r.right - info_r.left).max(1.0);
+                            let pw = (iw * prog).max(if self.audio_playing { 3.0 } else { 1.5 });
+                            let pr_right = (info_r.left + pw).min(info_r.right);
+                            unsafe {
+                                target.PushAxisAlignedClip(&info_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: info_r.left - 6.0,
+                                            top: info_r.top,
+                                            right: pr_right,
+                                            bottom: info_r.bottom,
+                                        },
+                                        radiusX: 7.0,
+                                        radiusY: 7.0,
+                                    },
+                                    if self.audio_playing { &b_media_prog } else { &b_soft },
+                                );
+                                if self.audio_playing {
+                                    target.DrawLine(
+                                        D2D_POINT_2F { x: pr_right, y: info_r.top + 2.5 },
+                                        D2D_POINT_2F { x: pr_right, y: info_r.bottom - 2.5 },
+                                        &b_accent,
+                                        1.5,
+                                        None,
+                                    );
+                                }
+                                target.PopAxisAlignedClip();
+
+                                let bar_r = (rail_l + (rail_r - rail_l) * prog)
+                                    .clamp(rail_l + 2.5, rail_r);
+                                target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: rail_l,
+                                            top: info_r.bottom - 3.2,
+                                            right: bar_r,
+                                            bottom: info_r.bottom - 0.6,
+                                        },
+                                        radiusX: 1.3,
+                                        radiusY: 1.3,
+                                    },
+                                    if self.audio_playing { &b_accent } else { &b_muted },
+                                );
+                            }
                         }
                     }
                     if self.hover_hit == Some(info_hit_i) {

@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
@@ -11,11 +14,14 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, GetHGlobalFromStream,
+};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGC_DEFAULT,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -23,11 +29,87 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic,
+    IsWindowVisible, SetCursorPos, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 const CF_DIB: u32 = 8;
+
+/// Decorative presentation frames & drop-shadow presets ported from Шот v1.2.0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FramePreset {
+    #[default]
+    None,
+    Shadow,
+    Ocean,
+    Mint,
+    Sunset,
+    Graphite,
+}
+
+impl FramePreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Shadow,
+            Self::Shadow => Self::Ocean,
+            Self::Ocean => Self::Mint,
+            Self::Mint => Self::Sunset,
+            Self::Sunset => Self::Graphite,
+            Self::Graphite => Self::None,
+        }
+    }
+
+    pub fn short_btn(self) -> &'static str {
+        match self {
+            Self::None => "▣ Фон",
+            Self::Shadow => "▣ Тень",
+            Self::Ocean => "▣ Океан",
+            Self::Mint => "▣ Мята",
+            Self::Sunset => "▣ Закат",
+            Self::Graphite => "▣ Графит",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Без рамки",
+            Self::Shadow => "Мягкая тень (PNG с прозрачностью)",
+            Self::Ocean => "Градиент Океан + тень",
+            Self::Mint => "Градиент Мята + тень",
+            Self::Sunset => "Градиент Закат + тень",
+            Self::Graphite => "Студийный Графит + тень",
+        }
+    }
+
+    fn gradient_stops(self) -> Option<((f32, f32, f32), (f32, f32, f32))> {
+        match self {
+            Self::None | Self::Shadow => None,
+            Self::Ocean => Some(((24.0, 158.0, 224.0), (18.0, 46.0, 118.0))),
+            Self::Mint => Some(((16.0, 148.0, 132.0), (56.0, 224.0, 148.0))),
+            Self::Sunset => Some(((246.0, 82.0, 98.0), (252.0, 156.0, 76.0))),
+            Self::Graphite => Some(((30.0, 34.0, 44.0), (58.0, 66.0, 84.0))),
+        }
+    }
+}
+
+#[inline]
+fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let out_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let in_d = qx.max(qy).min(0.0);
+    out_d + in_d - r
+}
+
+pub fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("#{:02X}{:02X}{:02X}", r, g, b)
+}
+
+pub fn format_css_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("rgb({}, {}, {})", r, g, b)
+}
 
 #[derive(Clone)]
 pub struct CapturedImage {
@@ -105,8 +187,205 @@ impl CapturedImage {
         }
     }
 
-    /// Copies the image to the Windows Clipboard (`CF_DIB`) so Ctrl+V works in every app.
+    /// Samples `(R, G, B)` at `(x, y)`, clamping safely to image bounds.
+    pub fn pixel_rgb(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        if self.width == 0 || self.height == 0 || self.bgra.len() < 4 {
+            return (0, 0, 0);
+        }
+        let cx = x.min(self.width - 1) as usize;
+        let cy = y.min(self.height - 1) as usize;
+        let off = (cy * self.width as usize + cx) * 4;
+        if off + 2 < self.bgra.len() {
+            (self.bgra[off + 2], self.bgra[off + 1], self.bgra[off])
+        } else {
+            (0, 0, 0)
+        }
+    }
+
+    /// Renders a decorative card frame (rounded corners + analytical Gaussian drop shadow +
+    /// transparent or gradient backdrop). Returns `(framed_image, has_transparent_alpha)`.
+    pub fn apply_frame_preset(&self, preset: FramePreset) -> (Self, bool) {
+        if preset == FramePreset::None || self.width == 0 || self.height == 0 {
+            return (self.clone(), false);
+        }
+        let short_side = self.width.min(self.height);
+        let pad = (short_side / 9).clamp(26, 48);
+        let pad_x = pad;
+        let pad_top = pad.saturating_sub(4);
+        let pad_bot = pad + 6;
+        let out_w = self.width + pad_x * 2;
+        let out_h = self.height + pad_top + pad_bot;
+        let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+
+        let iw = self.width as f32;
+        let ih = self.height as f32;
+        let hx = iw * 0.5;
+        let hy = ih * 0.5;
+        let cx = pad_x as f32 + hx;
+        let cy = pad_top as f32 + hy;
+        let radius = 10.0f32.min(short_side as f32 * 0.22).max(2.0);
+        let r_guard = radius.ceil() as u32 + 2;
+
+        let stops = preset.gradient_stops();
+        let has_alpha = stops.is_none();
+        let inv_diag = 1.0 / ((out_w as f32 + out_h as f32).max(1.0));
+        let inv_2sigma2 = 1.0 / (2.0 * 13.5 * 13.5);
+
+        let fast_x0 = pad_x + r_guard;
+        let fast_x1 = (pad_x + self.width).saturating_sub(r_guard);
+        let fast_y0 = pad_top + r_guard;
+        let fast_y1 = (pad_top + self.height).saturating_sub(r_guard);
+
+        for y in 0..out_h {
+            let py = y as f32 + 0.5;
+            let row_off = (y * out_w * 4) as usize;
+            let in_fast_y = fast_x1 > fast_x0 && y >= fast_y0 && y < fast_y1;
+
+            let mut x = 0u32;
+            while x < out_w {
+                if in_fast_y && x == fast_x0 {
+                    // Fast memcpy across flat interior row!
+                    let span = (fast_x1 - fast_x0) as usize * 4;
+                    let sy = (y - pad_top) as usize;
+                    let sx = (fast_x0 - pad_x) as usize;
+                    let s_off = (sy * self.width as usize + sx) * 4;
+                    let d_off = row_off + (fast_x0 as usize * 4);
+                    out[d_off..d_off + span].copy_from_slice(&self.bgra[s_off..s_off + span]);
+                    x = fast_x1;
+                    continue;
+                }
+
+                let px = x as f32 + 0.5;
+                let d_card = sd_round_rect(px, py, cx, cy, hx, hy, radius);
+                let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
+
+                // Background + soft downward drop shadow (offset +6px Y)
+                let (mut bg_r, mut bg_g, mut bg_b, mut bg_a) = if let Some((c0, c1)) = stops {
+                    let t = ((px + py) * inv_diag).clamp(0.0, 1.0);
+                    let r = c0.0 + (c1.0 - c0.0) * t;
+                    let g = c0.1 + (c1.1 - c0.1) * t;
+                    let b = c0.2 + (c1.2 - c0.2) * t;
+                    (r, g, b, 1.0f32)
+                } else {
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                };
+
+                if card_cov < 1.0 {
+                    let d_sh = sd_round_rect(px, py - 6.0, cx, cy, hx, hy, radius + 2.0).max(0.0);
+                    let raw_sh = (0.44 * (-d_sh * d_sh * inv_2sigma2).exp()).clamp(0.0, 0.44);
+                    // Smoothly zero out sub-1% tail before canvas edge so outer PNG border stays 100% transparent
+                    let sh_a = if raw_sh < 0.008 { 0.0 } else { raw_sh };
+                    if has_alpha {
+                        bg_a = sh_a;
+                    } else {
+                        let keep = 1.0 - sh_a;
+                        bg_r *= keep;
+                        bg_g *= keep;
+                        bg_b *= keep;
+                    }
+                }
+
+                let d_off = row_off + (x as usize * 4);
+                if card_cov <= 0.0 {
+                    out[d_off] = bg_b.round().clamp(0.0, 255.0) as u8;
+                    out[d_off + 1] = bg_g.round().clamp(0.0, 255.0) as u8;
+                    out[d_off + 2] = bg_r.round().clamp(0.0, 255.0) as u8;
+                    out[d_off + 3] = (bg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                } else {
+                    let sx = (x as i32 - pad_x as i32).clamp(0, self.width as i32 - 1) as u32;
+                    let sy = (y as i32 - pad_top as i32).clamp(0, self.height as i32 - 1) as u32;
+                    let s_off = ((sy * self.width + sx) * 4) as usize;
+                    let mut sr = self.bgra[s_off + 2] as f32;
+                    let mut sg = self.bgra[s_off + 1] as f32;
+                    let mut sb = self.bgra[s_off] as f32;
+
+                    // Subtle 1px inner glass rim highlight around rounded card edge
+                    let rim = (1.0 - (d_card + 0.8).abs()).clamp(0.0, 1.0) * 0.16;
+                    if rim > 0.0 {
+                        sr = sr + (255.0 - sr) * rim;
+                        sg = sg + (255.0 - sg) * rim;
+                        sb = sb + (255.0 - sb) * rim;
+                    }
+
+                    if card_cov >= 0.999 {
+                        out[d_off] = sb.round() as u8;
+                        out[d_off + 1] = sg.round() as u8;
+                        out[d_off + 2] = sr.round() as u8;
+                        out[d_off + 3] = 255;
+                    } else if has_alpha {
+                        let out_a = card_cov + bg_a * (1.0 - card_cov);
+                        if out_a > 0.001 {
+                            let inv_a = 1.0 / out_a;
+                            out[d_off] = ((sb * card_cov) * inv_a).round().clamp(0.0, 255.0) as u8;
+                            out[d_off + 1] = ((sg * card_cov) * inv_a).round().clamp(0.0, 255.0) as u8;
+                            out[d_off + 2] = ((sr * card_cov) * inv_a).round().clamp(0.0, 255.0) as u8;
+                            out[d_off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    } else {
+                        let inv = 1.0 - card_cov;
+                        out[d_off] = (sb * card_cov + bg_b * inv).round().clamp(0.0, 255.0) as u8;
+                        out[d_off + 1] = (sg * card_cov + bg_g * inv).round().clamp(0.0, 255.0) as u8;
+                        out[d_off + 2] = (sr * card_cov + bg_r * inv).round().clamp(0.0, 255.0) as u8;
+                        out[d_off + 3] = 255;
+                    }
+                }
+                x += 1;
+            }
+        }
+
+        (
+            Self {
+                width: out_w,
+                height: out_h,
+                bgra: out,
+            },
+            has_alpha,
+        )
+    }
+
+    /// Encodes a compressed PNG directly into a moveable `HGLOBAL` in memory (zero temp files)
+    /// so we can place native `"PNG"` clipboard data preserving full 8-bit alpha transparency.
+    unsafe fn encode_png_hglobal(&self) -> Option<HGLOBAL> {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), false).ok()?;
+        let ok = (|| -> Result<()> {
+            let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame: Option<IWICBitmapFrameEncode> = None;
+            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
+            frame.Initialize(None)?;
+            frame.SetSize(self.width, self.height)?;
+            let mut fmt = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt)?;
+            frame.WritePixels(self.height, self.width * 4, &self.bgra)?;
+            frame.Commit()?;
+            encoder.Commit()?;
+            stream.Commit(STGC_DEFAULT)?;
+            Ok(())
+        })();
+        let hglobal = GetHGlobalFromStream(&stream).ok();
+        drop(stream);
+        if ok.is_ok() {
+            hglobal
+        } else {
+            if let Some(hg) = hglobal {
+                let _ = GlobalFree(hg);
+            }
+            None
+        }
+    }
+
+    /// Copies the image to the Windows Clipboard in BOTH `"PNG"` (preserving full alpha shadow
+    /// transparency for Telegram, browsers, Discord, Word) AND `CF_DIB` (composited cleanly over
+    /// white when `has_alpha` is true, for Paint and legacy Win32 apps).
     pub fn copy_to_clipboard(&self) -> bool {
+        self.copy_to_clipboard_with_alpha(false)
+    }
+
+    pub fn copy_to_clipboard_with_alpha(&self, has_alpha: bool) -> bool {
         if self.width == 0 || self.height == 0 {
             return false;
         }
@@ -116,6 +395,9 @@ impl CapturedImage {
         let total = hdr_sz + pix_sz;
 
         unsafe {
+            // Encode in-memory PNG BEFORE opening the clipboard so clipboard lock time stays < 1ms
+            let png_hglobal = self.encode_png_hglobal();
+
             let mut opened = false;
             for _ in 0..15 {
                 if OpenClipboard(None).is_ok() {
@@ -125,13 +407,30 @@ impl CapturedImage {
                 std::thread::sleep(Duration::from_millis(15));
             }
             if !opened {
+                if let Some(hg) = png_hglobal {
+                    let _ = GlobalFree(hg);
+                }
                 return false;
             }
             let _ = EmptyClipboard();
-            let ok = (|| -> Option<()> {
+
+            // 1. Place registered "PNG" format first (preferred by Telegram, Chrome, Firefox, Word, Discord)
+            let mut placed_any = false;
+            if let Some(hg) = png_hglobal {
+                let cf_png = RegisterClipboardFormatW(w!("PNG"));
+                if cf_png != 0 && SetClipboardData(cf_png, HANDLE(hg.0)).is_ok() {
+                    placed_any = true;
+                } else {
+                    let _ = GlobalFree(hg);
+                }
+            }
+
+            // 2. Place universal CF_DIB (composited over crisp white when transparent alpha is present)
+            let dib_ok = (|| -> Option<()> {
                 let hmem = GlobalAlloc(GMEM_MOVEABLE, total).ok()?;
                 let ptr = GlobalLock(hmem) as *mut u8;
                 if ptr.is_null() {
+                    let _ = GlobalFree(hmem);
                     return None;
                 }
                 let bih = BITMAPINFOHEADER {
@@ -145,23 +444,38 @@ impl CapturedImage {
                     ..Default::default()
                 };
                 std::ptr::copy_nonoverlapping(&bih as *const _ as *const u8, ptr, hdr_sz);
-                // Flip top-down -> bottom-up for universal CF_DIB compatibility
                 let dst_pix = ptr.add(hdr_sz);
                 for row in 0..self.height as usize {
                     let src_row = (self.height as usize - 1 - row) * stride;
-                    std::ptr::copy_nonoverlapping(
-                        self.bgra.as_ptr().add(src_row),
-                        dst_pix.add(row * stride),
-                        stride,
-                    );
+                    let dst_row = row * stride;
+                    if !has_alpha {
+                        std::ptr::copy_nonoverlapping(
+                            self.bgra.as_ptr().add(src_row),
+                            dst_pix.add(dst_row),
+                            stride,
+                        );
+                    } else {
+                        for col in (0..stride).step_by(4) {
+                            let b = self.bgra[src_row + col] as u32;
+                            let g = self.bgra[src_row + col + 1] as u32;
+                            let r = self.bgra[src_row + col + 2] as u32;
+                            let a = self.bgra[src_row + col + 3] as u32;
+                            let inv = 255 - a;
+                            *dst_pix.add(dst_row + col) = ((b * a + 255 * inv + 127) / 255) as u8;
+                            *dst_pix.add(dst_row + col + 1) = ((g * a + 255 * inv + 127) / 255) as u8;
+                            *dst_pix.add(dst_row + col + 2) = ((r * a + 255 * inv + 127) / 255) as u8;
+                            *dst_pix.add(dst_row + col + 3) = 255;
+                        }
+                    }
                 }
                 let _ = GlobalUnlock(hmem);
                 let _ = SetClipboardData(CF_DIB, HANDLE(hmem.0));
                 Some(())
             })()
             .is_some();
+
             let _ = CloseClipboard();
-            ok
+            placed_any || dib_ok
         }
     }
 
@@ -256,6 +570,77 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
             bgra,
         })
     }
+}
+
+/// Enumerates visible top-level windows in Z-order (front-to-back) using `DWMWA_EXTENDED_FRAME_BOUNDS`
+/// and `DWMWA_CLOAKED` filtering so hovering in the screenshot overlay highlights exact window bounds
+/// and single-clicking selects the hovered window immediately (ported from Шот v1.2.0).
+pub fn collect_visible_window_rects() -> Vec<RECT> {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return TRUE;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TRANSPARENT.0) != 0 && (ex & WS_EX_LAYERED.0) != 0 {
+            return TRUE;
+        }
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return TRUE;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return TRUE;
+        }
+
+        let mut cbuf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cbuf);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "RustShellTaskbarV3Class"
+                    | "RustShotOverlayClass"
+                    | "DummyDWMListenerWindow"
+            ) {
+                return TRUE;
+            }
+        }
+
+        let mut rc = RECT::default();
+        let got_dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(hwnd, &mut rc).is_err() {
+            return TRUE;
+        }
+        if (rc.right - rc.left) >= 32 && (rc.bottom - rc.top) >= 24 {
+            let out = &mut *(lparam.0 as *mut Vec<RECT>);
+            out.push(rc);
+        }
+        TRUE
+    }
+
+    let mut rects = Vec::with_capacity(32);
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut rects as *mut _ as isize));
+    }
+    rects
 }
 
 /// Captures the entire virtual desktop across all monitors. Returns `(virt_x, virt_y, image)`.
@@ -384,4 +769,48 @@ fn find_vertical_overlap(top: &CapturedImage, bot: &CapturedImage) -> u32 {
         }
     }
     best_row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_eyedropper_and_frame_presets_render_cleanly() {
+        let mut bgra = vec![0u8; 64 * 48 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 0xF4; // B = 244
+            px[1] = 0x9D; // G = 157
+            px[2] = 0x2A; // R = 42
+            px[3] = 0xFF;
+        }
+        let img = CapturedImage {
+            width: 64,
+            height: 48,
+            bgra,
+        };
+        let (r, g, b) = img.pixel_rgb(10, 10);
+        assert_eq!((r, g, b), (0x2A, 0x9D, 0xF4));
+        assert_eq!(format_hex_rgb(r, g, b), "#2A9DF4");
+        assert_eq!(format_css_rgb(r, g, b), "rgb(42, 157, 244)");
+
+        // Transparent drop-shadow preset keeps alpha=0 at outer corner and preserves center pixel
+        let (shadow_img, has_alpha) = img.apply_frame_preset(FramePreset::Shadow);
+        assert!(has_alpha);
+        assert!(shadow_img.width > img.width && shadow_img.height > img.height);
+        assert_eq!(shadow_img.bgra[3], 0); // top-left outer corner transparent
+        assert_eq!(
+            shadow_img.pixel_rgb(shadow_img.width / 2, shadow_img.height / 2),
+            (0x2A, 0x9D, 0xF4)
+        );
+
+        // Gradient preset is opaque everywhere
+        let (ocean_img, ocean_alpha) = img.apply_frame_preset(FramePreset::Ocean);
+        assert!(!ocean_alpha);
+        assert_eq!(ocean_img.bgra[3], 255);
+        assert_eq!(
+            ocean_img.pixel_rgb(ocean_img.width / 2, ocean_img.height / 2),
+            (0x2A, 0x9D, 0xF4)
+        );
+    }
 }

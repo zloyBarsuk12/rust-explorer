@@ -162,6 +162,29 @@ pub fn notify_taskbar_button_created(hwnd: HWND) {
     }
 }
 
+pub fn notify_shell_toast(title: &str, body: &str) {
+    if let Ok(mut g) = PENDING_TOAST.lock() {
+        *g = Some(TrayToast {
+            owner_hwnd: 0,
+            pid: std::process::id(),
+            app_name: "Rust Shot".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+        });
+    }
+    let tb = NOTIFY_TB_HWND.load(Ordering::Relaxed);
+    if tb != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(tb as *mut c_void),
+                WM_APP_TRAY_TOAST,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
     if target_hwnd_raw == 0 {
         return;
