@@ -1041,6 +1041,10 @@ impl AppState {
         apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
         update_taskbar_settings(self.taskbar_hwnd, &self.settings);
         set_windows_taskbar_visible(!self.settings.hide_windows_taskbar);
+        crate::sys_controls::set_explorer_watchdog_config(
+            self.settings.explorer_watchdog,
+            self.settings.hide_windows_taskbar,
+        );
         set_punto_auto_enabled(self.settings.punto_auto);
         unsafe {
             ensure_all_hotkeys(hwnd, &self.settings, &mut self.hotkeys, true);
@@ -1200,6 +1204,10 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
         start_telemetry_poller(&st.settings);
+        crate::sys_controls::start_explorer_watchdog(
+            st.settings.explorer_watchdog,
+            st.settings.hide_windows_taskbar,
+        );
         st.start_dir_watcher(start_dir);
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();

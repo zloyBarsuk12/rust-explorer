@@ -98,9 +98,6 @@ static OVERLAY_ICONS: Mutex<Option<HashMap<isize, (isize, u64)>>> = Mutex::new(N
 static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, (isize, u64)>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
-static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
-static EXPLORER_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -126,26 +123,21 @@ pub fn get_overlay_icon_by_pid(pid: u32) -> (isize, u64) {
         .unwrap_or((0, 0))
 }
 
-/// Keeps `TaskbandHWND` attached if `explorer.exe` resets it in hybrid mode.
+/// Keeps `TaskbandHWND` attached ONLY on our own native `Shell_TrayWnd` host.
+/// Never overwrites `TaskbandHWND` on Windows `explorer.exe`'s `Shell_TrayWnd`,
+/// because hijacking it on Windows 11 forces `explorer.exe` + `shcore.dll` into a 100% CPU loop.
 pub fn ensure_taskband_alive() {
-    let recv = TASKBAND_HWND.load(Ordering::Relaxed);
-    if recv == 0 {
+    let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
+    if native_host == 0 {
         return;
     }
     unsafe {
-        let Ok(exp_tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
-            return;
-        };
-        if exp_tray.0.is_null() {
-            return;
-        }
-        let cur = GetPropW(exp_tray, w!("TaskbandHWND")).0 as isize;
-        if cur != recv {
-            if cur != 0 {
-                SAVED_TASKBAND_PROP.store(cur, Ordering::Relaxed);
+        let host = HWND(native_host as *mut c_void);
+        if IsWindow(host).as_bool() {
+            let cur = GetPropW(host, w!("TaskbandHWND")).0 as isize;
+            if cur != native_host {
+                let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
             }
-            EXPLORER_TRAY_HWND.store(exp_tray.0 as isize, Ordering::Relaxed);
-            let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv as *mut c_void));
         }
     }
 }
@@ -354,7 +346,11 @@ pub fn init_tray_host(tb_hwnd: HWND, tp_hwnd: HWND) {
 }
 
 /// Ensures our process receives `ITaskbarList3::SetOverlayIcon` (`WM_USER + 79`)
-/// from apps like Bitrix24, Telegram, Discord, Slack, and Chrome via `TaskbandHWND`.
+/// when Rust Shell owns `Shell_TrayWnd` natively.
+/// In hybrid mode (when `explorer.exe` owns `Shell_TrayWnd` for desktop icons/wallpaper),
+/// we intentionally do NOT hijack `explorer.exe`'s `TaskbandHWND` property because Windows 11's
+/// `explorer.exe` + `shcore.dll` expect synchronous `LRESULT` replies from their own Taskband window
+/// and otherwise spin at 100%+ of a CPU core.
 fn ensure_taskband_overlay_receiver() {
     unsafe {
         let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
@@ -364,59 +360,6 @@ fn ensure_taskband_overlay_receiver() {
                 let _ = ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, None);
             }
             let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
-            broadcast_taskbar_created_now();
-            broadcast_taskbar_button_created_now();
-            return;
-        }
-
-        // Hybrid mode (explorer.exe is still running): attach a lightweight hidden receiver window
-        // to explorer's Shell_TrayWnd `TaskbandHWND` property (restored cleanly on exit!).
-        if TASKBAND_HWND.load(Ordering::Relaxed) != 0 {
-            return;
-        }
-        let Ok(exp_tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
-            return;
-        };
-        if exp_tray.0.is_null() {
-            return;
-        }
-        let Ok(instance) = GetModuleHandleW(None) else {
-            return;
-        };
-        let cls = w!("RustShellTaskbandClass");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(taskband_proc),
-            hInstance: instance.into(),
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-
-        if let Ok(recv) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            cls,
-            w!(""),
-            WS_POPUP,
-            -32000,
-            -32000,
-            1,
-            1,
-            None,
-            None,
-            instance,
-            None,
-        ) {
-            for m in (WM_USER + 50)..=(WM_USER + 90) {
-                let _ = ChangeWindowMessageFilterEx(recv, m, MSGFLT_ALLOW, None);
-            }
-            let orig = GetPropW(exp_tray, w!("TaskbandHWND"));
-            EXPLORER_TRAY_HWND.store(exp_tray.0 as isize, Ordering::Relaxed);
-            SAVED_TASKBAND_PROP.store(orig.0 as isize, Ordering::Relaxed);
-            TASKBAND_HWND.store(recv.0 as isize, Ordering::Relaxed);
-            let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv.0));
-            // Broadcast BOTH TaskbarCreated and TaskbarButtonCreated so CEF/Electron apps
-            // (Bitrix24, Discord, Telegram) re-create ITaskbarList3 and re-send their unread badges!
             broadcast_taskbar_created_now();
             broadcast_taskbar_button_created_now();
         }
@@ -430,31 +373,6 @@ fn broadcast_taskbar_button_created_now() {
             let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
         }
     }
-}
-
-unsafe extern "system" fn taskband_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_TASKBAR_SET_OVERLAY_ICON {
-        handle_set_overlay_icon(wparam.0 as isize, lparam.0);
-        // Also forward to explorer's original TaskbandHWND if present
-        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
-        if orig != 0 && orig != hwnd.0 as isize {
-            let _ = PostMessageW(HWND(orig as *mut c_void), msg, wparam, lparam);
-        }
-        return LRESULT(0);
-    }
-    if msg >= WM_USER {
-        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
-        if orig != 0 && orig != hwnd.0 as isize {
-            let _ = PostMessageW(HWND(orig as *mut c_void), msg, wparam, lparam);
-        }
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn try_create_native_tray_host() {
@@ -566,26 +484,6 @@ fn broadcast_taskbar_created_now() {
 }
 
 pub fn destroy_tray_host() {
-    let exp_tray = EXPLORER_TRAY_HWND.swap(0, Ordering::Relaxed);
-    let saved_prop = SAVED_TASKBAND_PROP.swap(0, Ordering::Relaxed);
-    if exp_tray != 0 {
-        unsafe {
-            let eh = HWND(exp_tray as *mut c_void);
-            if IsWindow(eh).as_bool() {
-                if saved_prop != 0 {
-                    let _ = SetPropW(eh, w!("TaskbandHWND"), HANDLE(saved_prop as *mut c_void));
-                } else {
-                    let _ = RemovePropW(eh, w!("TaskbandHWND"));
-                }
-            }
-        }
-    }
-    let tb_recv = TASKBAND_HWND.swap(0, Ordering::Relaxed);
-    if tb_recv != 0 {
-        unsafe {
-            let _ = DestroyWindow(HWND(tb_recv as *mut c_void));
-        }
-    }
     if let Ok(mut guard) = OVERLAY_ICONS.lock() {
         if let Some(map) = guard.as_mut() {
             for (_, (ic, _)) in map.drain() {

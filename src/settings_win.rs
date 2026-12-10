@@ -66,6 +66,7 @@ enum SwAction {
     RecordHotkey(u8),
     TogglePuntoAuto,
     ToggleSilentShellStart,
+    ToggleExplorerWatchdog,
     ToggleAutoUpdates,
     CheckOrApplyUpdate,
     RelaunchAdmin,
@@ -964,7 +965,28 @@ impl SettingsWinState {
                     self.settings.silent_shell_start,
                     SwAction::ToggleSilentShellStart,
                 );
-                cy += 60.0;
+                cy += 58.0;
+
+                let wd_restarts = crate::sys_controls::explorer_watchdog_restarts();
+                let wd_sub = if wd_restarts > 0 {
+                    format!(
+                        "Скрывает штатный таскбар и лечит зависший explorer.exe (перезапусков: {})",
+                        wd_restarts
+                    )
+                } else {
+                    "Скрывает штатный таскбар и мягко перезапускает зависший explorer.exe без потери значков".to_string()
+                };
+                self.draw_toggle_row(
+                    &target,
+                    cx,
+                    cy,
+                    cw,
+                    "Автоконтроль explorer.exe",
+                    &wd_sub,
+                    self.settings.explorer_watchdog,
+                    SwAction::ToggleExplorerWatchdog,
+                );
+                cy += 58.0;
 
                 self.draw_toggle_row(
                     &target,
@@ -976,7 +998,7 @@ impl SettingsWinState {
                     self.settings.auto_check_updates,
                     SwAction::ToggleAutoUpdates,
                 );
-                cy += 64.0;
+                cy += 60.0;
 
                 let upd_lbl = self.update_label.clone();
                 self.draw_pill_btn(
@@ -1218,6 +1240,7 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     SwAction::TogglePuntoAuto => { st.settings.punto_auto = !st.settings.punto_auto; changed = true; }
                     SwAction::ToggleSilentShellStart => { st.settings.silent_shell_start = !st.settings.silent_shell_start; changed = true; }
+                    SwAction::ToggleExplorerWatchdog => { st.settings.explorer_watchdog = !st.settings.explorer_watchdog; changed = true; }
                     SwAction::ToggleAutoUpdates => { st.settings.auto_check_updates = !st.settings.auto_check_updates; changed = true; }
                     SwAction::CheckOrApplyUpdate => {
                         crate::window::trigger_update_from_settings(st.main_hwnd);

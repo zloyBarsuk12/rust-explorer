@@ -382,9 +382,10 @@ pub struct TaskbarState {
     utf16_buf: Vec<u16>,
 }
 
-/// Ensures Windows' desktop WorkArea bottom edge sits exactly at `target_bottom` (the top of
+/// Ensures Windows' desktop WorkArea bottom edge sits at `target_bottom` (the top of
 /// Rust Taskbar) so maximized, snapped, and newly opened windows never slide underneath it.
-/// Uses non-blocking flag `0` + async `SendNotifyMessageW` so it can NEVER deadlock the UI thread.
+/// Uses non-blocking flag `0` + async `SendNotifyMessageW` so it can NEVER deadlock the UI thread,
+/// and never fights `explorer.exe`'s own AppBar reservation when `cur.bottom` is already reserved.
 unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
     let mut cur = RECT::default();
     let got = SystemParametersInfoW(
@@ -395,6 +396,19 @@ unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
     )
     .is_ok();
     if got && cur.left == 0 && cur.top == 0 && cur.right == sw && cur.bottom == target_bottom {
+        return;
+    }
+    // If Windows explorer.exe already reserved a bottom taskbar work area within ±24px of our bar,
+    // do not fight it with repeated SPI_SETWORKAREA + WM_SETTINGCHANGE broadcasts (which make
+    // Windows 11 explorer.exe + shcore.dll spin at 80%+ CPU re-laying out the desktop).
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+    if got
+        && cur.left == 0
+        && cur.top == 0
+        && cur.right == sw
+        && cur.bottom < sh
+        && (cur.bottom - target_bottom).abs() <= 24
+    {
         return;
     }
     let mut work = RECT {
@@ -457,6 +471,7 @@ pub fn set_windows_taskbar_visible(visible: bool) {
 }
 
 pub fn rollback_shell() {
+    crate::sys_controls::set_explorer_watchdog_enabled(false);
     destroy_tray_host();
     set_windows_taskbar_visible(true);
     unsafe {
@@ -502,6 +517,45 @@ pub fn enable_shell_replacement() {
                 let _ = RegCloseKey(hkey);
             }
         }
+    }
+}
+
+/// Returns `true` when `HKCU\...\Winlogon\Shell` is currently registered to `rust-explorer`.
+pub fn is_rust_shell_registered() -> bool {
+    use windows::Win32::System::Registry::{RegQueryValueExW, KEY_READ, REG_VALUE_TYPE};
+    unsafe {
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut cb = (buf.len() * 2) as u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let ok = RegQueryValueExW(
+            hkey,
+            w!("Shell"),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || cb < 2 {
+            return false;
+        }
+        let wlen = ((cb as usize) / 2).min(buf.len());
+        let end = buf[..wlen].iter().position(|&c| c == 0).unwrap_or(wlen);
+        let val = String::from_utf16_lossy(&buf[..end]).to_lowercase();
+        val.contains("rust-explorer")
     }
 }
 
@@ -3241,8 +3295,6 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             if (cur_sw, cur_sh) != state.last_screen || dpi_changed || rect_mismatch || hidden_unexpectedly {
                 reposition_taskbar_to_display(hwnd, state);
-            } else if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
-                ensure_work_area(cur_sw, exp_y);
             }
             refresh_windows(state);
             let _ = InvalidateRect(hwnd, None, false);

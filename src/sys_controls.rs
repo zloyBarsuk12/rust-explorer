@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -21,13 +23,14 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -38,9 +41,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
     SwitchToThisWindow, ASFW_ANY, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG, SW_HIDE,
     SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
 };
@@ -2207,6 +2210,296 @@ pub fn kill_process_by_pid(pid: u32) {
     });
 }
 
+// ---------------- EXPLORER.EXE HEALTH & ZOMBIE WATCHDOG ----------------
+
+static EXPLORER_WATCHDOG_ENABLED: AtomicBool = AtomicBool::new(true);
+static EXPLORER_WATCHDOG_HIDE_BAR: AtomicBool = AtomicBool::new(true);
+static EXPLORER_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+static EXPLORER_WATCHDOG_RESTARTS: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_explorer_watchdog_config(enabled: bool, hide_windows_taskbar: bool) {
+    EXPLORER_WATCHDOG_ENABLED.store(enabled, Ordering::Relaxed);
+    EXPLORER_WATCHDOG_HIDE_BAR.store(hide_windows_taskbar, Ordering::Relaxed);
+}
+
+pub fn set_explorer_watchdog_enabled(enabled: bool) {
+    EXPLORER_WATCHDOG_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn explorer_watchdog_restarts() -> u32 {
+    EXPLORER_WATCHDOG_RESTARTS.load(Ordering::Relaxed)
+}
+
+/// Returns `true` if `cls` is a Windows shell chrome / desktop / hidden host class rather than
+/// a user-opened folder (`CabinetWClass`), Properties (`#32770`), or file-copy (`OperationStatusWindow`).
+pub fn is_explorer_shell_chrome_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "ApplicationFrameWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "DummyDWMListenerWindow"
+            | "ForegroundStaging"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "Xaml_WindowedPopupClass"
+            | "MultitaskingViewFrame"
+            | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
+    )
+}
+
+/// Pure decision logic for the `explorer.exe` health watchdog.
+/// Returns `(should_restart, next_high_cpu_strikes)`:
+/// - Never triggers when `explorer.exe` owns a visible user window (folder, copy dialog, properties).
+/// - Triggers clean restart after 4 consecutive 5s ticks (~20s) of >= 25% single-core CPU spin.
+pub fn evaluate_explorer_watchdog(
+    has_visible_user_window: bool,
+    single_core_cpu_pct: f64,
+    prev_strikes: u32,
+) -> (bool, u32) {
+    if has_visible_user_window {
+        return (false, 0);
+    }
+    let next_strikes = if single_core_cpu_pct >= 25.0 {
+        prev_strikes.saturating_add(1)
+    } else {
+        0
+    };
+    (next_strikes >= 4, next_strikes)
+}
+
+fn find_explorer_pids() -> Vec<u32> {
+    let mut pids = vec![0u32; 2048];
+    let mut bytes_ret = 0u32;
+    unsafe {
+        if EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_ret,
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+    }
+    let cnt = (bytes_ret as usize / std::mem::size_of::<u32>()).min(pids.len());
+    let mut out = Vec::new();
+    for &pid in &pids[..cnt] {
+        if pid == 0 {
+            continue;
+        }
+        if let Some(p) = get_process_exe_path(pid) {
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case("explorer.exe"))
+                .unwrap_or(false)
+            {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+fn get_process_cpu_100ns(pid: u32) -> Option<u64> {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+        let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+        Some(k.saturating_add(u))
+    }
+}
+
+fn explorer_pid_has_visible_user_window(target_pid: u32) -> bool {
+    struct Ctx {
+        target_pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != ctx.target_pid {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err()
+            || (rc.right - rc.left) < 40
+            || (rc.bottom - rc.top) < 40
+        {
+            return BOOL(1);
+        }
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, &mut cbuf) as usize;
+        let cls = String::from_utf16_lossy(&cbuf[..clen]);
+        if is_explorer_shell_chrome_class(&cls) {
+            return BOOL(1);
+        }
+        if matches!(cls.as_str(), "CabinetWClass" | "#32770" | "OperationStatusWindow") {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        let mut tbuf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf) as usize;
+        if tlen > 0 {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        target_pid,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+            if !progman.0.is_null() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(progman, Some(&mut pid));
+                if pid == target_pid {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn hide_foreign_windows_taskbar() {
+    let self_pid = std::process::id();
+    unsafe {
+        for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            if let Ok(h) = FindWindowW(cls, None) {
+                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid != 0 && pid != self_pid {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn terminate_pid_direct(pid: u32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(h, 0).is_ok();
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+/// Starts a lightweight background watchdog (5s interval) that:
+/// 1. Keeps native Windows `Shell_TrayWnd` hidden while Rust Shell hides it.
+/// 2. Detects stuck headless `explorer.exe` CPU spin-loops (>= 25% of 1 core for ~20s with no user windows)
+///    and cleanly recovers them — restarting `explorer.exe` if it was rendering desktop icons/wallpaper
+///    so the desktop never goes blank/gray, and re-hiding its taskbar immediately!
+pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
+    set_explorer_watchdog_config(enabled, hide_windows_taskbar);
+    if EXPLORER_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut tracked: HashMap<u32, (u64, Instant, u32)> = HashMap::new();
+        let mut last_recovery: Option<Instant> = None;
+        let mut session_recoveries: u32 = 0;
+
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if !EXPLORER_WATCHDOG_ENABLED.load(Ordering::Relaxed)
+                || !crate::taskbar::is_rust_shell_registered()
+            {
+                tracked.clear();
+                continue;
+            }
+            if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
+                hide_foreign_windows_taskbar();
+            }
+
+            let pids = find_explorer_pids();
+            tracked.retain(|pid, _| pids.contains(pid));
+            let now = Instant::now();
+
+            for pid in pids {
+                let Some(cpu_now) = get_process_cpu_100ns(pid) else {
+                    continue;
+                };
+                if let Some((prev_cpu, prev_time, prev_strikes)) = tracked.get(&pid).copied() {
+                    let wall_secs = now.duration_since(prev_time).as_secs_f64().max(0.5);
+                    let delta_cpu = cpu_now.saturating_sub(prev_cpu);
+                    let single_core_pct = (delta_cpu as f64 / (wall_secs * 10_000_000.0)) * 100.0;
+                    let has_user_win = explorer_pid_has_visible_user_window(pid);
+                    let (should_recover, next_strikes) =
+                        evaluate_explorer_watchdog(has_user_win, single_core_pct, prev_strikes);
+
+                    if should_recover {
+                        let cooldown_ok = last_recovery
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(120))
+                            .unwrap_or(true);
+                        if cooldown_ok && session_recoveries < 4 {
+                            let owns_desktop = explorer_pid_owns_desktop(pid);
+                            if terminate_pid_direct(pid) {
+                                tracked.remove(&pid);
+                                last_recovery = Some(now);
+                                session_recoveries += 1;
+                                EXPLORER_WATCHDOG_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                                if owns_desktop {
+                                    // Preserve desktop wallpaper & shortcut icons with a fresh explorer.exe
+                                    std::thread::sleep(Duration::from_millis(450));
+                                    let _ = std::process::Command::new("C:\\Windows\\explorer.exe")
+                                        .spawn();
+                                    for _ in 0..8 {
+                                        std::thread::sleep(Duration::from_millis(350));
+                                        if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
+                                            hide_foreign_windows_taskbar();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            tracked.insert(pid, (cpu_now, now, 0));
+                        }
+                    } else {
+                        tracked.insert(pid, (cpu_now, now, next_strikes));
+                    }
+                } else {
+                    tracked.insert(pid, (cpu_now, now, 0));
+                }
+            }
+        }
+    });
+}
+
 /// Computes `(first_weekday_mon0..=6, days_in_month)` for a given `(year, month 1..=12)`.
 pub fn calendar_month_layout(year: i32, month: u32) -> (usize, u32) {
     let days_in_month = match month {
@@ -2400,5 +2693,25 @@ mod tests {
         );
         assert_eq!(artist, "Евгений Крылатов");
         assert_eq!(title, "Подари мне этот мир");
+    }
+
+    #[test]
+    fn explorer_watchdog_preserves_user_windows_and_idle_helpers_but_catches_spin_loops() {
+        assert!(is_explorer_shell_chrome_class("Shell_TrayWnd"));
+        assert!(is_explorer_shell_chrome_class("Progman"));
+        assert!(!is_explorer_shell_chrome_class("CabinetWClass"));
+        assert!(!is_explorer_shell_chrome_class("#32770"));
+
+        // Visible user window resets strikes even at high CPU (e.g. searching/copying files)
+        assert_eq!(evaluate_explorer_watchdog(true, 85.0, 3), (false, 0));
+
+        // Idle headless explorer (0-10% CPU) never triggers
+        assert_eq!(evaluate_explorer_watchdog(false, 2.5, 2), (false, 0));
+
+        // Headless CPU spin >= 25% triggers on 4th consecutive tick (~20s)
+        assert_eq!(evaluate_explorer_watchdog(false, 75.0, 0), (false, 1));
+        assert_eq!(evaluate_explorer_watchdog(false, 75.0, 1), (false, 2));
+        assert_eq!(evaluate_explorer_watchdog(false, 75.0, 2), (false, 3));
+        assert_eq!(evaluate_explorer_watchdog(false, 75.0, 3), (true, 4));
     }
 }

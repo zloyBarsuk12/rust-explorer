@@ -21,7 +21,12 @@ mod window;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_TIMEOUT};
 use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -92,7 +97,63 @@ fn main() {
         }
     }
 
+    let explicit_silent = start_hidden || shell_mode;
+    if !shell_mode && taskbar::is_rust_shell_registered() {
+        shell_mode = true;
+    }
+
+    // Single-instance guard so Winlogon/shortcuts never spawn duplicate taskbars or conflict over tray/explorer.
+    // Wait up to 1.2s for an exiting previous process during atomic self-update.
+    // Note: if CreateMutexW returns Err (e.g. ERROR_ACCESS_DENIED when an elevated instance already owns
+    // the mutex and a medium-IL instance tries to open it), another live instance is definitely running!
+    let single_mutex = match unsafe { CreateMutexW(None, true, w!("Local\\RustExplorerSingleInstanceV1")) } {
+        Ok(hm) => {
+            let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+            if already {
+                let wait_res = unsafe { WaitForSingleObject(hm, 1200) };
+                if wait_res == WAIT_TIMEOUT {
+                    if !explicit_silent {
+                        unsafe {
+                            if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
+                                if !existing.0.is_null() {
+                                    let _ = ShowWindow(existing, SW_SHOW);
+                                    let _ = ShowWindow(existing, SW_RESTORE);
+                                    let _ = SetForegroundWindow(existing);
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = CloseHandle(hm);
+                    }
+                    return;
+                }
+            }
+            Some(hm)
+        }
+        Err(_) => {
+            if !explicit_silent {
+                unsafe {
+                    if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
+                        if !existing.0.is_null() {
+                            let _ = ShowWindow(existing, SW_SHOW);
+                            let _ = ShowWindow(existing, SW_RESTORE);
+                            let _ = SetForegroundWindow(existing);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    };
+
     if let Err(err) = window::run(shell_mode, start_hidden) {
         eprintln!("Fatal error: {err}");
+    }
+
+    if let Some(hm) = single_mutex {
+        unsafe {
+            let _ = CloseHandle(hm);
+        }
     }
 }
