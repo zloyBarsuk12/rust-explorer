@@ -498,7 +498,9 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                 duration_ms: dur_ms,
                                 updated_at_ms,
                             };
-                            if playing {
+                            // Trust SMTC directly whenever it is playing OR we are in Patefon-only
+                            // mode (prevents Electron's WebAudio AudioContext from overriding Paused!).
+                            if playing || is_media_only_patefon() {
                                 return info;
                             }
                             smtc_paused_fallback = Some(info);

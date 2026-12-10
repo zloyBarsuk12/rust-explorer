@@ -1104,15 +1104,23 @@ fn refresh_windows(state: &mut TaskbarState) {
     if state.settings.widget_media {
         let np = get_now_playing();
         let smtc_playing = np.playing;
+        let has_np = !np.title.is_empty() || !np.artist.is_empty();
         state.now_playing = np;
-        let peak = get_audio_peak_level();
-        if smtc_playing || peak > 0.0005 {
-            state.audio_playing = true;
-            state.audio_hold_ticks = 3; // ~2.4s smooth hold across quiet gaps
-        } else if state.audio_hold_ticks > 0 {
-            state.audio_hold_ticks -= 1;
+        if state.settings.media_only_patefon || has_np {
+            // Trust the player's own playback state so sounds from Firefox/Bitrix never
+            // falsely spin the vinyl or advance the progress bar while Patefon is paused!
+            state.audio_playing = smtc_playing;
+            state.audio_hold_ticks = 0;
         } else {
-            state.audio_playing = false;
+            let peak = get_audio_peak_level();
+            if smtc_playing || peak > 0.0005 {
+                state.audio_playing = true;
+                state.audio_hold_ticks = 3;
+            } else if state.audio_hold_ticks > 0 {
+                state.audio_hold_ticks -= 1;
+            } else {
+                state.audio_playing = false;
+            }
         }
     }
     if state.settings.widget_cpu_ram {
@@ -3049,7 +3057,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_APP_MEDIA_INFO => {
             let np = get_now_playing();
-            if np.playing {
+            if state.settings.media_only_patefon || !np.title.is_empty() || !np.artist.is_empty() {
+                state.audio_playing = np.playing;
+                state.audio_hold_ticks = 0;
+            } else if np.playing {
                 state.audio_playing = true;
                 state.audio_hold_ticks = 3;
             }
