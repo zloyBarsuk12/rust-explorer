@@ -230,7 +230,7 @@ impl NowPlayingInfo {
 }
 
 static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
-static TRACK_FALLBACK_START: Mutex<(String, u64)> = Mutex::new((String::new(), 0));
+static TRACK_FALLBACK_STATE: Mutex<(String, u64, u64)> = Mutex::new((String::new(), 0, 0));
 static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static MEDIA_ONLY_PATEFON: AtomicBool = AtomicBool::new(true);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
@@ -332,26 +332,41 @@ pub fn get_now_playing() -> NowPlayingInfo {
         .unwrap_or_default()
 }
 
-fn resolve_track_timeline(title: &str, artist: &str, raw_pos: u64, raw_dur: u64) -> (u64, u64, u64) {
+fn resolve_track_timeline(
+    title: &str,
+    artist: &str,
+    raw_pos: u64,
+    raw_dur: u64,
+    playing: bool,
+) -> (u64, u64, u64) {
     let now = unsafe { GetTickCount64() };
     if raw_dur > 0 {
         return (raw_pos.min(raw_dur), raw_dur, now);
     }
-    // Player didn't publish SMTC duration (e.g. before setPositionState): smoothly track elapsed
-    // time since this track started against a typical 3:30 (210s) duration so the progress layer works!
+    // Player didn't publish SMTC duration: accumulate elapsed time ONLY while actively playing,
+    // freeze on pause, and show nothing at 0:00 before playback starts.
     let key = format!("{}|{}", title, artist);
-    let started = if let Ok(mut st) = TRACK_FALLBACK_START.lock() {
-        if st.0 != key || st.1 == 0 {
+    let est_dur = 210_000u64;
+    let acc = if let Ok(mut st) = TRACK_FALLBACK_STATE.lock() {
+        if st.0 != key {
             st.0 = key;
-            st.1 = now;
+            st.1 = 0;
+            st.2 = now;
+        } else if playing {
+            let dt = now.saturating_sub(st.2).min(5_000);
+            st.1 = st.1.saturating_add(dt).min(est_dur);
+            st.2 = now;
+        } else {
+            st.2 = now;
         }
         st.1
     } else {
-        now
+        0
     };
-    let est_dur = 210_000u64;
-    let est_pos = now.saturating_sub(started).min(est_dur);
-    (est_pos, est_dur, now)
+    if acc == 0 && !playing {
+        return (0, 0, now);
+    }
+    (acc, est_dur, now)
 }
 
 fn friendly_player_name(raw: &str) -> String {
@@ -473,7 +488,7 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                     (pos, end)
                                 })
                                 .unwrap_or((0, 0));
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist, raw_pos, raw_dur);
+                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist, raw_pos, raw_dur, playing);
                             let info = NowPlayingInfo {
                                 title,
                                 artist,
@@ -531,7 +546,7 @@ fn query_now_playing_once() -> NowPlayingInfo {
                             } else {
                                 artist
                             };
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist_final, 0, 0);
+                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist_final, 0, 0, playing);
                             return NowPlayingInfo {
                                 title,
                                 artist: artist_final,
