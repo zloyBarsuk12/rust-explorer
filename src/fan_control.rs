@@ -123,8 +123,8 @@ impl ThermalSnapshot {
 struct DataServerProfileCache {
     profile_id: i64,
     profile_name: String,
-    sensor_names: HashMap<String, String>,
-    control_names: HashMap<String, String>,
+    sensor_meta: HashMap<String, (String, String)>,  // id -> (name, dataSource)
+    control_meta: HashMap<String, (String, String)>, // id -> (name, dataSource)
 }
 
 static SNAPSHOT: OnceLock<Mutex<ThermalSnapshot>> = OnceLock::new();
@@ -740,7 +740,12 @@ pub fn open_fan_control_ui(exe: &Path) {
 // ---------------- FANCONTROL.DATASERVER v2.0.1 + LHM HTTP ----------------
 
 fn read_dataserver_xml_config(default_port: u16) -> (u16, String) {
-    let mut port = if default_port > 0 { default_port } else { 8765 };
+    // Official FanControl.DataServer v2.0.1 defaults to port 8765 when <Port/> is empty
+    let mut port = if default_port > 0 && default_port != 5555 {
+        default_port
+    } else {
+        8765
+    };
     let mut password = "Password1234".to_string();
     if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
         let cfg = PathBuf::from(lad).join("FanControl\\DataServerConfig.xml");
@@ -750,6 +755,8 @@ fn read_dataserver_xml_config(default_port: u16) -> (u16, String) {
                     if p > 0 {
                         port = p;
                     }
+                } else {
+                    port = 8765;
                 }
             }
             if let Some(pw) = extract_xml_tag(&xml, "Password") {
@@ -869,62 +876,97 @@ fn poll_fancontrol_dataserver_v2(
 
     let need_profile = ds_cache_lock()
         .lock()
-        .map(|c| c.profile_id != pid || (c.sensor_names.is_empty() && c.control_names.is_empty()))
+        .map(|c| c.profile_id != pid || (c.sensor_meta.is_empty() && c.control_meta.is_empty()))
         .unwrap_or(true);
 
     if need_profile {
         if let Some(prof_json) = fetch_dataserver_v2_authed(port, password, "/profile") {
             let pname = extract_str_field_ci(&prof_json, "profileName").unwrap_or_default();
-            let s_map = parse_ds_element_names(&prof_json, "sensors");
-            let c_map = parse_ds_element_names(&prof_json, "controls");
+            let s_map = parse_ds_element_meta(&prof_json, "sensors");
+            let c_map = parse_ds_element_meta(&prof_json, "controls");
             if let Ok(mut c) = ds_cache_lock().lock() {
                 c.profile_id = pid;
                 c.profile_name = pname;
-                c.sensor_names = s_map;
-                c.control_names = c_map;
+                c.sensor_meta = s_map;
+                c.control_meta = c_map;
             }
         }
     }
 
-    let (pname, s_names, c_names) = ds_cache_lock()
+    let (pname, s_meta, c_meta) = ds_cache_lock()
         .lock()
-        .map(|c| (c.profile_name.clone(), c.sensor_names.clone(), c.control_names.clone()))
+        .map(|c| (c.profile_name.clone(), c.sensor_meta.clone(), c.control_meta.clone()))
         .unwrap_or_default();
 
     let s_vals = parse_ds_reading_values(&readings_json, "sensors");
     let c_vals = parse_ds_reading_values(&readings_json, "controls");
 
+    let (cpu_temp, gpu_temp, fans) = map_ds_v2_readings(&s_meta, &c_meta, &s_vals, &c_vals);
+    let opt_name = if pname.is_empty() { None } else { Some(pname) };
+    Some((cpu_temp, gpu_temp, fans, opt_name))
+}
+
+fn map_ds_v2_readings(
+    s_meta: &HashMap<String, (String, String)>,
+    c_meta: &HashMap<String, (String, String)>,
+    s_vals: &[(String, f32)],
+    c_vals: &[(String, f32)],
+) -> (Option<f32>, Option<f32>, Vec<FanChannel>) {
     let mut cpu_temp: Option<f32> = None;
     let mut gpu_temp: Option<f32> = None;
+    let mut fallback_temp: Option<f32> = None;
     let mut fans: Vec<FanChannel> = Vec::new();
 
     for (id, val) in s_vals {
-        let name = s_names.get(&id).cloned().unwrap_or_else(|| id.clone());
-        let low = name.to_lowercase();
-        if val > 15.0 && val < 125.0 {
-            if (low.contains("cpu") || low.contains("tctl") || low.contains("package") || low.contains("core"))
+        let (name, src) = s_meta
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| (id.clone(), String::new()));
+        let combined = format!("{} {} {}", name, src, id).to_lowercase();
+        if *val > 15.0 && *val < 125.0 {
+            if (combined.contains("cpu")
+                || combined.contains("amdcpu")
+                || combined.contains("intelcpu")
+                || combined.contains("tctl")
+                || combined.contains("tdie")
+                || combined.contains("package")
+                || combined.contains("core"))
                 && cpu_temp.is_none()
             {
-                cpu_temp = Some(val);
-            } else if low.contains("gpu") && gpu_temp.is_none() {
-                gpu_temp = Some(val);
+                cpu_temp = Some(*val);
+            } else if (combined.contains("gpu") || combined.contains("nvidia") || combined.contains("amdgpu"))
+                && gpu_temp.is_none()
+            {
+                gpu_temp = Some(*val);
+            } else if fallback_temp.is_none() {
+                fallback_temp = Some(*val);
             }
         }
     }
+    if cpu_temp.is_none() {
+        cpu_temp = fallback_temp;
+    }
 
     for (id, val) in c_vals {
-        let name = c_names.get(&id).cloned().unwrap_or_else(|| id.clone());
-        if val >= 0.0 && val <= 100.0 && fans.len() < 6 {
+        let (name, src) = c_meta
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| (id.clone(), String::new()));
+        let label = if !src.is_empty() && !src.starts_with('/') && !src.eq_ignore_ascii_case(&name) {
+            format!("{} · {}", name, src)
+        } else {
+            name
+        };
+        if *val >= 0.0 && *val <= 100.0 && fans.len() < 6 {
             fans.push(FanChannel {
-                name: name.chars().take(20).collect(),
+                name: label.chars().take(22).collect(),
                 rpm: None,
                 pct: Some(val.round() as u32),
             });
         }
     }
 
-    let opt_name = if pname.is_empty() { None } else { Some(pname) };
-    Some((cpu_temp, gpu_temp, fans, opt_name))
+    (cpu_temp, gpu_temp, fans)
 }
 
 fn extract_json_array_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
@@ -963,7 +1005,7 @@ fn extract_json_array_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn parse_ds_element_names(json: &str, array_key: &str) -> HashMap<String, String> {
+fn parse_ds_element_meta(json: &str, array_key: &str) -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     let Some(arr) = extract_json_array_slice(json, array_key) else {
         return map;
@@ -974,7 +1016,8 @@ fn parse_ds_element_names(json: &str, array_key: &str) -> HashMap<String, String
             extract_str_field_ci(seg, "identifier"),
             extract_str_field_ci(seg, "name"),
         ) {
-            map.insert(id, name);
+            let src = extract_str_field_ci(seg, "dataSource").unwrap_or_default();
+            map.insert(id, (name, src));
         }
     }
     map
@@ -1762,16 +1805,18 @@ mod tests {
 
     #[test]
     fn parses_dataserver_v2_profile_and_readings() {
-        let prof = r#"{"profileId":3,"profileName":"Gaming","sensors":[{"identifier":"s1","name":"CPU Tctl","dataSource":"lhm"}],"controls":[{"identifier":"c1","name":"Case Front","dataSource":"curve1"}]}"#;
-        let reads = r#"{"sequence":12,"profileId":3,"sensors":[{"identifier":"s1","value":58.5}],"controls":[{"identifier":"c1","value":62.0}]}"#;
-        let s_names = parse_ds_element_names(prof, "sensors");
-        let c_names = parse_ds_element_names(prof, "controls");
-        assert_eq!(s_names.get("s1").map(String::as_str), Some("CPU Tctl"));
-        assert_eq!(c_names.get("c1").map(String::as_str), Some("Case Front"));
+        let prof = r#"{"profileId":1,"profileName":"userConfig","sensors":[{"identifier":"Time/Time Average","name":"Time Average","dataSource":"/amdcpu/0/temperature/2"}],"controls":[{"identifier":"/lpc/it8696e/control/0","name":"Fan #1","dataSource":"CPU тихо"}]}"#;
+        let reads = r#"{"sequence":56,"profileId":1,"sensors":[{"identifier":"Time/Time Average","value":68.5}],"controls":[{"identifier":"/lpc/it8696e/control/0","value":55.0}]}"#;
+        let s_meta = parse_ds_element_meta(prof, "sensors");
+        let c_meta = parse_ds_element_meta(prof, "controls");
         let s_vals = parse_ds_reading_values(reads, "sensors");
         let c_vals = parse_ds_reading_values(reads, "controls");
-        assert_eq!(s_vals, vec![("s1".to_string(), 58.5)]);
-        assert_eq!(c_vals, vec![("c1".to_string(), 62.0)]);
+        let (ct, gt, fans) = map_ds_v2_readings(&s_meta, &c_meta, &s_vals, &c_vals);
+        assert_eq!(ct, Some(68.5));
+        assert_eq!(gt, None);
+        assert_eq!(fans.len(), 1);
+        assert_eq!(fans[0].name, "Fan #1 · CPU тихо");
+        assert_eq!(fans[0].pct, Some(55));
     }
 
     #[test]
