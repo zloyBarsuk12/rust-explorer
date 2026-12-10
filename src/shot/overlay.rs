@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -11,8 +11,11 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_S, VK_Z,
+    GetKeyState, SetActiveWindow, SetFocus, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    VK_RETURN, VK_S, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -106,19 +109,86 @@ struct OverlayState {
     utf16_buf: Vec<u16>,
 }
 
-static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+static OVERLAY_OPENING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_OVERLAY_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
-pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
-    if OVERLAY_OPEN.swap(true, Ordering::SeqCst) {
+/// Reliably brings a screenshot/editor/pin window to the foreground with active keyboard focus,
+/// bypassing `ForegroundLockTimeout` even when triggered asynchronously from `WH_KEYBOARD_LL`.
+pub fn force_foreground_window(hwnd: HWND, topmost: bool) {
+    if hwnd.0.is_null() {
         return;
     }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(fg_tid, cur_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            if topmost { HWND_TOPMOST } else { HWND_TOP },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        SwitchToThisWindow(hwnd, true);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+    }
+}
+
+pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
+    let now_ms = unsafe { GetTickCount64() };
+    let prev_ms = LAST_OVERLAY_OPEN_MS.load(Ordering::Relaxed);
+    let existing_raw = OVERLAY_HWND.load(Ordering::Relaxed);
+    if existing_raw != 0 {
+        let existing_hwnd = HWND(existing_raw as *mut c_void);
+        if unsafe { IsWindow(existing_hwnd).as_bool() } {
+            // Debounce key-repeat / dual-hook bounce within 280ms
+            if now_ms.saturating_sub(prev_ms) < 280 {
+                force_foreground_window(existing_hwnd, true);
+                return;
+            }
+            // Stale or buried overlay from an earlier press: close it cleanly before fresh capture!
+            unsafe {
+                let _ = ShowWindow(existing_hwnd, SW_HIDE);
+                let _ = DestroyWindow(existing_hwnd);
+            }
+            OVERLAY_HWND.store(0, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        } else {
+            OVERLAY_HWND.store(0, Ordering::SeqCst);
+        }
+    }
+    if OVERLAY_OPENING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    LAST_OVERLAY_OPEN_MS.store(now_ms, Ordering::Relaxed);
+
     let Some((vx, vy, img)) = capture_virtual_screen() else {
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
 
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let cls = w!("RustShotOverlayClass");
@@ -136,11 +206,11 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
     }
 
     let Ok(factory) = (unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }) else {
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let Ok(dwrite) = (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }) else {
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let mk_fmt = |sz: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Option<IDWriteTextFormat> {
@@ -167,7 +237,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         mk_fmt(14.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
         mk_fmt(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
     ) else {
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
 
@@ -232,15 +302,14 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
             Some(ptr as *const c_void),
         )
     } {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
+        OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
+        force_foreground_window(hwnd, true);
     } else {
         unsafe {
             let _ = Box::from_raw(ptr);
         }
-        OVERLAY_OPEN.store(false, Ordering::SeqCst);
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -366,9 +435,15 @@ impl OverlayState {
     fn render(&mut self) -> Result<()> {
         self.hits.clear();
         self.ensure_target()?;
-        let rt = self.target.as_ref().unwrap().clone();
+        let Some(rt) = self.target.as_ref().cloned() else {
+            return Ok(());
+        };
         let base_rt: ID2D1RenderTarget = rt.cast()?;
-        let bmp = self.bitmap.as_ref().unwrap().clone();
+        let Some(bmp) = self.bitmap.as_ref().cloned() else {
+            self.target = None;
+            self.bitmap_dirty = true;
+            return Ok(());
+        };
         let b_dim = self.b_dim.as_ref().unwrap().clone();
         let b_accent = self.b_accent.as_ref().unwrap().clone();
         let b_bar = self.b_bar.as_ref().unwrap().clone();
@@ -603,7 +678,11 @@ impl OverlayState {
             self.draw_str(&rt, hint, hr, &b_text);
         }
 
-        let _ = unsafe { rt.EndDraw(None, None) };
+        if unsafe { rt.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.bitmap = None;
+            self.bitmap_dirty = true;
+        }
         Ok(())
     }
 }
@@ -716,6 +795,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let _ = SetFocus(hwnd);
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
 
@@ -980,7 +1060,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_DESTROY => {
-            OVERLAY_OPEN.store(false, Ordering::SeqCst);
+            let cur = hwnd.0 as isize;
+            let _ = OVERLAY_HWND.compare_exchange(cur, 0, Ordering::SeqCst, Ordering::SeqCst);
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)

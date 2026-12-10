@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -7,6 +7,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, SendInput, ToUnicodeEx, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
@@ -14,9 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL, WM_APP,
-    WM_KEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::sys_controls::send_win_space;
@@ -29,6 +31,10 @@ static PUNTO_AUTO_ENABLED: AtomicBool = AtomicBool::new(true);
 static PUNTO_BUSY: AtomicBool = AtomicBool::new(false);
 static PUNTO_RECORDING: AtomicBool = AtomicBool::new(false);
 static PUNTO_HOOK: AtomicIsize = AtomicIsize::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_MOD_TIME: AtomicU64 = AtomicU64::new(0);
+const WM_HOOK_REFRESH: u32 = WM_APP + 99;
 static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
 static PUNTO_HK_MODS: AtomicU32 = AtomicU32::new(0);
@@ -84,22 +90,81 @@ pub fn set_punto_auto_enabled(enabled: bool) {
     }
 }
 
+/// Installs `WH_KEYBOARD_LL` on a dedicated zero-work message-pump thread so main-window I/O,
+/// GDI capture, or disk queries can NEVER trigger Windows' 300ms `LowLevelHooksTimeout` unhook!
 pub fn install_punto_hook() {
-    if PUNTO_HOOK.load(Ordering::Relaxed) != 0 {
+    if HOOK_THREAD_ID.load(Ordering::SeqCst) != 0 {
         return;
     }
-    unsafe {
-        if let Ok(hhook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(punto_ll_proc), None, 0) {
-            PUNTO_HOOK.store(hhook.0 as isize, Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name("rust-shell-kbd-hook".to_string())
+        .spawn(|| unsafe {
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+            let mut hhook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(punto_ll_proc), None, 0)
+                .unwrap_or_default();
+            PUNTO_HOOK.store(hhook.0 as isize, Ordering::SeqCst);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).into() {
+                if msg.message == WM_HOOK_REFRESH {
+                    if !hhook.0.is_null() {
+                        let _ = UnhookWindowsHookEx(hhook);
+                    }
+                    hhook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(punto_ll_proc), None, 0)
+                        .unwrap_or_default();
+                    PUNTO_HOOK.store(hhook.0 as isize, Ordering::SeqCst);
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if !hhook.0.is_null() {
+                let _ = UnhookWindowsHookEx(hhook);
+            }
+            PUNTO_HOOK.store(0, Ordering::SeqCst);
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+        });
+}
+
+/// Refreshes the low-level keyboard hook on its dedicated thread (recovers cleanly after UAC
+/// secure-desktop transitions, Win+L lock screen, or RDP session reconnects).
+pub fn ensure_punto_hook_alive() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid == 0 {
+        install_punto_hook();
+    } else if PUNTO_HOOK.load(Ordering::SeqCst) == 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_HOOK_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn refresh_punto_hook() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid == 0 {
+        install_punto_hook();
+    } else {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_HOOK_REFRESH, WPARAM(0), LPARAM(0));
         }
     }
 }
 
 pub fn uninstall_punto_hook() {
-    let raw = PUNTO_HOOK.swap(0, Ordering::Relaxed);
-    if raw != 0 {
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+    if tid != 0 {
         unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    } else {
+        let raw = PUNTO_HOOK.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(raw as *mut c_void));
+            }
         }
     }
 }
@@ -402,9 +467,19 @@ unsafe fn send_backspaces_and_unicode(backspaces: usize, text: &str) {
     let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+unsafe fn open_clipboard_retry() -> bool {
+    for _ in 0..8 {
+        if OpenClipboard(None).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    false
+}
+
 fn get_clipboard_text() -> Option<String> {
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_retry() {
             return None;
         }
         let res = (|| {
@@ -430,7 +505,7 @@ fn set_clipboard_text(text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_retry() {
             return;
         }
         let _ = EmptyClipboard();
@@ -448,7 +523,7 @@ fn set_clipboard_text(text: &str) {
 
 fn clear_clipboard() {
     unsafe {
-        if OpenClipboard(None).is_ok() {
+        if open_clipboard_retry() {
             let _ = EmptyClipboard();
             let _ = CloseClipboard();
         }
@@ -518,132 +593,169 @@ pub fn trigger_convert_selection_or_word() {
 
 // ---------------- LOW-LEVEL KEYBOARD HOOK ----------------
 
+fn modifier_bit_for_vk(vk: u32) -> u32 {
+    match vk {
+        0x11 | 0xA2 => 1 << 0, // VK_CONTROL / VK_LCONTROL
+        0xA3 => 1 << 1,        // VK_RCONTROL
+        0x12 | 0xA4 => 1 << 2, // VK_MENU / VK_LMENU
+        0xA5 => 1 << 3,        // VK_RMENU
+        0x10 | 0xA0 => 1 << 4, // VK_SHIFT / VK_LSHIFT
+        0xA1 => 1 << 5,        // VK_RSHIFT
+        _ => 0,
+    }
+}
+
 unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0
-        && wparam.0 as u32 == WM_KEYDOWN
-        && !PUNTO_BUSY.load(Ordering::Relaxed)
-        && !PUNTO_RECORDING.load(Ordering::Relaxed)
-    {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
-            let vk = VIRTUAL_KEY(kb.vkCode as u16);
-            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-
-            let cur_mods: u32 = (if ctrl { 1 } else { 0 })
-                | (if alt { 2 } else { 0 })
-                | (if shift { 4 } else { 0 });
-
-            // 1. Check user-configured custom layout switch hotkey (e.g. CapsLock, F8, Ctrl+Space)
-            let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
-            if l_vk != 0 && !win && kb.vkCode == l_vk && cur_mods == LAYOUT_HK_MODS.load(Ordering::Relaxed) {
-                if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
-                    std::thread::spawn(|| {
-                        std::thread::sleep(Duration::from_millis(15));
-                        unsafe {
-                            send_win_space();
-                        }
-                        std::thread::sleep(Duration::from_millis(40));
-                        PUNTO_BUSY.store(false, Ordering::SeqCst);
-                    });
-                }
-                return LRESULT(1); // swallow original key (e.g. prevent CapsLock toggle)
-            }
-
-            // 2. Check user-configured Punto conversion hotkey (fallback if not registered via RegisterHotKey)
-            if !PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
-                let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
-                if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
-                    trigger_convert_selection_or_word();
-                    return LRESULT(1);
+            let mod_bit = modifier_bit_for_vk(kb.vkCode);
+            if mod_bit != 0 {
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    HOOK_MOD_BITS.fetch_or(mod_bit, Ordering::Relaxed);
+                    HOOK_MOD_TIME.store(kb.time as u64, Ordering::Relaxed);
+                } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                    HOOK_MOD_BITS.fetch_and(!mod_bit, Ordering::Relaxed);
                 }
             }
 
-            // 3. Check user-configured Screenshot region hotkey (fallback if not registered via RegisterHotKey)
-            if !SHOT_HK_NATIVE.load(Ordering::Relaxed) {
-                let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
-                if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
-                    let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
-                    if target != 0 {
-                        let _ = PostMessageW(
-                            HWND(target as *mut c_void),
-                            WM_APP_TRIGGER_SHOT,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                    return LRESULT(1);
-                }
-            }
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            if is_down && !PUNTO_RECORDING.load(Ordering::Relaxed) {
+                let vk = VIRTUAL_KEY(kb.vkCode as u16);
+                let async_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let async_alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let async_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
 
-            if !PUNTO_AUTO_ENABLED.load(Ordering::Relaxed) {
-                return CallNextHookEx(None, code, wparam, lparam);
-            }
-
-            let fg = GetForegroundWindow().0 as isize;
-            if let Ok(mut buf) = WORD_BUF.try_lock() {
-                if buf.fg_hwnd != fg {
-                    buf.fg_hwnd = fg;
-                    buf.chars.clear();
-                }
-
-                if ctrl || alt || win {
-                    buf.chars.clear();
-                } else if vk == VK_BACK {
-                    buf.chars.pop();
-                } else if vk == VK_SPACE {
-                    if !buf.chars.is_empty() {
-                        let word: String = buf.chars.iter().collect();
-                        buf.chars.clear();
-                        if let Some(converted) = should_auto_switch(&word) {
-                            let del_count = word.chars().count() + 1; // word + the space just typed
-                            if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(Duration::from_millis(20));
-                                    let with_space = format!("{} ", converted);
-                                    unsafe {
-                                        send_backspaces_and_unicode(del_count, &with_space);
-                                        std::thread::sleep(Duration::from_millis(20));
-                                        send_win_space();
-                                    }
-                                    std::thread::sleep(Duration::from_millis(35));
-                                    PUNTO_BUSY.store(false, Ordering::SeqCst);
-                                });
-                            }
-                        }
-                    }
-                } else if matches!(
-                    vk,
-                    VK_RETURN
-                        | VK_TAB
-                        | VK_ESCAPE
-                        | VK_LEFT
-                        | VK_RIGHT
-                        | VK_UP
-                        | VK_DOWN
-                        | VK_HOME
-                        | VK_END
-                        | VK_DELETE
-                ) {
-                    buf.chars.clear();
+                // Combine GetAsyncKeyState with recent hook-stream modifier tracking (< 2.5s)
+                // so fast Ctrl+Q taps and RDP input bursts never miss modifier state!
+                let recent_hook =
+                    (kb.time as u64).wrapping_sub(HOOK_MOD_TIME.load(Ordering::Relaxed)) < 2500;
+                let hbits = if recent_hook {
+                    HOOK_MOD_BITS.load(Ordering::Relaxed)
                 } else {
-                    // Translate keystroke using the foreground thread's active keyboard layout
-                    let mut ks = [0u8; 256];
-                    if GetKeyboardState(&mut ks).is_ok() {
-                        if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-                            ks[VK_SHIFT.0 as usize] = 0x80;
+                    HOOK_MOD_BITS.store(0, Ordering::Relaxed);
+                    0
+                };
+                let ctrl = async_ctrl || (hbits & 0b00_0011) != 0;
+                let alt = async_alt || (hbits & 0b00_1100) != 0;
+                let shift = async_shift || (hbits & 0b11_0000) != 0;
+
+                let cur_mods: u32 = (if ctrl { 1 } else { 0 })
+                    | (if alt { 2 } else { 0 })
+                    | (if shift { 4 } else { 0 });
+
+                // 1. Screenshot region hotkey runs FIRST (never blocked by PUNTO_BUSY!)
+                if !SHOT_HK_NATIVE.load(Ordering::Relaxed) {
+                    let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
+                    if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
+                        let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
+                        if target != 0 {
+                            let _ = PostMessageW(
+                                HWND(target as *mut c_void),
+                                WM_APP_TRIGGER_SHOT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
-                        let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
-                        let hkl = GetKeyboardLayout(tid);
-                        let mut out = [0u16; 4];
-                        let n = ToUnicodeEx(kb.vkCode, kb.scanCode, &ks, &mut out, 0, hkl);
-                        if n == 1 {
-                            if let Some(ch) = char::from_u32(out[0] as u32) {
-                                if !ch.is_control() && buf.chars.len() < 32 {
-                                    buf.chars.push(ch);
+                        return LRESULT(1);
+                    }
+                }
+
+                if !PUNTO_BUSY.load(Ordering::Relaxed) {
+                    // 2. User-configured custom layout switch hotkey (e.g. CapsLock, F8, Ctrl+Space)
+                    let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
+                    if l_vk != 0 && !win && kb.vkCode == l_vk && cur_mods == LAYOUT_HK_MODS.load(Ordering::Relaxed) {
+                        if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(15));
+                                unsafe {
+                                    send_win_space();
+                                }
+                                std::thread::sleep(Duration::from_millis(40));
+                                PUNTO_BUSY.store(false, Ordering::SeqCst);
+                            });
+                        }
+                        return LRESULT(1);
+                    }
+
+                    // 3. User-configured Punto conversion hotkey (fallback if not registered via RegisterHotKey)
+                    if !PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
+                        let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
+                        if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
+                            trigger_convert_selection_or_word();
+                            return LRESULT(1);
+                        }
+                    }
+
+                    if !PUNTO_AUTO_ENABLED.load(Ordering::Relaxed) {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+
+                    let fg = GetForegroundWindow().0 as isize;
+                    if let Ok(mut buf) = WORD_BUF.try_lock() {
+                        if buf.fg_hwnd != fg {
+                            buf.fg_hwnd = fg;
+                            buf.chars.clear();
+                        }
+
+                        if ctrl || alt || win {
+                            buf.chars.clear();
+                        } else if vk == VK_BACK {
+                            buf.chars.pop();
+                        } else if vk == VK_SPACE {
+                            if !buf.chars.is_empty() {
+                                let word: String = buf.chars.iter().collect();
+                                buf.chars.clear();
+                                if let Some(converted) = should_auto_switch(&word) {
+                                    let del_count = word.chars().count() + 1;
+                                    if !PUNTO_BUSY.swap(true, Ordering::SeqCst) {
+                                        std::thread::spawn(move || {
+                                            std::thread::sleep(Duration::from_millis(20));
+                                            let with_space = format!("{} ", converted);
+                                            unsafe {
+                                                send_backspaces_and_unicode(del_count, &with_space);
+                                                std::thread::sleep(Duration::from_millis(20));
+                                                send_win_space();
+                                            }
+                                            std::thread::sleep(Duration::from_millis(35));
+                                            PUNTO_BUSY.store(false, Ordering::SeqCst);
+                                        });
+                                    }
+                                }
+                            }
+                        } else if matches!(
+                            vk,
+                            VK_RETURN
+                                | VK_TAB
+                                | VK_ESCAPE
+                                | VK_LEFT
+                                | VK_RIGHT
+                                | VK_UP
+                                | VK_DOWN
+                                | VK_HOME
+                                | VK_END
+                                | VK_DELETE
+                        ) {
+                            buf.chars.clear();
+                        } else {
+                            let mut ks = [0u8; 256];
+                            if GetKeyboardState(&mut ks).is_ok() {
+                                if shift {
+                                    ks[VK_SHIFT.0 as usize] = 0x80;
+                                }
+                                let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                                let hkl = GetKeyboardLayout(tid);
+                                let mut out = [0u16; 4];
+                                let n = ToUnicodeEx(kb.vkCode, kb.scanCode, &ks, &mut out, 0, hkl);
+                                if n == 1 {
+                                    if let Some(ch) = char::from_u32(out[0] as u32) {
+                                        if !ch.is_control() && buf.chars.len() < 32 {
+                                            buf.chars.push(ch);
+                                        }
+                                    }
                                 }
                             }
                         }

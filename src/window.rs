@@ -36,8 +36,9 @@ use crate::listing::{
 };
 use crate::ops::*;
 use crate::punto::{
-    install_punto_hook, set_custom_hotkeys, set_hotkey_recording, set_punto_auto_enabled,
-    trigger_convert_selection_or_word, uninstall_punto_hook, WM_APP_TRIGGER_SHOT,
+    ensure_punto_hook_alive, install_punto_hook, refresh_punto_hook, set_custom_hotkeys,
+    set_hotkey_recording, set_punto_auto_enabled, trigger_convert_selection_or_word,
+    uninstall_punto_hook, WM_APP_TRIGGER_SHOT,
 };
 use crate::renderer::*;
 use crate::settings::{
@@ -49,7 +50,8 @@ use crate::taskbar::{
     update_taskbar_settings,
 };
 use crate::updater::{
-    check_latest_release, download_and_apply_update, ReleaseInfo, CURRENT_VERSION,
+    check_latest_release, download_and_stage_update, spawn_staged_update, ReleaseInfo,
+    CURRENT_VERSION,
 };
 
 struct CachedInspector {
@@ -202,9 +204,24 @@ impl TabState {
     }
 }
 
+#[derive(Default)]
+struct HotkeyRegState {
+    win_e: bool,
+    win_d: bool,
+    rollback: bool,
+    punto_alt: bool,
+    punto_custom: bool,
+    shot_prt_sc: bool,
+    shot_full: bool,
+    shot_record: bool,
+    shot_custom: bool,
+    watchdog_ticks: u32,
+}
+
 struct AppState {
     renderer: Renderer,
     settings: AppSettings,
+    hotkeys: HotkeyRegState,
     favorites: Vec<FavoriteItem>,
     drives: Vec<DriveInfo>,
     tabs: Vec<TabState>,
@@ -237,6 +254,7 @@ struct AppState {
 const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
 const TIMER_DIR_RELOAD: usize = 79;
+const TIMER_HOTKEY_WATCHDOG: usize = 80;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
@@ -248,7 +266,6 @@ const HOTKEY_SHOT_RECORD: i32 = 108;
 const HOTKEY_SHOT_CUSTOM: i32 = 109;
 
 unsafe fn register_mod_vk_hotkey(hwnd: HWND, id: i32, mods: u32, vk: u32) -> bool {
-    let _ = UnregisterHotKey(hwnd, id);
     if vk == 0 {
         return false;
     }
@@ -265,23 +282,110 @@ unsafe fn register_mod_vk_hotkey(hwnd: HWND, id: i32, mods: u32, vk: u32) -> boo
     RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(win_mods), vk).is_ok()
 }
 
-unsafe fn sync_user_hotkeys(hwnd: HWND, st: &AppSettings, prt_sc_native: bool) {
-    let punto_native = register_mod_vk_hotkey(
-        hwnd,
+unsafe fn unregister_all_hotkeys(hwnd: HWND, hk: &mut HotkeyRegState) {
+    for id in [
+        HOTKEY_WIN_E,
+        HOTKEY_WIN_D,
+        HOTKEY_ROLLBACK,
         HOTKEY_PUNTO_PAUSE,
-        st.punto_hotkey_mods,
-        st.punto_hotkey_vk,
-    );
-    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
-    let shot_native = if st.shot_hotkey_mods == 0 && st.shot_hotkey_vk == VK_SNAPSHOT.0 as u32 {
-        prt_sc_native
-    } else {
-        register_mod_vk_hotkey(
+        HOTKEY_PUNTO_ALT,
+        HOTKEY_SHOT_REGION,
+        HOTKEY_SHOT_CUSTOM,
+        HOTKEY_SHOT_FULL,
+        HOTKEY_SHOT_RECORD,
+    ] {
+        let _ = UnregisterHotKey(hwnd, id);
+    }
+    *hk = HotkeyRegState::default();
+}
+
+/// Ensures all system and user-configured global hotkeys (including custom screenshot keys like
+/// `Ctrl+Q`) are registered via Win32 `RegisterHotKey`, automatically retrying any key that was
+/// temporarily held by an exiting process during self-update, and syncing `WH_KEYBOARD_LL` fallback.
+unsafe fn ensure_all_hotkeys(
+    hwnd: HWND,
+    st: &AppSettings,
+    hk: &mut HotkeyRegState,
+    reset_custom: bool,
+) {
+    if reset_custom {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
+        hk.punto_custom = false;
+        hk.shot_custom = false;
+    }
+    if !hk.win_e {
+        hk.win_e = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32).is_ok();
+    }
+    if !hk.win_d {
+        hk.win_d = RegisterHotKey(hwnd, HOTKEY_WIN_D, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'D' as u32).is_ok();
+    }
+    if !hk.rollback {
+        hk.rollback = RegisterHotKey(
             hwnd,
-            HOTKEY_SHOT_CUSTOM,
-            st.shot_hotkey_mods,
-            st.shot_hotkey_vk,
+            HOTKEY_ROLLBACK,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+            b'R' as u32,
         )
+        .is_ok();
+    }
+    if !hk.punto_alt {
+        hk.punto_alt = RegisterHotKey(
+            hwnd,
+            HOTKEY_PUNTO_ALT,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
+            b'L' as u32,
+        )
+        .is_ok();
+    }
+    if !hk.shot_prt_sc {
+        hk.shot_prt_sc = RegisterHotKey(
+            hwnd,
+            HOTKEY_SHOT_REGION,
+            HOT_KEY_MODIFIERS(MOD_NOREPEAT.0),
+            VK_SNAPSHOT.0 as u32,
+        )
+        .is_ok();
+    }
+    if !hk.shot_full {
+        hk.shot_full = RegisterHotKey(
+            hwnd,
+            HOTKEY_SHOT_FULL,
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0),
+            VK_SNAPSHOT.0 as u32,
+        )
+        .is_ok();
+    }
+    if !hk.shot_record {
+        hk.shot_record = RegisterHotKey(
+            hwnd,
+            HOTKEY_SHOT_RECORD,
+            HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
+            b'R' as u32,
+        )
+        .is_ok();
+    }
+    if !hk.punto_custom && st.punto_hotkey_vk != 0 {
+        hk.punto_custom = register_mod_vk_hotkey(
+            hwnd,
+            HOTKEY_PUNTO_PAUSE,
+            st.punto_hotkey_mods,
+            st.punto_hotkey_vk,
+        );
+    }
+    let is_default_prtsc = st.shot_hotkey_mods == 0 && st.shot_hotkey_vk == VK_SNAPSHOT.0 as u32;
+    let shot_native = if is_default_prtsc {
+        hk.shot_prt_sc
+    } else {
+        if !hk.shot_custom && st.shot_hotkey_vk != 0 {
+            hk.shot_custom = register_mod_vk_hotkey(
+                hwnd,
+                HOTKEY_SHOT_CUSTOM,
+                st.shot_hotkey_mods,
+                st.shot_hotkey_vk,
+            );
+        }
+        hk.shot_custom
     };
     set_custom_hotkeys(
         hwnd,
@@ -289,7 +393,7 @@ unsafe fn sync_user_hotkeys(hwnd: HWND, st: &AppSettings, prt_sc_native: bool) {
         st.layout_hotkey_vk,
         st.punto_hotkey_mods,
         st.punto_hotkey_vk,
-        punto_native,
+        hk.punto_custom,
         st.shot_hotkey_mods,
         st.shot_hotkey_vk,
         shot_native,
@@ -960,7 +1064,7 @@ impl AppState {
         let shell_mode = self.shell_mode;
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
-            let res = download_and_apply_update(&info, shell_mode);
+            let res = download_and_stage_update(&info, shell_mode);
             let boxed = Box::new(res);
             let ptr = Box::into_raw(boxed) as isize;
             unsafe {
@@ -1004,6 +1108,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
     let mut state = Box::new(AppState {
         renderer: Renderer::new()?,
         settings: settings.clone(),
+        hotkeys: HotkeyRegState::default(),
         favorites: default_favorites(),
         drives: scan_drives(),
         tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
@@ -1071,39 +1176,11 @@ pub fn run(shell_mode: bool) -> Result<()> {
         if st.settings.hide_windows_taskbar {
             set_windows_taskbar_visible(false);
         }
-        // Global hotkeys: Win+E opens Explorer, Win+D shows desktop, Ctrl+Alt+Shift+R triggers instant rollback,
-        // Pause & Ctrl+Alt+L trigger Punto Switcher conversion for selection or last word
-        let _ = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32);
-        let _ = RegisterHotKey(hwnd, HOTKEY_WIN_D, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'D' as u32);
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_ROLLBACK,
-            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
-            b'R' as u32,
-        );
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_PUNTO_ALT,
-            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0),
-            b'L' as u32,
-        );
-        // Rust Shot global hotkeys: PrintScreen (region), Ctrl+PrintScreen (full), Win+Shift+R (GIF/MP4 record)
-        let prt_sc_ok = RegisterHotKey(hwnd, HOTKEY_SHOT_REGION, HOT_KEY_MODIFIERS(MOD_NOREPEAT.0), VK_SNAPSHOT.0 as u32).is_ok();
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_SHOT_FULL,
-            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0),
-            VK_SNAPSHOT.0 as u32,
-        );
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_SHOT_RECORD,
-            HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
-            b'R' as u32,
-        );
         set_punto_auto_enabled(st.settings.punto_auto);
-        sync_user_hotkeys(hwnd, &st.settings, prt_sc_ok);
+        ensure_all_hotkeys(hwnd, &st.settings, &mut st.hotkeys, true);
         install_punto_hook();
+        // Fast 750ms first-tick watchdog reclaims any hotkeys freed by an exiting previous version!
+        let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 750, None);
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
@@ -1132,10 +1209,14 @@ pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
             let st = &mut *ptr;
+            // Release all global hotkeys BEFORE spawning elevated instance so it claims them cleanly!
+            unregister_all_hotkeys(main_hwnd, &mut st.hotkeys);
             if crate::sys_controls::relaunch_as_admin(st.shell_mode) {
+                uninstall_punto_hook();
                 st.force_exit = true;
                 let _ = DestroyWindow(main_hwnd);
             } else {
+                ensure_all_hotkeys(main_hwnd, &st.settings, &mut st.hotkeys, true);
                 st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
                 let _ = InvalidateRect(main_hwnd, None, false);
             }
@@ -1385,6 +1466,17 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
                 state.reload_current();
                 let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == TIMER_HOTKEY_WATCHDOG {
+                state.hotkeys.watchdog_ticks = state.hotkeys.watchdog_ticks.wrapping_add(1);
+                if state.hotkeys.watchdog_ticks == 1 {
+                    let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 5000, None);
+                }
+                ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, false);
+                if state.hotkeys.watchdog_ticks % 4 == 0 {
+                    refresh_punto_hook();
+                } else {
+                    ensure_punto_hook_alive();
+                }
             }
             LRESULT(0)
         }
@@ -1446,11 +1538,29 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_UPDATE_APPLIED => {
             state.update_checking = false;
-            let boxed = Box::from_raw(lparam.0 as *mut std::result::Result<(), String>);
+            let boxed = Box::from_raw(
+                lparam.0 as *mut std::result::Result<(PathBuf, Vec<String>), String>,
+            );
             match *boxed {
-                Ok(()) => {
-                    state.force_exit = true;
-                    let _ = DestroyWindow(hwnd);
+                Ok((exe_path, args)) => {
+                    // Release all global hotkeys & low-level keyboard hook FIRST so the new
+                    // version claims Ctrl+Q / PrintScreen / Win+E / Win+D on the very first try!
+                    uninstall_punto_hook();
+                    unregister_all_hotkeys(hwnd, &mut state.hotkeys);
+                    match spawn_staged_update(&exe_path, &args) {
+                        Ok(()) => {
+                            state.force_exit = true;
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(err) => {
+                            install_punto_hook();
+                            ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, true);
+                            state.update_label =
+                                format!("Ошибка обновления — повторить (v{})", CURRENT_VERSION);
+                            state.show_toast(hwnd, err);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
                 }
                 Err(err) => {
                     state.update_label = format!("Ошибка обновления — повторить (v{})", CURRENT_VERSION);
@@ -2147,7 +2257,7 @@ unsafe extern "system" fn wnd_proc(
                     let lbl = format_hotkey_label(mods, vk as u32, "PrtSc");
                     state.show_toast(hwnd, format!("Клавиша скриншота области: {}", lbl));
                 }
-                sync_user_hotkeys(hwnd, &state.settings, true);
+                ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, true);
                 state.sync_settings(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -2402,16 +2512,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
             uninstall_punto_hook();
-            let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_E);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_WIN_D);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_ROLLBACK);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_PUNTO_ALT);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_REGION);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_FULL);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_RECORD);
+            unregister_all_hotkeys(hwnd, &mut state.hotkeys);
             if state.settings.hide_windows_taskbar && !state.force_exit {
                 set_windows_taskbar_visible(true);
             }

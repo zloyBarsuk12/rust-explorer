@@ -72,8 +72,12 @@ pub fn check_latest_release() -> std::result::Result<Option<ReleaseInfo>, String
 }
 
 /// Downloads the release binary over HTTPS, verifies optional SHA-256 checksum,
-/// and performs atomic self-replacement or silent setup update.
-pub fn download_and_apply_update(info: &ReleaseInfo, shell_mode: bool) -> std::result::Result<(), String> {
+/// stages atomic self-replacement (or setup binary), and returns `(exe_path, args)` so the UI
+/// thread can release global hotkeys & hooks BEFORE spawning the new process!
+pub fn download_and_stage_update(
+    info: &ReleaseInfo,
+    shell_mode: bool,
+) -> std::result::Result<(std::path::PathBuf, Vec<String>), String> {
     let (host, path) = split_https_url(&info.download_url)
         .ok_or_else(|| "Некорректный URL релиза".to_string())?;
     let bytes = https_get_bytes(&host, &path)?;
@@ -106,13 +110,11 @@ pub fn download_and_apply_update(info: &ReleaseInfo, shell_mode: bool) -> std::r
     if info.is_installer {
         let tmp = std::env::temp_dir().join("rust-explorer-setup-update.exe");
         std::fs::write(&tmp, &bytes).map_err(|e| format!("Ошибка записи: {e}"))?;
-        let mut cmd = std::process::Command::new(&tmp);
-        cmd.arg("--silent-update");
+        let mut args = vec!["--silent-update".to_string()];
         if shell_mode {
-            cmd.arg("--replace-explorer");
+            args.push("--replace-explorer".to_string());
         }
-        cmd.spawn().map_err(|e| format!("Ошибка запуска обновления: {e}"))?;
-        return Ok(());
+        return Ok((tmp, args));
     }
 
     // Atomic self-replacement of running rust-explorer.exe
@@ -128,12 +130,22 @@ pub fn download_and_apply_update(info: &ReleaseInfo, shell_mode: bool) -> std::r
         return Err(format!("Ошибка замены exe: {e}"));
     }
 
-    let mut cmd = std::process::Command::new(&cur_exe);
+    let mut args = Vec::new();
     if shell_mode {
-        cmd.arg("--shell-mode");
+        args.push("--shell-mode".to_string());
     }
-    cmd.spawn().map_err(|e| format!("Ошибка перезапуска: {e}"))?;
-    Ok(())
+    Ok((cur_exe, args))
+}
+
+pub fn spawn_staged_update(
+    exe: &std::path::Path,
+    args: &[String],
+) -> std::result::Result<(), String> {
+    std::process::Command::new(exe)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Ошибка перезапуска: {e}"))
 }
 
 fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, String> {

@@ -116,7 +116,15 @@ impl CapturedImage {
         let total = hdr_sz + pix_sz;
 
         unsafe {
-            if OpenClipboard(None).is_err() {
+            let mut opened = false;
+            for _ in 0..15 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if !opened {
                 return false;
             }
             let _ = EmptyClipboard();
@@ -197,6 +205,10 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
             return None;
         }
         let hdc_mem = CreateCompatibleDC(hdc_screen);
+        if hdc_mem.is_invalid() {
+            ReleaseDC(None, hdc_screen);
+            return None;
+        }
         let mut bi = BITMAPINFO::default();
         bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bi.bmiHeader.biWidth = w;
@@ -206,14 +218,24 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
         bi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(hdc_mem, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+        let Ok(hbmp) = CreateDIBSection(hdc_mem, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+            return None;
+        };
         if hbmp.is_invalid() || bits_ptr.is_null() {
+            if !hbmp.is_invalid() {
+                let _ = DeleteObject(hbmp);
+            }
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
             return None;
         }
         let old = SelectObject(hdc_mem, hbmp);
-        let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT);
+        if BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT).is_err() {
+            // Fallback without CAPTUREBLT if DWM / RDP / mixed-DPI rejects layered BitBlt
+            let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
+        }
         SelectObject(hdc_mem, old);
 
         let len = (w as usize) * (h as usize) * 4;

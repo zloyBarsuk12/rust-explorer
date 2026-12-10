@@ -351,9 +351,8 @@ pub fn open_shot_editor_with_layers(
                 &dark as *const _ as *const c_void,
                 4,
             );
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
         }
+        crate::shot::overlay::force_foreground_window(hwnd, false);
     } else {
         unsafe {
             let _ = Box::from_raw(ptr);
