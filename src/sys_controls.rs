@@ -480,21 +480,499 @@ fn read_patefon_state_file() -> Option<NowPlayingInfo> {
     None
 }
 
-/// Resolves live track timeline from SMTC `raw_dur`/`raw_pos`, or falls back to a strictly
-/// playback-gated elapsed accumulator when a player (like Chromium/Electron on Windows) leaves
-/// SMTC `EndTime == 0`. Never accumulates a single millisecond when `!playing`!
+#[derive(Clone, Default, Debug)]
+pub struct UnisonJsonSession {
+    pub index: usize,
+    pub time_sec: u64,
+    pub queue_tracks: Vec<(String, u64)>,
+    pub history_tracks: Vec<(String, u64)>,
+}
+
+struct JsonCur<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonCur<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { b: s.as_bytes(), i: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    fn eat(&mut self, ch: u8) -> bool {
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&ch) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut raw = Vec::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                return Some(String::from_utf8_lossy(&raw).into_owned());
+            } else if c == b'\\' {
+                let esc = *self.b.get(self.i)?;
+                self.i += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' => raw.push(esc),
+                    b'n' => raw.push(b'\n'),
+                    b'r' => raw.push(b'\r'),
+                    b't' => raw.push(b'\t'),
+                    b'b' => raw.push(0x08),
+                    b'f' => raw.push(0x0C),
+                    b'u' => {
+                        if self.i + 4 <= self.b.len() {
+                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).ok()?;
+                            self.i += 4;
+                            if let Ok(cp) = u16::from_str_radix(hex, 16) {
+                                if let Some(ch) = char::from_u32(cp as u32) {
+                                    let mut u8b = [0u8; 4];
+                                    raw.extend_from_slice(ch.encode_utf8(&mut u8b).as_bytes());
+                                }
+                            }
+                        }
+                    }
+                    _ => raw.push(esc),
+                }
+            } else {
+                raw.push(c);
+            }
+        }
+        None
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+            while self.i < self.b.len()
+                && (self.b[self.i].is_ascii_digit() || matches!(self.b[self.i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                self.i += 1;
+            }
+            return Some(0);
+        }
+        let int_start = self.i;
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        if self.i == start {
+            return None;
+        }
+        let int_end = self.i;
+        while self.i < self.b.len()
+            && (self.b[self.i].is_ascii_digit() || matches!(self.b[self.i], b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
+            self.i += 1;
+        }
+        std::str::from_utf8(&self.b[int_start..int_end]).ok()?.parse().ok()
+    }
+
+    fn skip_value(&mut self) -> bool {
+        let Some(c) = self.peek() else { return false };
+        match c {
+            b'"' => self.parse_string().is_some(),
+            b'{' => {
+                self.i += 1;
+                if self.eat(b'}') {
+                    return true;
+                }
+                loop {
+                    if self.parse_string().is_none() || !self.eat(b':') || !self.skip_value() {
+                        return false;
+                    }
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b'}');
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                if self.eat(b']') {
+                    return true;
+                }
+                loop {
+                    if !self.skip_value() {
+                        return false;
+                    }
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b']');
+                }
+            }
+            _ => {
+                let s = self.i;
+                while self.i < self.b.len()
+                    && !matches!(self.b[self.i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    self.i += 1;
+                }
+                self.i > s
+            }
+        }
+    }
+}
+
+fn parse_unison_track_obj(cur: &mut JsonCur<'_>) -> Option<(String, u64)> {
+    if !cur.eat(b'{') {
+        return None;
+    }
+    if cur.eat(b'}') {
+        return Some((String::new(), 0));
+    }
+    let mut title = String::new();
+    let mut dur_ms = 0u64;
+    loop {
+        let k = cur.parse_string()?;
+        if !cur.eat(b':') {
+            return None;
+        }
+        match k.as_str() {
+            "title" => title = cur.parse_string().unwrap_or_default(),
+            "durationMs" => dur_ms = cur.parse_u64().unwrap_or(0),
+            _ => {
+                if !cur.skip_value() {
+                    return None;
+                }
+            }
+        }
+        if cur.eat(b',') {
+            continue;
+        }
+        if cur.eat(b'}') {
+            return Some((title.trim().to_string(), dur_ms));
+        }
+        return None;
+    }
+}
+
+/// Parses `%APPDATA%\UnisonData\unison.json` (written every 5s by Патефонъ v1.2.11+ including v1.2.14!)
+/// to recover exact `lastSession.timeSec` and exact `track.durationMs`.
+pub fn parse_unison_session_json(raw: &str) -> Option<UnisonJsonSession> {
+    let mut cur = JsonCur::new(raw);
+    if !cur.eat(b'{') {
+        return None;
+    }
+    if cur.eat(b'}') {
+        return None;
+    }
+    let mut out = UnisonJsonSession::default();
+    let mut found_settings = false;
+
+    loop {
+        let root_k = cur.parse_string()?;
+        if !cur.eat(b':') {
+            return None;
+        }
+        if root_k == "settings" && cur.eat(b'{') {
+            found_settings = true;
+            if !cur.eat(b'}') {
+                loop {
+                    let sk = cur.parse_string()?;
+                    if !cur.eat(b':') {
+                        return None;
+                    }
+                    match sk.as_str() {
+                        "lastSession" if cur.peek() == Some(b'{') => {
+                            cur.eat(b'{');
+                            if !cur.eat(b'}') {
+                                loop {
+                                    let lk = cur.parse_string()?;
+                                    if !cur.eat(b':') {
+                                        return None;
+                                    }
+                                    match lk.as_str() {
+                                        "index" => out.index = cur.parse_u64().unwrap_or(0) as usize,
+                                        "timeSec" => out.time_sec = cur.parse_u64().unwrap_or(0),
+                                        "queue" if cur.eat(b'[') => {
+                                            if !cur.eat(b']') {
+                                                loop {
+                                                    if let Some(tr) = parse_unison_track_obj(&mut cur) {
+                                                        out.queue_tracks.push(tr);
+                                                    } else if !cur.skip_value() {
+                                                        return None;
+                                                    }
+                                                    if cur.eat(b',') {
+                                                        continue;
+                                                    }
+                                                    if !cur.eat(b']') {
+                                                        return None;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            if !cur.skip_value() {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    if cur.eat(b',') {
+                                        continue;
+                                    }
+                                    if !cur.eat(b'}') {
+                                        return None;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        "history" if cur.eat(b'[') => {
+                            if !cur.eat(b']') {
+                                loop {
+                                    if out.history_tracks.len() < 30 && cur.eat(b'{') {
+                                        if !cur.eat(b'}') {
+                                            loop {
+                                                let hk = cur.parse_string()?;
+                                                if !cur.eat(b':') {
+                                                    return None;
+                                                }
+                                                if hk == "track" {
+                                                    if let Some(tr) = parse_unison_track_obj(&mut cur) {
+                                                        out.history_tracks.push(tr);
+                                                    } else if !cur.skip_value() {
+                                                        return None;
+                                                    }
+                                                } else if !cur.skip_value() {
+                                                    return None;
+                                                }
+                                                if cur.eat(b',') {
+                                                    continue;
+                                                }
+                                                if !cur.eat(b'}') {
+                                                    return None;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    } else if !cur.skip_value() {
+                                        return None;
+                                    }
+                                    if cur.eat(b',') {
+                                        continue;
+                                    }
+                                    if !cur.eat(b']') {
+                                        return None;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            if !cur.skip_value() {
+                                return None;
+                            }
+                        }
+                    }
+                    if cur.eat(b',') {
+                        continue;
+                    }
+                    if !cur.eat(b'}') {
+                        return None;
+                    }
+                    break;
+                }
+            }
+        } else if !cur.skip_value() {
+            return None;
+        }
+        if cur.eat(b',') {
+            continue;
+        }
+        let _ = cur.eat(b'}');
+        break;
+    }
+
+    if found_settings {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct UnisonJsonCache {
+    mtime_epoch_ms: u64,
+    file_len: u64,
+    parsed: Option<UnisonJsonSession>,
+    track_key: String,
+    last_seen_time_sec: u64,
+    pos_ms: u64,
+    last_tick_ms: u64,
+}
+
+/// Reads exact track `durationMs` and `lastSession.timeSec` from `%APPDATA%\UnisonData\unison.json`
+/// so even older Патефонъ builds (e.g. v1.2.14) show the true playback position (e.g. 1:08 / 3:28),
+/// including mid-song taskbar restarts and seeks!
+fn resolve_patefon_unison_json_timeline(
+    title: &str,
+    artist: &str,
+    playing: bool,
+) -> Option<(u64, u64, u64)> {
+    static CACHE: Mutex<Option<UnisonJsonCache>> = Mutex::new(None);
+    let clean_t = title.trim();
+    if clean_t.is_empty() {
+        return None;
+    }
+    let appdata = std::env::var_os("APPDATA")?;
+    let base_dir = PathBuf::from(appdata);
+    let candidates = [
+        base_dir.join("UnisonData").join("unison.json"),
+        base_dir.join("Патефонъ").join("unison.json"),
+        base_dir.join("unison").join("unison.json"),
+    ];
+    let path = candidates.iter().find(|p| p.exists())?;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_epoch_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let file_len = meta.len();
+
+    let now_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let now_tick = unsafe { GetTickCount64() };
+
+    let mut guard = CACHE.lock().ok()?;
+    let st = guard.get_or_insert_with(UnisonJsonCache::default);
+
+    if st.mtime_epoch_ms != mtime_epoch_ms || st.file_len != file_len || st.parsed.is_none() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Some(parsed) = parse_unison_session_json(&raw) {
+                st.mtime_epoch_ms = mtime_epoch_ms;
+                st.file_len = file_len;
+                st.parsed = Some(parsed);
+            }
+        }
+    }
+
+    let sess = st.parsed.as_ref()?;
+    // 1. Resolve exact track durationMs from active queue slot, history, or queue scan
+    let dur_ms = sess
+        .queue_tracks
+        .get(sess.index)
+        .filter(|(qt, d)| *d > 0 && qt.eq_ignore_ascii_case(clean_t))
+        .map(|(_, d)| *d)
+        .or_else(|| {
+            sess.history_tracks
+                .iter()
+                .find(|(ht, d)| *d > 0 && ht.eq_ignore_ascii_case(clean_t))
+                .map(|(_, d)| *d)
+        })
+        .or_else(|| {
+            sess.queue_tracks
+                .iter()
+                .find(|(qt, d)| *d > 0 && qt.eq_ignore_ascii_case(clean_t))
+                .map(|(_, d)| *d)
+        })
+        .unwrap_or(0);
+    if dur_ms == 0 {
+        return None;
+    }
+
+    let is_active_session_track = sess
+        .queue_tracks
+        .get(sess.index)
+        .map(|(qt, _)| qt.eq_ignore_ascii_case(clean_t))
+        .unwrap_or(false)
+        || sess
+            .history_tracks
+            .first()
+            .map(|(ht, _)| ht.eq_ignore_ascii_case(clean_t))
+            .unwrap_or(false);
+
+    let key = format!("{}|{}", artist.trim(), clean_t);
+    let mtime_age_ms = now_epoch_ms.saturating_sub(st.mtime_epoch_ms);
+    let saved_ms = (sess.time_sec * 1000).min(dur_ms);
+
+    if st.track_key != key {
+        st.track_key = key;
+        st.last_seen_time_sec = sess.time_sec;
+        st.pos_ms = if is_active_session_track {
+            if playing && mtime_age_ms <= 8_500 {
+                saved_ms.saturating_add(mtime_age_ms).min(dur_ms)
+            } else {
+                saved_ms
+            }
+        } else {
+            0
+        };
+        st.last_tick_ms = if playing { now_tick } else { 0 };
+    } else {
+        if playing {
+            if st.last_tick_ms > 0 && now_tick > st.last_tick_ms {
+                let dt = (now_tick - st.last_tick_ms).min(3_500);
+                st.pos_ms = st.pos_ms.saturating_add(dt).min(dur_ms);
+            }
+            st.last_tick_ms = now_tick;
+        } else {
+            st.last_tick_ms = 0;
+        }
+
+        // Re-anchor whenever Патефонъ's 5s onListenTick writes a changed `timeSec` (catches seeks & prevents drift!)
+        if is_active_session_track && sess.time_sec != st.last_seen_time_sec {
+            st.last_seen_time_sec = sess.time_sec;
+            let fresh_ms = if playing && mtime_age_ms <= 6_500 {
+                saved_ms.saturating_add(mtime_age_ms.min(2_500)).min(dur_ms)
+            } else {
+                saved_ms
+            };
+            st.pos_ms = fresh_ms;
+        }
+    }
+
+    Some((st.pos_ms.min(dur_ms), dur_ms, if playing { now_tick } else { 0 }))
+}
+
+/// Resolves live track timeline from SMTC `raw_dur`/`raw_pos`, or Патефонъ's `unison.json`
+/// (`lastSession.timeSec` + `durationMs`), or falls back to a strictly playback-gated accumulator.
 fn resolve_track_timeline_smart(
     title: &str,
     artist: &str,
     raw_pos: u64,
     raw_dur: u64,
     playing: bool,
+    is_patefon: bool,
 ) -> (u64, u64, u64) {
     static FALLBACK_TL: Mutex<(String, u64, u64)> = Mutex::new((String::new(), 0, 0));
     let now = unsafe { GetTickCount64() };
     if raw_dur > 0 {
         let clamped_pos = raw_pos.min(raw_dur);
         return (clamped_pos, raw_dur, if playing { now } else { 0 });
+    }
+    if is_patefon {
+        if let Some(exact) = resolve_patefon_unison_json_timeline(title, artist, playing) {
+            return exact;
+        }
     }
     let t = title.trim();
     let a = artist.trim();
@@ -589,8 +1067,50 @@ fn friendly_player_name(raw: &str) -> String {
     }
 }
 
+fn is_browser_app_id(id: &str) -> bool {
+    let l = id.to_lowercase();
+    l.contains("firefox") || l.contains("chrome") || l.contains("msedge") || l.contains("opera") || l.contains("yandex.browser") || l.contains("brave")
+}
+
+fn get_patefon_window_track() -> Option<(String, String)> {
+    let (hwnd, _) = find_patefon_window_and_pid()?;
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    let raw_t = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+    if raw_t.is_empty() || raw_t.eq_ignore_ascii_case("Патефонъ") {
+        return None;
+    }
+    Some(parse_window_track_title(&raw_t, "Патефонъ"))
+}
+
+fn smtc_session_matches_patefon_title(
+    s: &GlobalSystemMediaTransportControlsSession,
+    app_id: &str,
+    patefon_track: Option<&(String, String)>,
+) -> bool {
+    if is_non_player_audio_exe(app_id) || is_browser_app_id(app_id) {
+        return false;
+    }
+    let Some((_, pt)) = patefon_track else {
+        return false;
+    };
+    if pt.is_empty() {
+        return false;
+    }
+    s.TryGetMediaPropertiesAsync()
+        .ok()
+        .and_then(|op| op.get().ok())
+        .and_then(|pr| pr.Title().ok())
+        .map(|t| t.to_string().trim().eq_ignore_ascii_case(pt))
+        .unwrap_or(false)
+}
+
 fn pick_best_smtc_session(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    patefon_track: Option<&(String, String)>,
 ) -> Option<(GlobalSystemMediaTransportControlsSession, bool, String)> {
     let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession, bool, String)> = None;
     let only_patefon = is_media_only_patefon();
@@ -598,21 +1118,28 @@ fn pick_best_smtc_session(
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             let Ok(s) = sessions.GetAt(i) else { continue };
-            let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let raw_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let direct_pat = is_patefon_id(&raw_id);
+            let title_pat = !direct_pat && smtc_session_matches_patefon_title(&s, &raw_id, patefon_track);
             if only_patefon {
-                if !is_patefon_id(&app_id) {
+                if !direct_pat && !title_pat {
                     continue;
                 }
-            } else if is_non_player_audio_exe(&app_id) {
+            } else if is_non_player_audio_exe(&raw_id) {
                 continue;
             }
+            let eff_id = if direct_pat || title_pat {
+                "Патефонъ".to_string()
+            } else {
+                raw_id
+            };
             let playing = s
                 .GetPlaybackInfo()
                 .ok()
                 .and_then(|pi| pi.PlaybackStatus().ok())
                 .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                 .unwrap_or(false);
-            let dedicated = is_dedicated_player_id(&app_id);
+            let dedicated = direct_pat || title_pat || is_dedicated_player_id(&eff_id);
             let score = match (playing, dedicated) {
                 (true, true) => 4,
                 (true, false) => 3,
@@ -620,7 +1147,7 @@ fn pick_best_smtc_session(
                 (false, false) => 1,
             };
             if best.as_ref().map(|(sc, _, _, _)| score > *sc).unwrap_or(true) {
-                best = Some((score, s, playing, app_id));
+                best = Some((score, s, playing, eff_id));
             }
         }
     }
@@ -628,21 +1155,28 @@ fn pick_best_smtc_session(
         return Some((s, pl, id));
     }
     let s = mgr.GetCurrentSession().ok()?;
-    let app_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let raw_id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let direct_pat = is_patefon_id(&raw_id);
+    let title_pat = !direct_pat && smtc_session_matches_patefon_title(&s, &raw_id, patefon_track);
     if only_patefon {
-        if !is_patefon_id(&app_id) {
+        if !direct_pat && !title_pat {
             return None;
         }
-    } else if is_non_player_audio_exe(&app_id) {
+    } else if is_non_player_audio_exe(&raw_id) {
         return None;
     }
+    let eff_id = if direct_pat || title_pat {
+        "Патефонъ".to_string()
+    } else {
+        raw_id
+    };
     let playing = s
         .GetPlaybackInfo()
         .ok()
         .and_then(|pi| pi.PlaybackStatus().ok())
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
-    Some((s, playing, app_id))
+    Some((s, playing, eff_id))
 }
 
 fn query_now_playing_once() -> NowPlayingInfo {
@@ -660,19 +1194,24 @@ fn query_now_playing_once() -> NowPlayingInfo {
         }
     }
 
+    let patefon_win_track = get_patefon_window_track();
+
     // 1. Try Windows SMTC first if there is an actively Playing session (or dedicated player session)
     let mut smtc_paused_fallback: Option<NowPlayingInfo> = patefon_paused_fallback;
     if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
         if let Ok(mgr) = op.get() {
-            if let Some((session, smtc_playing, app_id)) = pick_best_smtc_session(&mgr) {
+            if let Some((session, smtc_playing, app_id)) =
+                pick_best_smtc_session(&mgr, patefon_win_track.as_ref())
+            {
                 if let Ok(prop_op) = session.TryGetMediaPropertiesAsync() {
                     if let Ok(props) = prop_op.get() {
                         let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
                         if !title.is_empty() || !artist.is_empty() {
+                            let is_pat = is_patefon_id(&app_id);
                             // If Chromium's SMTC status momentarily lags while Патефонъ is audibly outputting samples, detect it
                             let playing = smtc_playing
-                                || (is_patefon_id(&app_id) && get_player_audio_peak_level() > 0.0025);
+                                || (is_pat && get_player_audio_peak_level() > 0.0025);
                             let (raw_pos, raw_dur) = session
                                 .GetTimelineProperties()
                                 .ok()
@@ -710,8 +1249,14 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                     (live_pos, end)
                                 })
                                 .unwrap_or((0, 0));
-                            let (pos_ms, dur_ms, updated_at_ms) =
-                                resolve_track_timeline_smart(&title, &artist, raw_pos, raw_dur, playing);
+                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline_smart(
+                                &title,
+                                &artist,
+                                raw_pos,
+                                raw_dur,
+                                playing,
+                                is_pat,
+                            );
                             let info = NowPlayingInfo {
                                 title,
                                 artist,
@@ -760,8 +1305,15 @@ fn query_now_playing_once() -> NowPlayingInfo {
                             } else {
                                 artist
                             };
-                            let (pos_ms, dur_ms, updated_at_ms) =
-                                resolve_track_timeline_smart(&title, &artist_final, 0, 0, playing);
+                            let is_pat = is_patefon_id(&exe_s) || player == "Патефонъ";
+                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline_smart(
+                                &title,
+                                &artist_final,
+                                0,
+                                0,
+                                playing,
+                                is_pat,
+                            );
                             return NowPlayingInfo {
                                 title,
                                 artist: artist_final,
@@ -965,7 +1517,8 @@ fn try_smtc_media_key(kind: u8, only_if_playing: bool) -> bool {
     let Ok(mgr) = op.get() else {
         return false;
     };
-    let Some((session, playing, _)) = pick_best_smtc_session(&mgr) else {
+    let pat_tr = get_patefon_window_track();
+    let Some((session, playing, _)) = pick_best_smtc_session(&mgr, pat_tr.as_ref()) else {
         return false;
     };
     if only_if_playing && !playing {
@@ -1715,19 +2268,37 @@ mod tests {
         assert_eq!(no_dur.live_progress(), 0.0);
 
         // Paused before first Play (raw_dur == 0, !playing) -> zero duration, zero bar
-        let (p0, d0, u0) =
-            resolve_track_timeline_smart("Подари мне этот мир", "Евгений Крылатов", 0, 0, false);
+        let (p0, d0, u0) = resolve_track_timeline_smart(
+            "Подари мне этот мир",
+            "Евгений Крылатов",
+            0,
+            0,
+            false,
+            false,
+        );
         assert_eq!((p0, d0, u0), (0, 0, 0));
 
         // Active playback even when Chromium SMTC leaves raw_dur == 0 -> visible real-time duration!
-        let (_p1, d1, u1) =
-            resolve_track_timeline_smart("Dreaming Wide Awake", "Poets of the Fall", 0, 0, true);
+        let (_p1, d1, u1) = resolve_track_timeline_smart(
+            "Dreaming Wide Awake",
+            "Poets of the Fall",
+            0,
+            0,
+            true,
+            false,
+        );
         assert!(d1 >= 210_000);
         assert!(u1 > 0);
 
         // Exact duration when paused -> frozen timestamp (updated_at_ms == 0)
-        let (pp, dp, up) =
-            resolve_track_timeline_smart("Подари мне этот мир", "Евгений Крылатов", 3_000, 151_000, false);
+        let (pp, dp, up) = resolve_track_timeline_smart(
+            "Подари мне этот мир",
+            "Евгений Крылатов",
+            3_000,
+            151_000,
+            false,
+            false,
+        );
         assert_eq!((pp, dp, up), (3_000, 151_000, 0));
         let paused = NowPlayingInfo {
             title: "Подари мне этот мир".to_string(),
@@ -1769,6 +2340,56 @@ mod tests {
 
         // Incomplete mid-write rejected
         assert!(parse_patefon_state_tsv("PATEFON_V1\n1\n4000", 100_000, 1).is_none());
+    }
+
+    #[test]
+    fn parses_unison_json_last_session_and_history_duration_and_time() {
+        let sample = r#"{
+  "settings": {
+    "theme": "vinyl",
+    "history": [
+      {
+        "track": {
+          "key": "sixpence:kiss-me",
+          "title": "Kiss Me",
+          "artists": ["Sixpence None The Richer"],
+          "album": "Sixpence None The Richer",
+          "durationMs": 208600
+        },
+        "playedAt": 1765380800000,
+        "count": 3
+      }
+    ],
+    "totalListenSec": 540,
+    "lastSession": {
+      "queue": [
+        {
+          "key": "tarja:die-alive",
+          "title": "Die Alive",
+          "artists": ["Tarja"],
+          "durationMs": 244000
+        },
+        {
+          "key": "sixpence:kiss-me",
+          "title": "Kiss Me",
+          "artists": ["Sixpence None The Richer"],
+          "durationMs": 208600
+        }
+      ],
+      "index": 1,
+      "timeSec": 68
+    }
+  },
+  "secrets": {
+    "yandex": "enc:AAA=="
+  }
+}"#;
+        let sess = parse_unison_session_json(sample).expect("valid unison.json");
+        assert_eq!(sess.index, 1);
+        assert_eq!(sess.time_sec, 68);
+        assert_eq!(sess.queue_tracks.len(), 2);
+        assert_eq!(sess.queue_tracks[1], ("Kiss Me".to_string(), 208_600));
+        assert_eq!(sess.history_tracks[0], ("Kiss Me".to_string(), 208_600));
     }
 
     #[test]

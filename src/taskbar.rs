@@ -2079,7 +2079,7 @@ impl TaskbarState {
             let compact_w = 84.0;
             let avail_w = (rx - x - 6.0).max(0.0);
             let use_expanded = has_meta && avail_w >= 146.0;
-            let med_w = if use_expanded { avail_w.min(212.0) } else { compact_w };
+            let med_w = if use_expanded { avail_w.min(238.0) } else { compact_w };
             let med_r = D2D_RECT_F { left: rx - med_w, top: 7.0, right: rx, bottom: h - 7.0 };
             if med_r.left > x + 6.0 {
                 unsafe {
