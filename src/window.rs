@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE,
     VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_MENU, VK_N, VK_NEXT,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SNAPSHOT,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SNAPSHOT,
     VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -247,10 +247,10 @@ const HOTKEY_SHOT_FULL: i32 = 107;
 const HOTKEY_SHOT_RECORD: i32 = 108;
 const HOTKEY_SHOT_CUSTOM: i32 = 109;
 
-unsafe fn sync_custom_shot_hotkey(hwnd: HWND, mods: u32, vk: u32) {
-    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
-    if vk == 0 || (mods == 0 && vk == VK_SNAPSHOT.0 as u32) {
-        return;
+unsafe fn register_mod_vk_hotkey(hwnd: HWND, id: i32, mods: u32, vk: u32) -> bool {
+    let _ = UnregisterHotKey(hwnd, id);
+    if vk == 0 {
+        return false;
     }
     let mut win_mods = MOD_NOREPEAT.0;
     if (mods & 1) != 0 {
@@ -262,7 +262,38 @@ unsafe fn sync_custom_shot_hotkey(hwnd: HWND, mods: u32, vk: u32) {
     if (mods & 4) != 0 {
         win_mods |= MOD_SHIFT.0;
     }
-    let _ = RegisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM, HOT_KEY_MODIFIERS(win_mods), vk);
+    RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(win_mods), vk).is_ok()
+}
+
+unsafe fn sync_user_hotkeys(hwnd: HWND, st: &AppSettings, prt_sc_native: bool) {
+    let punto_native = register_mod_vk_hotkey(
+        hwnd,
+        HOTKEY_PUNTO_PAUSE,
+        st.punto_hotkey_mods,
+        st.punto_hotkey_vk,
+    );
+    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
+    let shot_native = if st.shot_hotkey_mods == 0 && st.shot_hotkey_vk == VK_SNAPSHOT.0 as u32 {
+        prt_sc_native
+    } else {
+        register_mod_vk_hotkey(
+            hwnd,
+            HOTKEY_SHOT_CUSTOM,
+            st.shot_hotkey_mods,
+            st.shot_hotkey_vk,
+        )
+    };
+    set_custom_hotkeys(
+        hwnd,
+        st.layout_hotkey_mods,
+        st.layout_hotkey_vk,
+        st.punto_hotkey_mods,
+        st.punto_hotkey_vk,
+        punto_native,
+        st.shot_hotkey_mods,
+        st.shot_hotkey_vk,
+        shot_native,
+    );
 }
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
@@ -1050,7 +1081,6 @@ pub fn run(shell_mode: bool) -> Result<()> {
             HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
             b'R' as u32,
         );
-        let _ = RegisterHotKey(hwnd, HOTKEY_PUNTO_PAUSE, HOT_KEY_MODIFIERS(MOD_NOREPEAT.0), VK_PAUSE.0 as u32);
         let _ = RegisterHotKey(
             hwnd,
             HOTKEY_PUNTO_ALT,
@@ -1058,7 +1088,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
             b'L' as u32,
         );
         // Rust Shot global hotkeys: PrintScreen (region), Ctrl+PrintScreen (full), Win+Shift+R (GIF/MP4 record)
-        let _ = RegisterHotKey(hwnd, HOTKEY_SHOT_REGION, HOT_KEY_MODIFIERS(MOD_NOREPEAT.0), VK_SNAPSHOT.0 as u32);
+        let prt_sc_ok = RegisterHotKey(hwnd, HOTKEY_SHOT_REGION, HOT_KEY_MODIFIERS(MOD_NOREPEAT.0), VK_SNAPSHOT.0 as u32).is_ok();
         let _ = RegisterHotKey(
             hwnd,
             HOTKEY_SHOT_FULL,
@@ -1072,16 +1102,7 @@ pub fn run(shell_mode: bool) -> Result<()> {
             b'R' as u32,
         );
         set_punto_auto_enabled(st.settings.punto_auto);
-        set_custom_hotkeys(
-            hwnd,
-            st.settings.layout_hotkey_mods,
-            st.settings.layout_hotkey_vk,
-            st.settings.punto_hotkey_mods,
-            st.settings.punto_hotkey_vk,
-            st.settings.shot_hotkey_mods,
-            st.settings.shot_hotkey_vk,
-        );
-        sync_custom_shot_hotkey(hwnd, st.settings.shot_hotkey_mods, st.settings.shot_hotkey_vk);
+        sync_user_hotkeys(hwnd, &st.settings, prt_sc_ok);
         install_punto_hook();
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
@@ -1133,6 +1154,24 @@ pub fn toggle_punto_auto_from_taskbar(main_hwnd: HWND) {
             st.settings.punto_auto = !st.settings.punto_auto;
             set_punto_auto_enabled(st.settings.punto_auto);
             st.sync_settings(main_hwnd);
+        }
+    }
+}
+
+pub fn toggle_media_only_patefon_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        let next = !crate::sys_controls::is_media_only_patefon();
+        crate::sys_controls::set_media_only_patefon(next);
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.media_only_patefon = !st.settings.media_only_patefon;
+            crate::sys_controls::set_media_only_patefon(st.settings.media_only_patefon);
+            st.sync_settings(main_hwnd);
+            let _ = InvalidateRect(main_hwnd, None, false);
         }
     }
 }
@@ -2108,16 +2147,7 @@ unsafe extern "system" fn wnd_proc(
                     let lbl = format_hotkey_label(mods, vk as u32, "PrtSc");
                     state.show_toast(hwnd, format!("Клавиша скриншота области: {}", lbl));
                 }
-                set_custom_hotkeys(
-                    hwnd,
-                    state.settings.layout_hotkey_mods,
-                    state.settings.layout_hotkey_vk,
-                    state.settings.punto_hotkey_mods,
-                    state.settings.punto_hotkey_vk,
-                    state.settings.shot_hotkey_mods,
-                    state.settings.shot_hotkey_vk,
-                );
-                sync_custom_shot_hotkey(hwnd, state.settings.shot_hotkey_mods, state.settings.shot_hotkey_vk);
+                sync_user_hotkeys(hwnd, &state.settings, true);
                 state.sync_settings(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -2275,17 +2305,17 @@ unsafe extern "system" fn wnd_proc(
                 state.settings_open = !state.settings_open;
             } else if ctrl && vk == VK_OEM_PLUS.0 {
                 state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
-                state.settings.save();
+                state.sync_settings(hwnd);
                 state.clamp_scroll();
                 state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
             } else if ctrl && vk == VK_OEM_MINUS.0 {
                 state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
-                state.settings.save();
+                state.sync_settings(hwnd);
                 state.clamp_scroll();
                 state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
             } else if ctrl && vk == VK_0.0 {
                 state.settings.font_scale = 1.10;
-                state.settings.save();
+                state.sync_settings(hwnd);
                 state.clamp_scroll();
                 state.show_toast(hwnd, "Шрифт сброшен (110%)");
             } else if ctrl && vk == VK_T.0 {

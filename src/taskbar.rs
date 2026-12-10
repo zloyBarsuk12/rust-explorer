@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
     REG_SZ,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,8 +38,9 @@ use crate::tray_host::{
     take_pending_toast, TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
-    build_background_tray_menu, create_tray_popup, show_tray_toast, toggle_media_card,
-    toggle_tray_popup, update_media_card_info, update_tray_popup_settings,
+    build_background_tray_menu, create_tray_popup, destroy_aux_popups, hide_media_card,
+    show_tray_toast, toggle_media_card, toggle_tray_popup, update_media_card_info,
+    update_tray_popup_settings,
 };
 use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
@@ -359,6 +360,7 @@ pub struct TaskbarState {
     vol_muted: bool,
     audio_playing: bool,
     audio_hold_ticks: u8,
+    media_opt_until_ms: u64,
     now_playing: NowPlayingInfo,
     vinyl_angle: f32,
     viz_level: f32,
@@ -408,6 +410,26 @@ unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
     );
 }
 
+/// Restores the primary monitor's desktop WorkArea when Rust Taskbar is disabled, rolled back,
+/// or switched to showing the native Windows taskbar.
+unsafe fn restore_default_work_area() {
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+    let mut target_bottom = sh;
+    if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+        if !tray.0.is_null() && IsWindowVisible(tray).as_bool() {
+            let mut rc = RECT::default();
+            if GetWindowRect(tray, &mut rc).is_ok() {
+                let th = rc.bottom - rc.top;
+                if th > 16 && th < 160 && rc.top >= sh - 180 {
+                    target_bottom = rc.top;
+                }
+            }
+        }
+    }
+    ensure_work_area(sw, target_bottom);
+}
+
 pub fn set_windows_taskbar_visible(visible: bool) {
     unsafe {
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
@@ -420,6 +442,9 @@ pub fn set_windows_taskbar_visible(visible: bool) {
             if !hwnd2.0.is_null() {
                 let _ = ShowWindow(hwnd2, cmd);
             }
+        }
+        if visible {
+            restore_default_work_area();
         }
     }
 }
@@ -758,6 +783,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         vol_muted: muted,
         audio_playing: false,
         audio_hold_ticks: 0,
+        media_opt_until_ms: 0,
         now_playing: NowPlayingInfo::default(),
         vinyl_angle: 0.0,
         viz_level: 0.0,
@@ -886,6 +912,8 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         if settings.taskbar_enabled && settings.hide_windows_taskbar {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
             ensure_work_area(sw, y);
+        } else {
+            restore_default_work_area();
         }
         apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
         let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -1102,24 +1130,27 @@ fn refresh_windows(state: &mut TaskbarState) {
     state.vol_pct = (vol * 100.0).round() as u32;
     state.vol_muted = muted;
     if state.settings.widget_media {
-        let np = get_now_playing();
-        let smtc_playing = np.playing;
-        let has_np = !np.title.is_empty() || !np.artist.is_empty();
-        state.now_playing = np;
-        if state.settings.media_only_patefon || has_np {
-            // Trust the player's own playback state so sounds from Firefox/Bitrix never
-            // falsely spin the vinyl or advance the progress bar while Patefon is paused!
-            state.audio_playing = smtc_playing;
-            state.audio_hold_ticks = 0;
-        } else {
-            let peak = get_audio_peak_level();
-            if smtc_playing || peak > 0.0005 {
-                state.audio_playing = true;
-                state.audio_hold_ticks = 3;
-            } else if state.audio_hold_ticks > 0 {
-                state.audio_hold_ticks -= 1;
+        let now_ms = unsafe { GetTickCount64() };
+        if now_ms >= state.media_opt_until_ms {
+            let np = get_now_playing();
+            let smtc_playing = np.playing;
+            let has_np = !np.title.is_empty() || !np.artist.is_empty();
+            state.now_playing = np;
+            if state.settings.media_only_patefon || has_np {
+                // Trust the player's own playback state so sounds from Firefox/Bitrix never
+                // falsely spin the vinyl or advance the progress bar while Patefon is paused!
+                state.audio_playing = smtc_playing;
+                state.audio_hold_ticks = 0;
             } else {
-                state.audio_playing = false;
+                let peak = get_cached_audio_peak();
+                if smtc_playing || peak > 0.0008 {
+                    state.audio_playing = true;
+                    state.audio_hold_ticks = 2;
+                } else if state.audio_hold_ticks > 0 {
+                    state.audio_hold_ticks -= 1;
+                } else {
+                    state.audio_playing = false;
+                }
             }
         }
     }
@@ -2993,6 +3024,7 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
 }
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
+    hide_media_card();
     for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
         if !h.0.is_null() {
             let _ = ShowWindow(h, SW_HIDE);
@@ -3057,12 +3089,15 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_APP_MEDIA_INFO => {
             let np = get_now_playing();
+            state.media_opt_until_ms = 0;
             if state.settings.media_only_patefon || !np.title.is_empty() || !np.artist.is_empty() {
                 state.audio_playing = np.playing;
                 state.audio_hold_ticks = 0;
             } else if np.playing {
                 state.audio_playing = true;
-                state.audio_hold_ticks = 3;
+                state.audio_hold_ticks = 2;
+            } else {
+                state.audio_playing = false;
             }
             update_media_card_info(np.clone());
             state.now_playing = np;
@@ -3690,16 +3725,37 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     TaskAction::MediaKey(k) => {
                         send_media_key(k);
                         if k == 1 {
+                            let now_ms = GetTickCount64();
+                            let cur_pos = ((state.now_playing.duration_ms as f32)
+                                * state.now_playing.live_progress())
+                                .round() as u64;
                             state.audio_playing = !state.audio_playing;
-                            state.audio_hold_ticks = if state.audio_playing { 3 } else { 0 };
+                            state.audio_hold_ticks = if state.audio_playing { 2 } else { 0 };
+                            state.media_opt_until_ms = now_ms.saturating_add(1100);
+                            state.now_playing.playing = state.audio_playing;
+                            state.now_playing.position_ms = cur_pos;
+                            state.now_playing.updated_at_ms =
+                                if state.audio_playing { now_ms } else { 0 };
+                            update_media_card_info(state.now_playing.clone());
                         }
                     }
                     TaskAction::ToggleMediaCard => {
-                        hide_all_flyouts(state);
                         let cx = tb_rect.left + (((btn_left + btn_right) * 0.5) * scale) as i32;
                         let mut info = state.now_playing.clone();
                         info.playing = state.audio_playing;
-                        toggle_media_card(info, cx, tb_rect.top, hwnd, &state.settings);
+                        for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
+                            if !h.0.is_null() {
+                                let _ = ShowWindow(h, SW_HIDE);
+                            }
+                        }
+                        toggle_media_card(
+                            info,
+                            cx,
+                            tb_rect.top,
+                            hwnd,
+                            state.main_hwnd,
+                            &state.settings,
+                        );
                     }
                     TaskAction::RefreshWeather => {
                         state.weather_str.clear();
@@ -3740,6 +3796,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_DESTROY => {
             let _ = DeregisterShellHookWindow(hwnd);
             destroy_tray_host();
+            destroy_aux_popups();
             for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
                 if !h.0.is_null() {
                     let _ = DestroyWindow(h);

@@ -18,7 +18,7 @@ use crate::icons::{draw_gear_icon, hicon_to_d2d_bitmap_sized};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{
     extract_hires_exe_hicon, focus_active_media_player, get_process_exe_path,
-    is_media_only_patefon, send_media_key, set_media_only_patefon, NowPlayingInfo,
+    is_media_only_patefon, send_media_key, NowPlayingInfo,
 };
 use crate::task_menu::{show_task_menu, TmAction, TmItem};
 use crate::tray_host::{
@@ -982,11 +982,45 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 // ---------------- GLASS MEDIA CARD FLYOUT (VARIANT D) ----------------
 
 const MC_W: i32 = 316;
-const MC_H: i32 = 114;
+const MC_H: i32 = 126;
+const MC_TIMER: usize = 93;
 static MEDIA_CARD_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn hide_media_card() {
+    let raw = MEDIA_CARD_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let h = HWND(raw as *mut c_void);
+            if IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() {
+                let _ = KillTimer(h, MC_TIMER);
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+}
+
+pub fn destroy_aux_popups() {
+    for atom in [&MEDIA_CARD_HWND, &TOAST_HWND] {
+        let raw = atom.swap(0, Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let h = HWND(raw as *mut c_void);
+                if IsWindow(h).as_bool() {
+                    let _ = DestroyWindow(h);
+                }
+            }
+        }
+    }
+}
+
+fn fmt_mm_ss(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
 
 struct MediaCardState {
     hwnd: HWND,
+    main_hwnd: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
@@ -1174,12 +1208,49 @@ impl MediaCardState {
             &target,
             &artist,
             &artist_fmt,
-            D2D_RECT_F { left: 74.0, top: 47.0, right: w - 14.0, bottom: 66.0 },
+            D2D_RECT_F { left: 74.0, top: 46.0, right: w - 14.0, bottom: 64.0 },
             &b_muted,
         );
 
+        // Live song progress bar + MM:SS / MM:SS when real SMTC duration exists
+        if self.info.duration_ms > 0 {
+            let prog = self.info.live_progress();
+            let cur_ms = ((self.info.duration_ms as f32) * prog).round() as u64;
+            let time_lbl = format!("{} / {}", fmt_mm_ss(cur_ms), fmt_mm_ss(self.info.duration_ms));
+            let track_r = D2D_RECT_F { left: 14.0, top: 70.0, right: w - 88.0, bottom: 74.0 };
+            let fill_w = (track_r.right - track_r.left) * prog;
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: track_r, radiusX: 2.0, radiusY: 2.0 },
+                    &b_pill,
+                );
+                if fill_w > 1.5 {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: track_r.left,
+                                top: track_r.top,
+                                right: (track_r.left + fill_w).min(track_r.right),
+                                bottom: track_r.bottom,
+                            },
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        &b_accent,
+                    );
+                }
+            }
+            self.draw_str(
+                &target,
+                &time_lbl,
+                &player_fmt,
+                D2D_RECT_F { left: w - 82.0, top: 64.0, right: w - 12.0, bottom: 80.0 },
+                &b_muted,
+            );
+        }
+
         // Bottom transport buttons: «  ▶/❚❚  »
-        let btn_y0 = 74.0;
+        let btn_y0 = 84.0;
         let btn_y1 = h - 10.0;
         let gap = 8.0;
         let bw = (w - 28.0 - gap * 2.0) / 3.0;
@@ -1225,6 +1296,7 @@ pub fn toggle_media_card(
     anchor_x: i32,
     tb_top: i32,
     tb_hwnd: HWND,
+    main_hwnd: HWND,
     settings: &AppSettings,
 ) {
     unsafe {
@@ -1232,6 +1304,7 @@ pub fn toggle_media_card(
         if raw != 0 && IsWindow(HWND(raw as *mut c_void)).as_bool() {
             let h = HWND(raw as *mut c_void);
             if IsWindowVisible(h).as_bool() {
+                let _ = KillTimer(h, MC_TIMER);
                 let _ = ShowWindow(h, SW_HIDE);
                 return;
             }
@@ -1285,6 +1358,7 @@ pub fn toggle_media_card(
             let dpi = if d > 0 { d as f32 } else { 96.0 };
             let st = Box::new(MediaCardState {
                 hwnd: HWND::default(),
+                main_hwnd,
                 factory,
                 target: None,
                 dpi,
@@ -1345,6 +1419,7 @@ pub fn toggle_media_card(
         let phys_h = ((MC_H as f32) * scale).round() as i32;
         st.width = phys_w.max(1) as u32;
         st.height = phys_h.max(1) as u32;
+        st.main_hwnd = main_hwnd;
         st.settings = settings.clone();
         st.loaded_theme = None;
         st.info = info;
@@ -1360,6 +1435,7 @@ pub fn toggle_media_card(
         let y = (tb_top - phys_h - 10).max(8);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetTimer(hwnd, MC_TIMER, 500, None);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -1390,14 +1466,21 @@ unsafe extern "system" fn media_card_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
+                let _ = KillTimer(hwnd, MC_TIMER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == MC_TIMER && IsWindowVisible(hwnd).as_bool() && st.info.playing && st.info.duration_ms > 0 {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let hb = if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
+            let hb = if y >= 82.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
                 let bw = (w - 28.0 - 16.0) / 3.0;
                 let idx = ((x - 14.0) / (bw + 8.0)).floor() as i32;
                 if (0..=2).contains(&idx) { Some(idx as u8) } else { None }
@@ -1414,22 +1497,28 @@ unsafe extern "system" fn media_card_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             if y >= 7.0 && y <= 29.0 && x >= w - 104.0 && x <= w - 10.0 {
-                let next = !is_media_only_patefon();
-                set_media_only_patefon(next);
-                st.settings.media_only_patefon = next;
-                st.settings.save();
+                crate::window::toggle_media_only_patefon_from_taskbar(st.main_hwnd);
+                st.settings.media_only_patefon = is_media_only_patefon();
                 let _ = InvalidateRect(hwnd, None, false);
-            } else if y >= 72.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
+            } else if y >= 82.0 && y <= h - 8.0 && x >= 14.0 && x <= w - 14.0 {
                 let bw = (w - 28.0 - 16.0) / 3.0;
                 let idx = ((x - 14.0) / (bw + 8.0)).floor() as i32;
                 if (0..=2).contains(&idx) {
                     send_media_key(idx as u8);
                     if idx == 1 {
+                        let cur_ms = ((st.info.duration_ms as f32) * st.info.live_progress()).round() as u64;
                         st.info.playing = !st.info.playing;
+                        st.info.position_ms = cur_ms;
+                        st.info.updated_at_ms = if st.info.playing {
+                            windows::Win32::System::SystemInformation::GetTickCount64()
+                        } else {
+                            0
+                        };
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             } else {
+                let _ = KillTimer(hwnd, MC_TIMER);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 focus_active_media_player();
             }
@@ -1441,6 +1530,7 @@ unsafe extern "system" fn media_card_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, MC_TIMER);
             MEDIA_CARD_HWND.store(0, Ordering::Relaxed);
             let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

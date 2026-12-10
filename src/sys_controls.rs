@@ -23,7 +23,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{
-    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
     GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -230,14 +230,22 @@ impl NowPlayingInfo {
 }
 
 static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
-static TRACK_FALLBACK_STATE: Mutex<(String, u64, u64)> = Mutex::new((String::new(), 0, 0));
 static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+static MEDIA_POLLER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 static MEDIA_ONLY_PATEFON: AtomicBool = AtomicBool::new(true);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
 static CACHED_AUDIO_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
 
 pub fn get_cached_audio_peak() -> f32 {
     f32::from_bits(CACHED_AUDIO_PEAK_BITS.load(Ordering::Relaxed))
+}
+
+/// Wakes the media poller thread immediately so track title, playback status, and timeline
+/// refresh within ~100ms after Play/Pause/Next/Prev or mode toggle.
+pub fn trigger_media_poll_now() {
+    if let Some(th) = MEDIA_POLLER_THREAD.get() {
+        th.unpark();
+    }
 }
 
 pub fn set_media_only_patefon(only: bool) {
@@ -254,6 +262,7 @@ pub fn set_media_only_patefon(only: bool) {
             }
         }
     }
+    trigger_media_poll_now();
 }
 
 pub fn is_media_only_patefon() -> bool {
@@ -332,41 +341,41 @@ pub fn get_now_playing() -> NowPlayingInfo {
         .unwrap_or_default()
 }
 
-fn resolve_track_timeline(
-    title: &str,
-    artist: &str,
-    raw_pos: u64,
-    raw_dur: u64,
-    playing: bool,
-) -> (u64, u64, u64) {
-    let now = unsafe { GetTickCount64() };
-    if raw_dur > 0 {
-        return (raw_pos.min(raw_dur), raw_dur, now);
+/// Resolves live track timeline strictly from real SMTC duration & position.
+/// Never invents synthetic duration when `raw_dur == 0`, and freezes `updated_at_ms = 0`
+/// whenever `!playing` so paused tracks never drift or trigger spurious UI updates.
+fn resolve_track_timeline(raw_pos: u64, raw_dur: u64, playing: bool) -> (u64, u64, u64) {
+    if raw_dur == 0 {
+        return (0, 0, 0);
     }
-    // Player didn't publish SMTC duration: accumulate elapsed time ONLY while actively playing,
-    // freeze on pause, and show nothing at 0:00 before playback starts.
-    let key = format!("{}|{}", title, artist);
-    let est_dur = 210_000u64;
-    let acc = if let Ok(mut st) = TRACK_FALLBACK_STATE.lock() {
-        if st.0 != key {
-            st.0 = key;
-            st.1 = 0;
-            st.2 = now;
-        } else if playing {
-            let dt = now.saturating_sub(st.2).min(5_000);
-            st.1 = st.1.saturating_add(dt).min(est_dur);
-            st.2 = now;
-        } else {
-            st.2 = now;
-        }
-        st.1
+    let clamped_pos = raw_pos.min(raw_dur);
+    let stamp = if playing {
+        unsafe { GetTickCount64() }
     } else {
         0
     };
-    if acc == 0 && !playing {
-        return (0, 0, now);
+    (clamped_pos, raw_dur, stamp)
+}
+
+/// Parses a window title like `"Евгений Крылатов — Подари мне этот мир · Патефонъ"`
+/// into `(artist, title)` after stripping any trailing player suffix.
+fn parse_window_track_title(raw_t: &str, player: &str) -> (String, String) {
+    let cleaned = raw_t
+        .strip_suffix(&format!(" · {}", player))
+        .or_else(|| raw_t.strip_suffix(&format!(" — {}", player)))
+        .or_else(|| raw_t.strip_suffix(&format!(" - {}", player)))
+        .unwrap_or(raw_t)
+        .trim()
+        .to_string();
+    if let Some((a, b)) = cleaned.split_once(" — ") {
+        (a.trim().to_string(), b.trim().to_string())
+    } else if let Some((a, b)) = cleaned.split_once(" - ") {
+        (a.trim().to_string(), b.trim().to_string())
+    } else if let Some((a, b)) = cleaned.split_once(" – ") {
+        (a.trim().to_string(), b.trim().to_string())
+    } else {
+        (String::new(), cleaned)
     }
-    (acc, est_dur, now)
 }
 
 fn friendly_player_name(raw: &str) -> String {
@@ -483,12 +492,40 @@ fn query_now_playing_once() -> NowPlayingInfo {
                                 .ok()
                                 .map(|tl| {
                                     let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-                                    let pos = tl.Position().map(|t| ((t.Duration - start) / 10_000).max(0) as u64).unwrap_or(0);
-                                    let end = tl.EndTime().map(|t| ((t.Duration - start) / 10_000).max(0) as u64).unwrap_or(0);
-                                    (pos, end)
+                                    let base_pos = tl
+                                        .Position()
+                                        .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
+                                        .unwrap_or(0);
+                                    let end = tl
+                                        .EndTime()
+                                        .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
+                                        .unwrap_or(0);
+                                    // WinRT SMTC Position() is recorded at LastUpdatedTime() (UTC FILETIME ticks).
+                                    // Advance by wall-clock elapsed time ONLY when playback status is Playing!
+                                    let live_pos = if playing && end > 0 {
+                                        let last_upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
+                                        let now_ft = unsafe { GetSystemTimeAsFileTime() };
+                                        let now_univ = (((now_ft.dwHighDateTime as u64) << 32)
+                                            | (now_ft.dwLowDateTime as u64))
+                                            as i64;
+                                        if last_upd > 0 && now_univ > last_upd {
+                                            let delta_ms = ((now_univ - last_upd) / 10_000) as u64;
+                                            if delta_ms <= end.saturating_add(5_000) {
+                                                base_pos.saturating_add(delta_ms).min(end)
+                                            } else {
+                                                base_pos.min(end)
+                                            }
+                                        } else {
+                                            base_pos.min(end)
+                                        }
+                                    } else {
+                                        base_pos
+                                    };
+                                    (live_pos, end)
                                 })
                                 .unwrap_or((0, 0));
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist, raw_pos, raw_dur, playing);
+                            let (pos_ms, dur_ms, updated_at_ms) =
+                                resolve_track_timeline(raw_pos, raw_dur, playing);
                             let info = NowPlayingInfo {
                                 title,
                                 artist,
@@ -525,30 +562,17 @@ fn query_now_playing_once() -> NowPlayingInfo {
                         let raw_t = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
                         let player = friendly_player_name(&exe_s);
                         if !raw_t.is_empty() {
-                            // Strip trailing player suffix like " · Патефонъ" or " - Патефонъ"
-                            let cleaned = raw_t
-                                .strip_suffix(&format!(" · {}", player))
-                                .or_else(|| raw_t.strip_suffix(&format!(" — {}", player)))
-                                .or_else(|| raw_t.strip_suffix(&format!(" - {}", player)))
-                                .unwrap_or(&raw_t)
-                                .trim()
-                                .to_string();
-                            let (artist, title) = if let Some((a, b)) = cleaned.split_once(" — ") {
-                                (a.trim().to_string(), b.trim().to_string())
-                            } else if let Some((a, b)) = cleaned.split_once(" - ") {
-                                (a.trim().to_string(), b.trim().to_string())
-                            } else if let Some((a, b)) = cleaned.split_once(" – ") {
-                                (a.trim().to_string(), b.trim().to_string())
-                            } else {
-                                (String::new(), cleaned)
-                            };
-                            let playing = is_active_audio || get_audio_peak_level() > 0.0005;
+                            let (artist, title) = parse_window_track_title(&raw_t, &player);
+                            // Strictly use this specific player process's own WASAPI audio meter!
+                            // Never check global speaker output here (prevents Firefox/Bitrix/system sounds
+                            // or idle Electron AudioContext from falsely marking a paused track as playing).
+                            let playing = is_active_audio;
                             let artist_final = if artist.is_empty() && title.eq_ignore_ascii_case(&player) {
                                 if playing { "Воспроизведение".to_string() } else { "Пауза".to_string() }
                             } else {
                                 artist
                             };
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(&title, &artist_final, 0, 0, playing);
+                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline(0, 0, playing);
                             return NowPlayingInfo {
                                 title,
                                 artist: artist_final,
@@ -568,6 +592,56 @@ fn query_now_playing_once() -> NowPlayingInfo {
     smtc_paused_fallback.unwrap_or_default()
 }
 
+/// Reads per-process WASAPI peak level for Патефонъ in Patefon-only mode (so notifications from
+/// other apps never pulse the vinyl ring), or system playback peak in all-players mode.
+fn get_player_audio_peak_level() -> f32 {
+    if !is_media_only_patefon() {
+        return get_audio_peak_level();
+    }
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return 0.0;
+        };
+        let Ok(device) = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+        else {
+            return 0.0;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2> = device.Activate(CLSCTX_ALL, None) else {
+            return 0.0;
+        };
+        let Ok(en) = mgr.GetSessionEnumerator() else {
+            return 0.0;
+        };
+        let count = en.GetCount().unwrap_or(0);
+        let mut max_peak = 0.0f32;
+        for i in 0..count {
+            let Ok(ctrl) = en.GetSession(i) else { continue };
+            let Ok(ctrl2): Result<IAudioSessionControl2> = ctrl.cast() else { continue };
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            let is_pat = get_process_exe_path(pid)
+                .map(|p| is_patefon_id(&p.to_string_lossy()))
+                .unwrap_or(false);
+            if !is_pat {
+                continue;
+            }
+            if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                let pk = meter.GetPeakValue().unwrap_or(0.0);
+                if pk > max_peak {
+                    max_peak = pk;
+                }
+            }
+        }
+        max_peak
+    }
+}
+
 pub fn start_media_info_poller(tb_hwnd: HWND) {
     if MEDIA_POLLER_STARTED.swap(true, Ordering::Relaxed) {
         return;
@@ -585,7 +659,7 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
                 .and_then(|g| g.as_ref().map(|i| i.playing))
                 .unwrap_or(false);
             if playing {
-                let peak = get_audio_peak_level();
+                let peak = get_player_audio_peak_level();
                 CACHED_AUDIO_PEAK_BITS.store(peak.to_bits(), Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(60));
             } else {
@@ -594,29 +668,32 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
             }
         }
     });
-    std::thread::spawn(move || loop {
-        let info = query_now_playing_once();
-        let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
-            if g.as_ref() != Some(&info) {
-                *g = Some(info);
-                true
+    std::thread::spawn(move || {
+        let _ = MEDIA_POLLER_THREAD.set(std::thread::current());
+        loop {
+            let info = query_now_playing_once();
+            let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
+                if g.as_ref() != Some(&info) {
+                    *g = Some(info);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
+            };
+            if changed && raw_tb != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw_tb as *mut std::ffi::c_void),
+                        WM_APP_MEDIA_INFO,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
-        } else {
-            false
-        };
-        if changed && raw_tb != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(raw_tb as *mut std::ffi::c_void),
-                    WM_APP_MEDIA_INFO,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            std::thread::park_timeout(std::time::Duration::from_millis(1500));
         }
-        std::thread::sleep(std::time::Duration::from_millis(1500));
     });
 }
 
@@ -746,7 +823,15 @@ fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
             } else if is_non_player_audio_exe(&exe_s) {
                 continue;
             }
-            let active = ctrl.GetState().map(|s| s == AudioSessionStateActive).unwrap_or(false);
+            let state_active = ctrl.GetState().map(|s| s == AudioSessionStateActive).unwrap_or(false);
+            // Electron/WebAudio AudioContext can hold AudioSessionStateActive while silent/paused!
+            // Require real non-zero per-session audio output peak (> 0.0008) on THIS process's session.
+            let session_peak = ctrl
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0);
+            let active = state_active && session_peak > 0.0008;
             let dedicated = is_dedicated_player_id(&exe_s);
             let score = match (active, dedicated) {
                 (true, true) => 4,
@@ -917,12 +1002,20 @@ fn send_extended_media_key_input(kind: u8) {
 ///    with Patefon & global media hotkey hooks even when paused!
 pub fn send_media_key(kind: u8) {
     std::thread::spawn(move || {
+        let schedule_polls = || {
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            trigger_media_poll_now();
+            std::thread::sleep(std::time::Duration::from_millis(360));
+            trigger_media_poll_now();
+        };
         // 1. Only use SMTC directly if an SMTC session is actively playing (or Patefon-locked)
         if try_smtc_media_key(kind, !is_media_only_patefon()) {
+            schedule_polls();
             return;
         }
         // 2. Try direct WM_APPCOMMAND to the active/last WASAPI player window (or Patefon)
         if try_appcommand_to_player(kind) {
+            schedule_polls();
             return;
         }
         // 3. In "Only Patefon" mode, only send global media key if Patefon is actually running
@@ -930,6 +1023,7 @@ pub fn send_media_key(kind: u8) {
             return;
         }
         send_extended_media_key_input(kind);
+        schedule_polls();
     });
 }
 
@@ -1335,5 +1429,51 @@ pub fn month_name_ru(month: u32) -> &'static str {
         11 => "Ноябрь",
         12 => "Декабрь",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_or_zero_duration_never_advances_progress() {
+        let no_dur = NowPlayingInfo {
+            title: "Подари мне этот мир".to_string(),
+            artist: "Евгений Крылатов".to_string(),
+            player: "Патефонъ".to_string(),
+            playing: false,
+            position_ms: 0,
+            duration_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert_eq!(no_dur.live_progress(), 0.0);
+
+        let (p0, d0, u0) = resolve_track_timeline(0, 0, true);
+        assert_eq!((p0, d0, u0), (0, 0, 0));
+
+        let (pp, dp, up) = resolve_track_timeline(3_000, 151_000, false);
+        assert_eq!((pp, dp, up), (3_000, 151_000, 0));
+        let paused = NowPlayingInfo {
+            title: "Подари мне этот мир".to_string(),
+            artist: "Евгений Крылатов".to_string(),
+            player: "Патефонъ".to_string(),
+            playing: false,
+            position_ms: pp,
+            duration_ms: dp,
+            updated_at_ms: up,
+        };
+        let p_a = paused.live_progress();
+        assert!((p_a - (3_000.0 / 151_000.0)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn window_title_parser_extracts_artist_and_track() {
+        let (artist, title) = parse_window_track_title(
+            "Евгений Крылатов — Подари мне этот мир · Патефонъ",
+            "Патефонъ",
+        );
+        assert_eq!(artist, "Евгений Крылатов");
+        assert_eq!(title, "Подари мне этот мир");
     }
 }

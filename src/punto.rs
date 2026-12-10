@@ -33,8 +33,10 @@ static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
 static PUNTO_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static PUNTO_HK_VK: AtomicU32 = AtomicU32::new(0x13); // VK_PAUSE
+static PUNTO_HK_NATIVE: AtomicBool = AtomicBool::new(false);
 static SHOT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static SHOT_HK_VK: AtomicU32 = AtomicU32::new(0x2C); // VK_SNAPSHOT (PrintScreen)
+static SHOT_HK_NATIVE: AtomicBool = AtomicBool::new(false);
 static SHOT_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn set_custom_hotkeys(
@@ -43,16 +45,20 @@ pub fn set_custom_hotkeys(
     layout_vk: u32,
     punto_mods: u32,
     punto_vk: u32,
+    punto_native: bool,
     shot_mods: u32,
     shot_vk: u32,
+    shot_native: bool,
 ) {
     SHOT_TARGET_HWND.store(main_hwnd.0 as isize, Ordering::Relaxed);
     LAYOUT_HK_MODS.store(layout_mods, Ordering::Relaxed);
     LAYOUT_HK_VK.store(layout_vk, Ordering::Relaxed);
     PUNTO_HK_MODS.store(punto_mods, Ordering::Relaxed);
     PUNTO_HK_VK.store(punto_vk, Ordering::Relaxed);
+    PUNTO_HK_NATIVE.store(punto_native, Ordering::Relaxed);
     SHOT_HK_MODS.store(shot_mods, Ordering::Relaxed);
     SHOT_HK_VK.store(shot_vk, Ordering::Relaxed);
+    SHOT_HK_NATIVE.store(shot_native, Ordering::Relaxed);
 }
 
 pub fn set_hotkey_recording(recording: bool) {
@@ -547,26 +553,30 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 return LRESULT(1); // swallow original key (e.g. prevent CapsLock toggle)
             }
 
-            // 2. Check user-configured Punto conversion hotkey (default: Pause)
-            let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
-            if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
-                trigger_convert_selection_or_word();
-                return LRESULT(1);
+            // 2. Check user-configured Punto conversion hotkey (fallback if not registered via RegisterHotKey)
+            if !PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
+                let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
+                if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
+                    trigger_convert_selection_or_word();
+                    return LRESULT(1);
+                }
             }
 
-            // 3. Check user-configured Screenshot region hotkey (default: PrintScreen, e.g. Ctrl+Q)
-            let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
-            if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
-                let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
-                if target != 0 {
-                    let _ = PostMessageW(
-                        HWND(target as *mut c_void),
-                        WM_APP_TRIGGER_SHOT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+            // 3. Check user-configured Screenshot region hotkey (fallback if not registered via RegisterHotKey)
+            if !SHOT_HK_NATIVE.load(Ordering::Relaxed) {
+                let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
+                if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
+                    let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
+                    if target != 0 {
+                        let _ = PostMessageW(
+                            HWND(target as *mut c_void),
+                            WM_APP_TRIGGER_SHOT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return LRESULT(1);
                 }
-                return LRESULT(1);
             }
 
             if !PUNTO_AUTO_ENABLED.load(Ordering::Relaxed) {
