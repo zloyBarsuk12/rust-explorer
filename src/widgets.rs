@@ -509,10 +509,11 @@ impl WidgetState {
                 unsafe {
                     target.DrawLine(D2D_POINT_2F { x: 16.0, y: 152.0 }, D2D_POINT_2F { x: w - 16.0, y: 152.0 }, &b_border, 1.0, None);
                 }
-                let fan_s = match (snap.primary_rpm(), snap.gpu_fan_pct) {
-                    (Some(r), _) => format!("{} RPM", r),
-                    (None, Some(p)) => format!("GPU {}%", p),
-                    _ => "Авто".to_string(),
+                let fan_s = match (snap.primary_rpm(), snap.primary_fan_pct()) {
+                    (Some(r), _) if r > 0 => format!("{} RPM", r),
+                    (_, Some(p)) if p > 0 => format!("{}%", p),
+                    (Some(0), _) | (_, Some(0)) => "0% (Стоп)".to_string(),
+                    _ => "Нет датчика".to_string(),
                 };
                 self.draw_str(&target, "Вентиляторы", &text_fmt, D2D_RECT_F { left: 16.0, top: 158.0, right: 130.0, bottom: h - 10.0 }, &b_muted);
                 self.draw_str(&target, &fan_s, &mono_fmt, D2D_RECT_F { left: 120.0, top: 158.0, right: w - 16.0, bottom: h - 10.0 }, &b_text);

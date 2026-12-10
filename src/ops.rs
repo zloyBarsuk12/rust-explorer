@@ -357,7 +357,7 @@ fn sha256_process_block(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-fn sha256_finalize(mut state: [u32; 8], mut rem: Vec<u8>, total_len: u64) -> String {
+fn sha256_finalize_raw(mut state: [u32; 8], mut rem: Vec<u8>, total_len: u64) -> [u8; 32] {
     rem.push(0x80);
     while (rem.len() % 64) != 56 {
         rem.push(0);
@@ -368,16 +368,24 @@ fn sha256_finalize(mut state: [u32; 8], mut rem: Vec<u8>, total_len: u64) -> Str
         blk.copy_from_slice(chunk);
         sha256_process_block(&mut state, &blk);
     }
-    use std::fmt::Write;
-    let mut out = String::with_capacity(64);
-    for word in state {
-        let _ = write!(out, "{:08x}", word);
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
 }
 
-/// Computes lowercase hex SHA-256 digest of an in-memory byte slice (dependency-free).
-pub fn sha256_bytes_hex(data: &[u8]) -> String {
+fn sha256_finalize(state: [u32; 8], rem: Vec<u8>, total_len: u64) -> String {
+    let raw = sha256_finalize_raw(state, rem, total_len);
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+fn sha256_bytes_raw(data: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -389,7 +397,39 @@ pub fn sha256_bytes_hex(data: &[u8]) -> String {
         sha256_process_block(&mut state, &blk);
         offset += 64;
     }
-    sha256_finalize(state, data[offset..].to_vec(), data.len() as u64)
+    sha256_finalize_raw(state, data[offset..].to_vec(), data.len() as u64)
+}
+
+/// Computes lowercase hex SHA-256 digest of an in-memory byte slice (dependency-free).
+pub fn sha256_bytes_hex(data: &[u8]) -> String {
+    let raw = sha256_bytes_raw(data);
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+/// Computes lowercase hex HMAC-SHA256 (RFC 2104 / RFC 4231, dependency-free).
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes_raw(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in k_block {
+        inner.push(b ^ 0x36);
+        outer.push(b ^ 0x5c);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_bytes_raw(&inner);
+    outer.extend_from_slice(&inner_hash);
+    sha256_bytes_hex(&outer)
 }
 
 /// Compact dependency-free SHA-256 implementation for quick file hashing.
@@ -438,6 +478,11 @@ mod tests {
         assert_eq!(
             sha256_bytes_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
 }

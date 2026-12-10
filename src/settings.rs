@@ -375,7 +375,7 @@ impl Default for AppSettings {
             desk_drives_pos: (24, 376),
             fan_control_path: String::new(),
             fan_active_profile: String::new(),
-            fan_dataserver_port: 5555,
+            fan_dataserver_port: 8765,
             layout_hotkey_mods: 0,
             layout_hotkey_vk: 0,
             punto_hotkey_mods: 0,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -14,11 +15,15 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+};
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ops::hmac_sha256_hex;
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{get_cpu_usage_pct, get_process_exe_path, get_system_ram_info};
 
@@ -54,6 +59,8 @@ pub struct ThermalSnapshot {
     pub profiles: Vec<FanProfile>,
     pub active_profile: String,
     pub dataserver_connected: bool,
+    pub hwinfo_connected: bool,
+    pub plugin_status: String,
 }
 
 impl ThermalSnapshot {
@@ -61,26 +68,43 @@ impl ThermalSnapshot {
         self.cpu_temp_c.or(self.gpu_temp_c)
     }
 
+    /// Returns the first non-zero RPM (or first RPM if all are 0).
     pub fn primary_rpm(&self) -> Option<u32> {
         self.fans
             .iter()
-            .find_map(|f| f.rpm)
+            .filter_map(|f| f.rpm)
+            .find(|&r| r > 0)
+            .or_else(|| self.gpu_fan_rpm.filter(|&r| r > 0))
+            .or_else(|| self.fans.iter().find_map(|f| f.rpm))
             .or(self.gpu_fan_rpm)
+    }
+
+    pub fn primary_fan_pct(&self) -> Option<u32> {
+        self.fans
+            .iter()
+            .filter_map(|f| f.pct)
+            .find(|&p| p > 0)
+            .or_else(|| self.gpu_fan_pct.filter(|&p| p > 0))
+            .or_else(|| self.fans.iter().find_map(|f| f.pct))
+            .or(self.gpu_fan_pct)
     }
 
     /// Concise badge text for the taskbar thermal capsule.
     pub fn taskbar_badge(&self) -> String {
-        if let (Some(ct), Some(rpm)) = (self.cpu_temp_c, self.primary_rpm()) {
+        if let (Some(ct), Some(rpm)) = (self.cpu_temp_c, self.primary_rpm().filter(|&r| r > 0)) {
             return format!("{:.0}°C · {}", ct, rpm);
+        }
+        if let (Some(ct), Some(pct)) = (self.cpu_temp_c, self.primary_fan_pct()) {
+            return format!("{:.0}°C · {}%", ct, pct);
         }
         if let (Some(ct), Some(gt)) = (self.cpu_temp_c, self.gpu_temp_c) {
             return format!("C {:.0}° · G {:.0}°", ct, gt);
         }
         if let Some(gt) = self.gpu_temp_c {
-            if let Some(rpm) = self.primary_rpm() {
+            if let Some(rpm) = self.primary_rpm().filter(|&r| r > 0) {
                 return format!("GPU {:.0}° · {}", gt, rpm);
             }
-            if let Some(pct) = self.gpu_fan_pct {
+            if let Some(pct) = self.primary_fan_pct() {
                 return format!("GPU {:.0}° · {}%", gt, pct);
             }
             return format!("GPU {:.0}°C", gt);
@@ -95,14 +119,28 @@ impl ThermalSnapshot {
     }
 }
 
+#[derive(Default)]
+struct DataServerProfileCache {
+    profile_id: i64,
+    profile_name: String,
+    sensor_names: HashMap<String, String>,
+    control_names: HashMap<String, String>,
+}
+
 static SNAPSHOT: OnceLock<Mutex<ThermalSnapshot>> = OnceLock::new();
+static DS_CACHE: OnceLock<Mutex<DataServerProfileCache>> = OnceLock::new();
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
-static DATASERVER_PORT: AtomicU16 = AtomicU16::new(5555);
+static DATASERVER_PORT: AtomicU16 = AtomicU16::new(8765);
 static CONFIGURED_EXE: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_PROFILE_STORE: OnceLock<Mutex<String>> = OnceLock::new();
+static PLUGIN_STATUS_STORE: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn snapshot_lock() -> &'static Mutex<ThermalSnapshot> {
     SNAPSHOT.get_or_init(|| Mutex::new(ThermalSnapshot::default()))
+}
+
+fn ds_cache_lock() -> &'static Mutex<DataServerProfileCache> {
+    DS_CACHE.get_or_init(|| Mutex::new(DataServerProfileCache::default()))
 }
 
 fn configured_exe_lock() -> &'static Mutex<String> {
@@ -111,6 +149,10 @@ fn configured_exe_lock() -> &'static Mutex<String> {
 
 fn active_profile_lock() -> &'static Mutex<String> {
     ACTIVE_PROFILE_STORE.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn plugin_status_lock() -> &'static Mutex<String> {
+    PLUGIN_STATUS_STORE.get_or_init(|| Mutex::new(String::new()))
 }
 
 pub fn get_snapshot() -> ThermalSnapshot {
@@ -159,7 +201,116 @@ pub fn trigger_immediate_rescan() {
     });
 }
 
-// ---------------- DYNAMIC NVIDIA NVML (nvml.dll) ----------------
+/// Downloads the official MIT-licensed `FanControl.DataServer.dll` into FanControl's `Plugins` folder.
+pub fn trigger_install_dataserver_plugin() {
+    if let Ok(mut g) = plugin_status_lock().lock() {
+        *g = "Скачивание FanControl.DataServer.dll...".to_string();
+    }
+    if let Ok(mut s) = snapshot_lock().lock() {
+        s.plugin_status = "Скачивание FanControl.DataServer.dll...".to_string();
+    }
+    std::thread::spawn(|| {
+        let res = install_dataserver_plugin_blocking();
+        let msg = match res {
+            Ok(path) => format!("✓ Установлен ({}) — перезапустите Fan Control", path),
+            Err(e) => format!("Ошибка: {}", e),
+        };
+        if let Ok(mut g) = plugin_status_lock().lock() {
+            *g = msg.clone();
+        }
+        if let Ok(mut s) = snapshot_lock().lock() {
+            s.plugin_status = msg;
+        }
+        refresh_snapshot_now(true);
+    });
+}
+
+fn install_dataserver_plugin_blocking() -> std::result::Result<String, String> {
+    let (exe_opt, _) = locate_fancontrol_exe();
+    let Some(fc_exe) = exe_opt else {
+        return Err("Сначала запустите FanControl.exe".to_string());
+    };
+    let Some(fc_dir) = fc_exe.parent() else {
+        return Err("Не удалось определить папку FanControl".to_string());
+    };
+    let plugins_dir = fc_dir.join("Plugins");
+    let _ = std::fs::create_dir_all(&plugins_dir);
+    let dll_path = plugins_dir.join("FanControl.DataServer.dll");
+
+    let bytes = https_download_small(
+        "github.com",
+        "/JesusRomero77/FanControl.DataServer/releases/latest/download/FanControl.DataServer.dll",
+    )?;
+    if bytes.len() < 4096 || &bytes[0..2] != b"MZ" {
+        return Err("Скачанный файл не является DLL".to_string());
+    }
+    std::fs::write(&dll_path, &bytes).map_err(|_| {
+        "Нет прав записи в Plugins — запустите Rust Shell от Админа (UAC)".to_string()
+    })?;
+    Ok(plugins_dir.to_string_lossy().to_string())
+}
+
+fn https_download_small(host: &str, path: &str) -> std::result::Result<Vec<u8>, String> {
+    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hsession = WinHttpOpen(
+            w!("RustExplorer-PluginInstaller/0.5"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if hsession.is_null() {
+            return Err("WinHttpOpen не удался".to_string());
+        }
+        let _ = WinHttpSetTimeouts(hsession, 6000, 6000, 12000, 20000);
+        let hconnect = WinHttpConnect(hsession, PCWSTR(host_w.as_ptr()), 443, 0);
+        if hconnect.is_null() {
+            let _ = WinHttpCloseHandle(hsession);
+            return Err("Нет соединения с GitHub".to_string());
+        }
+        let hreq = WinHttpOpenRequest(
+            hconnect,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if hreq.is_null() {
+            let _ = WinHttpCloseHandle(hconnect);
+            let _ = WinHttpCloseHandle(hsession);
+            return Err("WinHttpOpenRequest не удался".to_string());
+        }
+        let mut out = Vec::with_capacity(65536);
+        let ok = WinHttpSendRequest(hreq, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(hreq, std::ptr::null_mut()).is_ok();
+        if ok {
+            let mut buf = [0u8; 8192];
+            let mut read = 0u32;
+            while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
+                && read > 0
+            {
+                out.extend_from_slice(&buf[..read as usize]);
+                if out.len() > 5 * 1024 * 1024 {
+                    break;
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(hreq);
+        let _ = WinHttpCloseHandle(hconnect);
+        let _ = WinHttpCloseHandle(hsession);
+        if out.is_empty() {
+            Err("Не удалось скачать DLL с GitHub".to_string())
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+// ---------------- DYNAMIC NVIDIA NVML (nvml.dll — multi-fan v2) ----------------
 
 #[repr(C)]
 struct NvmlUtilization {
@@ -178,14 +329,18 @@ type FnNvmlInit = unsafe extern "C" fn() -> i32;
 type FnNvmlGetHandle = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
 type FnNvmlGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type FnNvmlGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+type FnNvmlGetNumFans = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnNvmlGetFanPct = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type FnNvmlGetFanPctV2 = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type FnNvmlGetFanRpm = unsafe extern "C" fn(*mut c_void, *mut NvmlFanSpeedInfoV1) -> i32;
 
 struct NvmlApi {
     device: *mut c_void,
     get_temp: Option<FnNvmlGetTemp>,
     get_util: Option<FnNvmlGetUtil>,
+    get_num_fans: Option<FnNvmlGetNumFans>,
     get_fan_pct: Option<FnNvmlGetFanPct>,
+    get_fan_pct_v2: Option<FnNvmlGetFanPctV2>,
     get_fan_rpm: Option<FnNvmlGetFanRpm>,
 }
 
@@ -216,8 +371,12 @@ fn init_nvml() -> Option<NvmlApi> {
             .map(|p| std::mem::transmute::<_, FnNvmlGetTemp>(p));
         let get_util = GetProcAddress(hmod, s!("nvmlDeviceGetUtilizationRates"))
             .map(|p| std::mem::transmute::<_, FnNvmlGetUtil>(p));
+        let get_num_fans = GetProcAddress(hmod, s!("nvmlDeviceGetNumFans"))
+            .map(|p| std::mem::transmute::<_, FnNvmlGetNumFans>(p));
         let get_fan_pct = GetProcAddress(hmod, s!("nvmlDeviceGetFanSpeed"))
             .map(|p| std::mem::transmute::<_, FnNvmlGetFanPct>(p));
+        let get_fan_pct_v2 = GetProcAddress(hmod, s!("nvmlDeviceGetFanSpeed_v2"))
+            .map(|p| std::mem::transmute::<_, FnNvmlGetFanPctV2>(p));
         let get_fan_rpm = GetProcAddress(hmod, s!("nvmlDeviceGetFanSpeedRPM"))
             .map(|p| std::mem::transmute::<_, FnNvmlGetFanRpm>(p));
 
@@ -225,18 +384,34 @@ fn init_nvml() -> Option<NvmlApi> {
             device: dev,
             get_temp,
             get_util,
+            get_num_fans,
             get_fan_pct,
+            get_fan_pct_v2,
             get_fan_rpm,
         })
     }
 }
 
-fn read_nvml() -> (Option<f32>, Option<u32>, Option<u32>, Option<u32>) {
+struct NvmlReading {
+    temp_c: Option<f32>,
+    util_pct: Option<u32>,
+    fan_pct: Option<u32>,
+    fan_rpm: Option<u32>,
+    fans: Vec<FanChannel>,
+}
+
+fn read_nvml() -> NvmlReading {
     let Some(api) = NVML.get_or_init(init_nvml).as_ref() else {
-        return (None, None, None, None);
+        return NvmlReading {
+            temp_c: None,
+            util_pct: None,
+            fan_pct: None,
+            fan_rpm: None,
+            fans: Vec::new(),
+        };
     };
     unsafe {
-        let temp = api.get_temp.and_then(|f| {
+        let temp_c = api.get_temp.and_then(|f| {
             let mut t = 0u32;
             if f(api.device, 0, &mut t) == 0 && t < 130 {
                 Some(t as f32)
@@ -244,7 +419,7 @@ fn read_nvml() -> (Option<f32>, Option<u32>, Option<u32>, Option<u32>) {
                 None
             }
         });
-        let util = api.get_util.and_then(|f| {
+        let util_pct = api.get_util.and_then(|f| {
             let mut u = NvmlUtilization { gpu: 0, memory: 0 };
             if f(api.device, &mut u) == 0 {
                 Some(u.gpu.min(100))
@@ -252,28 +427,181 @@ fn read_nvml() -> (Option<f32>, Option<u32>, Option<u32>, Option<u32>) {
                 None
             }
         });
-        let fan_pct = api.get_fan_pct.and_then(|f| {
-            let mut p = 0u32;
-            if f(api.device, &mut p) == 0 && p <= 100 {
-                Some(p)
-            } else {
-                None
+
+        let num_fans = api
+            .get_num_fans
+            .and_then(|f| {
+                let mut n = 0u32;
+                if f(api.device, &mut n) == 0 && n > 0 {
+                    Some(n.min(4))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1);
+
+        let mut fans = Vec::new();
+        for idx in 0..num_fans {
+            let pct = api
+                .get_fan_pct_v2
+                .and_then(|f| {
+                    let mut p = 0u32;
+                    if f(api.device, idx, &mut p) == 0 && p <= 100 {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if idx == 0 {
+                        api.get_fan_pct.and_then(|f| {
+                            let mut p = 0u32;
+                            if f(api.device, &mut p) == 0 && p <= 100 {
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                });
+
+            let rpm = api.get_fan_rpm.and_then(|f| {
+                let mut info = NvmlFanSpeedInfoV1 {
+                    version: (std::mem::size_of::<NvmlFanSpeedInfoV1>() as u32) | (1 << 24),
+                    fan: idx,
+                    speed: 0,
+                };
+                if f(api.device, &mut info) == 0 && info.speed < 10_000 {
+                    Some(info.speed)
+                } else {
+                    None
+                }
+            });
+
+            if pct.is_some() || rpm.is_some() {
+                let name = if num_fans > 1 {
+                    format!("GPU Fan {}", idx + 1)
+                } else {
+                    "GPU Вентилятор".to_string()
+                };
+                fans.push(FanChannel { name, rpm, pct });
             }
-        });
-        let fan_rpm = api.get_fan_rpm.and_then(|f| {
-            // NVML_FAN_SPEED_INFO_V1 = sizeof(NvmlFanSpeedInfoV1) | (1 << 24)
-            let mut info = NvmlFanSpeedInfoV1 {
-                version: (std::mem::size_of::<NvmlFanSpeedInfoV1>() as u32) | (1 << 24),
-                fan: 0,
-                speed: 0,
-            };
-            if f(api.device, &mut info) == 0 && info.speed < 10_000 {
-                Some(info.speed)
-            } else {
-                None
+        }
+
+        let fan_pct = fans.iter().filter_map(|f| f.pct).max();
+        let fan_rpm = fans.iter().filter_map(|f| f.rpm).max();
+
+        NvmlReading {
+            temp_c,
+            util_pct,
+            fan_pct,
+            fan_rpm,
+            fans,
+        }
+    }
+}
+
+// ---------------- HWINFO64 SHARED MEMORY (Global\HWiNFO_SENS_SM2) ----------------
+
+#[repr(C, packed)]
+struct HwInfoHeader {
+    signature: u32, // 0x53695748 ("HWiS")
+    version: u32,
+    revision: u32,
+    poll_time: i64,
+    offset_sensor_section: u32,
+    size_sensor_element: u32,
+    num_sensor_elements: u32,
+    offset_reading_section: u32,
+    size_reading_element: u32,
+    num_reading_elements: u32,
+}
+
+#[repr(C, packed)]
+struct HwInfoReading {
+    reading_type: u32, // 1 = Temp, 3 = Fan RPM
+    sensor_index: u32,
+    reading_id: u32,
+    label_orig: [u8; 128],
+    label_user: [u8; 128],
+    unit: [u8; 16],
+    value: f64,
+    value_min: f64,
+    value_max: f64,
+    value_avg: f64,
+}
+
+fn cstr_from_bytes(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+fn read_hwinfo_shared_memory() -> Option<(Option<f32>, Option<f32>, Vec<FanChannel>)> {
+    unsafe {
+        let hmap = OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")).ok()?;
+        if hmap.is_invalid() {
+            return None;
+        }
+        let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+        if view.Value.is_null() {
+            let _ = CloseHandle(hmap);
+            return None;
+        }
+
+        let base = view.Value as *const u8;
+        let hdr = std::ptr::read_unaligned(base as *const HwInfoHeader);
+        let sig = hdr.signature;
+        let read_off = hdr.offset_reading_section as usize;
+        let read_sz = hdr.size_reading_element as usize;
+        let read_cnt = (hdr.num_reading_elements as usize).min(1024);
+
+        let mut cpu_temp: Option<f32> = None;
+        let mut gpu_temp: Option<f32> = None;
+        let mut fans: Vec<FanChannel> = Vec::new();
+
+        if sig == 0x5369_5748 && read_sz >= std::mem::size_of::<HwInfoReading>() {
+            for i in 0..read_cnt {
+                let elem_ptr = base.add(read_off + i * read_sz) as *const HwInfoReading;
+                let elem = std::ptr::read_unaligned(elem_ptr);
+                let rtype = elem.reading_type;
+                let val = elem.value as f32;
+                if !val.is_finite() {
+                    continue;
+                }
+                let lbl = {
+                    let u = cstr_from_bytes(&elem.label_user);
+                    if u.is_empty() { cstr_from_bytes(&elem.label_orig) } else { u }
+                };
+                let low = lbl.to_lowercase();
+
+                if rtype == 1 && val > 15.0 && val < 125.0 {
+                    if (low.contains("cpu (tctl") || low.contains("cpu package") || low == "cpu" || low.contains("tctl/tdie"))
+                        && cpu_temp.is_none()
+                    {
+                        cpu_temp = Some(val);
+                    } else if (low == "gpu temperature" || low.contains("gpu core")) && gpu_temp.is_none() {
+                        gpu_temp = Some(val);
+                    }
+                } else if rtype == 3 && val >= 0.0 && val < 10_000.0 && fans.len() < 6 {
+                    fans.push(FanChannel {
+                        name: lbl.chars().take(20).collect(),
+                        rpm: Some(val.round() as u32),
+                        pct: None,
+                    });
+                }
             }
-        });
-        (temp, util, fan_pct, fan_rpm)
+        }
+
+        let _ = UnmapViewOfFile(view);
+        let _ = CloseHandle(hmap);
+
+        if cpu_temp.is_some() || gpu_temp.is_some() || !fans.is_empty() {
+            Some((cpu_temp, gpu_temp, fans))
+        } else {
+            None
+        }
     }
 }
 
@@ -409,13 +737,50 @@ pub fn open_fan_control_ui(exe: &Path) {
         .spawn();
 }
 
-// ---------------- OPTIONAL LOCAL FANCONTROL.DATASERVER READER ----------------
+// ---------------- FANCONTROL.DATASERVER v2.0.1 + LHM HTTP ----------------
 
-fn fetch_local_http_json(port: u16, path: &str) -> Option<String> {
+fn read_dataserver_xml_config(default_port: u16) -> (u16, String) {
+    let mut port = if default_port > 0 { default_port } else { 8765 };
+    let mut password = "Password1234".to_string();
+    if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
+        let cfg = PathBuf::from(lad).join("FanControl\\DataServerConfig.xml");
+        if let Ok(xml) = std::fs::read_to_string(cfg) {
+            if let Some(p_str) = extract_xml_tag(&xml, "Port") {
+                if let Ok(p) = p_str.trim().parse::<u16>() {
+                    if p > 0 {
+                        port = p;
+                    }
+                }
+            }
+            if let Some(pw) = extract_xml_tag(&xml, "Password") {
+                if !pw.trim().is_empty() {
+                    password = pw.trim().to_string();
+                }
+            }
+        }
+    }
+    (port, password)
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].to_string())
+}
+
+fn fetch_local_http_json(port: u16, path: &str, auth_header: Option<&str>) -> Option<String> {
     let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let auth_w: Option<Vec<u16>> = auth_header.map(|h| {
+        format!("Authorization: {}\r\n", h)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    });
     unsafe {
         let hsession = WinHttpOpen(
-            w!("RustExplorer-Thermal/0.4"),
+            w!("RustExplorer-Thermal/0.5"),
             WINHTTP_ACCESS_TYPE_NO_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -424,7 +789,7 @@ fn fetch_local_http_json(port: u16, path: &str) -> Option<String> {
         if hsession.is_null() {
             return None;
         }
-        let _ = WinHttpSetTimeouts(hsession, 180, 180, 220, 320);
+        let _ = WinHttpSetTimeouts(hsession, 160, 160, 200, 280);
         let hconnect = WinHttpConnect(hsession, w!("127.0.0.1"), port, 0);
         if hconnect.is_null() {
             let _ = WinHttpCloseHandle(hsession);
@@ -444,18 +809,33 @@ fn fetch_local_http_json(port: u16, path: &str) -> Option<String> {
             let _ = WinHttpCloseHandle(hsession);
             return None;
         }
+        let hdr_slice = auth_w.as_ref().map(|v| &v[..v.len() - 1]);
         let mut body = Vec::new();
-        if WinHttpSendRequest(hreq, None, None, 0, 0, 0).is_ok()
+        if WinHttpSendRequest(hreq, hdr_slice, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(hreq, std::ptr::null_mut()).is_ok()
         {
-            let mut buf = [0u8; 4096];
-            let mut read = 0u32;
-            while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
-                && read > 0
-            {
-                body.extend_from_slice(&buf[..read as usize]);
-                if body.len() > 256 * 1024 {
-                    break;
+            let mut status: u32 = 0;
+            let mut slen = std::mem::size_of::<u32>() as u32;
+            let status_ok = WinHttpQueryHeaders(
+                hreq,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut _ as *mut c_void),
+                &mut slen,
+                std::ptr::null_mut(),
+            )
+            .is_err()
+                || (200..300).contains(&status);
+            if status_ok {
+                let mut buf = [0u8; 4096];
+                let mut read = 0u32;
+                while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
+                    && read > 0
+                {
+                    body.extend_from_slice(&buf[..read as usize]);
+                    if body.len() > 256 * 1024 {
+                        break;
+                    }
                 }
             }
         }
@@ -470,8 +850,154 @@ fn fetch_local_http_json(port: u16, path: &str) -> Option<String> {
     }
 }
 
-/// Parses lightweight JSON sensor pairs (`"Name"/"name"`, `"Value"/"value"`) returned by
-/// `FanControl.DataServer` or LibreHardwareMonitor web server without external crates.
+fn fetch_dataserver_v2_authed(port: u16, password: &str, endpoint: &str) -> Option<String> {
+    let ch_json = fetch_local_http_json(port, "/challenge", None)?;
+    let nonce = extract_str_field_ci(&ch_json, "nonce")?;
+    let sig = hmac_sha256_hex(password.as_bytes(), nonce.as_bytes());
+    let auth = format!("HMAC {}:{}", nonce, sig);
+    fetch_local_http_json(port, endpoint, Some(&auth))
+}
+
+fn poll_fancontrol_dataserver_v2(
+    port: u16,
+    password: &str,
+) -> Option<(Option<f32>, Option<f32>, Vec<FanChannel>, Option<String>)> {
+    let readings_json = fetch_dataserver_v2_authed(port, password, "/readings")?;
+    let pid = extract_num_field_ci(&readings_json, "profileId")
+        .map(|v| v.round() as i64)
+        .unwrap_or(-1);
+
+    let need_profile = ds_cache_lock()
+        .lock()
+        .map(|c| c.profile_id != pid || (c.sensor_names.is_empty() && c.control_names.is_empty()))
+        .unwrap_or(true);
+
+    if need_profile {
+        if let Some(prof_json) = fetch_dataserver_v2_authed(port, password, "/profile") {
+            let pname = extract_str_field_ci(&prof_json, "profileName").unwrap_or_default();
+            let s_map = parse_ds_element_names(&prof_json, "sensors");
+            let c_map = parse_ds_element_names(&prof_json, "controls");
+            if let Ok(mut c) = ds_cache_lock().lock() {
+                c.profile_id = pid;
+                c.profile_name = pname;
+                c.sensor_names = s_map;
+                c.control_names = c_map;
+            }
+        }
+    }
+
+    let (pname, s_names, c_names) = ds_cache_lock()
+        .lock()
+        .map(|c| (c.profile_name.clone(), c.sensor_names.clone(), c.control_names.clone()))
+        .unwrap_or_default();
+
+    let s_vals = parse_ds_reading_values(&readings_json, "sensors");
+    let c_vals = parse_ds_reading_values(&readings_json, "controls");
+
+    let mut cpu_temp: Option<f32> = None;
+    let mut gpu_temp: Option<f32> = None;
+    let mut fans: Vec<FanChannel> = Vec::new();
+
+    for (id, val) in s_vals {
+        let name = s_names.get(&id).cloned().unwrap_or_else(|| id.clone());
+        let low = name.to_lowercase();
+        if val > 15.0 && val < 125.0 {
+            if (low.contains("cpu") || low.contains("tctl") || low.contains("package") || low.contains("core"))
+                && cpu_temp.is_none()
+            {
+                cpu_temp = Some(val);
+            } else if low.contains("gpu") && gpu_temp.is_none() {
+                gpu_temp = Some(val);
+            }
+        }
+    }
+
+    for (id, val) in c_vals {
+        let name = c_names.get(&id).cloned().unwrap_or_else(|| id.clone());
+        if val >= 0.0 && val <= 100.0 && fans.len() < 6 {
+            fans.push(FanChannel {
+                name: name.chars().take(20).collect(),
+                rpm: None,
+                pct: Some(val.round() as u32),
+            });
+        }
+    }
+
+    let opt_name = if pname.is_empty() { None } else { Some(pname) };
+    Some((cpu_temp, gpu_temp, fans, opt_name))
+}
+
+fn extract_json_array_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let low = json.to_lowercase();
+    let needle = format!("\"{}\"", key.to_lowercase());
+    let pos = low.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let lb = rest.find('[')?;
+    let after = &rest[lb + 1..];
+    let mut depth = 1i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, ch) in after.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_ds_element_names(json: &str, array_key: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(arr) = extract_json_array_slice(json, array_key) else {
+        return map;
+    };
+    for chunk in arr.split('{').skip(1) {
+        let seg = chunk.split('}').next().unwrap_or(chunk);
+        if let (Some(id), Some(name)) = (
+            extract_str_field_ci(seg, "identifier"),
+            extract_str_field_ci(seg, "name"),
+        ) {
+            map.insert(id, name);
+        }
+    }
+    map
+}
+
+fn parse_ds_reading_values(json: &str, array_key: &str) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    let Some(arr) = extract_json_array_slice(json, array_key) else {
+        return out;
+    };
+    for chunk in arr.split('{').skip(1) {
+        let seg = chunk.split('}').next().unwrap_or(chunk);
+        if let (Some(id), Some(val)) = (
+            extract_str_field_ci(seg, "identifier"),
+            extract_num_field_ci(seg, "value"),
+        ) {
+            out.push((id, val));
+        }
+    }
+    out
+}
+
+/// Parses lightweight JSON sensor pairs (`"Name"/"Text"`, `"Value"`) from LibreHardwareMonitor HTTP (`:8085/data.json`).
 pub(crate) fn parse_dataserver_sensors(json: &str) -> (Option<f32>, Option<f32>, Vec<FanChannel>) {
     let mut cpu_temp: Option<f32> = None;
     let mut gpu_temp: Option<f32> = None;
@@ -479,25 +1005,31 @@ pub(crate) fn parse_dataserver_sensors(json: &str) -> (Option<f32>, Option<f32>,
 
     for chunk in json.split('{').skip(1) {
         let seg = chunk.split('}').next().unwrap_or(chunk);
-        let Some(name) = extract_str_field(seg, "Name").or_else(|| extract_str_field(seg, "name")) else {
+        let Some(name) = extract_str_field_ci(seg, "name").or_else(|| extract_str_field_ci(seg, "text")) else {
             continue;
         };
-        let Some(val) = extract_num_field(seg, "Value").or_else(|| extract_num_field(seg, "value")) else {
+        let Some(val) = extract_num_field_ci(seg, "value") else {
             continue;
         };
+        let val_str_low = extract_str_field_ci(seg, "value").unwrap_or_default().to_lowercase();
         let low = name.to_lowercase();
-        let unit_low = extract_str_field(seg, "Unit")
-            .or_else(|| extract_str_field(seg, "Type"))
+        let unit_low = extract_str_field_ci(seg, "unit")
+            .or_else(|| extract_str_field_ci(seg, "type"))
             .unwrap_or_default()
             .to_lowercase();
 
         let looks_temp = unit_low.contains("temp")
             || unit_low.contains("°c")
+            || val_str_low.contains("°c")
             || low.contains("temp")
             || low.contains("package")
             || low.contains("tctl")
             || low.contains("tdie");
-        let looks_rpm = unit_low.contains("rpm") || unit_low.contains("fan") || low.contains("fan") || low.contains("pump");
+        let looks_rpm = unit_low.contains("rpm")
+            || val_str_low.contains("rpm")
+            || unit_low.contains("fan")
+            || low.contains("fan")
+            || low.contains("pump");
 
         if looks_temp && val > 15.0 && val < 125.0 {
             if (low.contains("cpu") || low.contains("tctl") || low.contains("tdie") || low.contains("package"))
@@ -519,9 +1051,10 @@ pub(crate) fn parse_dataserver_sensors(json: &str) -> (Option<f32>, Option<f32>,
     (cpu_temp, gpu_temp, fans)
 }
 
-fn extract_str_field(seg: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let pos = seg.find(&needle)?;
+fn extract_str_field_ci(seg: &str, key: &str) -> Option<String> {
+    let low = seg.to_lowercase();
+    let needle = format!("\"{}\"", key.to_lowercase());
+    let pos = low.find(&needle)?;
     let rest = &seg[pos + needle.len()..];
     let colon = rest.find(':')?;
     let after = rest[colon + 1..].trim_start();
@@ -530,15 +1063,17 @@ fn extract_str_field(seg: &str, key: &str) -> Option<String> {
     Some(inner[..end].to_string())
 }
 
-fn extract_num_field(seg: &str, key: &str) -> Option<f32> {
-    let needle = format!("\"{}\"", key);
-    let pos = seg.find(&needle)?;
+fn extract_num_field_ci(seg: &str, key: &str) -> Option<f32> {
+    let low = seg.to_lowercase();
+    let needle = format!("\"{}\"", key.to_lowercase());
+    let pos = low.find(&needle)?;
     let rest = &seg[pos + needle.len()..];
     let colon = rest.find(':')?;
     let after = rest[colon + 1..].trim_start().trim_start_matches('"');
     let num_str: String = after
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',' || *c == '-')
+        .map(|c| if c == ',' { '.' } else { c })
         .collect();
     num_str.parse::<f32>().ok()
 }
@@ -546,23 +1081,57 @@ fn extract_num_field(seg: &str, key: &str) -> Option<f32> {
 fn refresh_snapshot_now(rescan_exe: bool) {
     let cpu_pct = get_cpu_usage_pct();
     let (ram_used_gb, ram_total_gb, ram_pct) = get_system_ram_info();
-    let (nv_temp, nv_util, nv_fan_pct, nv_fan_rpm) = read_nvml();
+    let nv = read_nvml();
 
-    let port = DATASERVER_PORT.load(Ordering::Relaxed);
-    let mut ds_cpu_t = None;
-    let mut ds_gpu_t = None;
-    let mut ds_fans = Vec::new();
+    let mut cpu_temp: Option<f32> = None;
+    let mut gpu_temp: Option<f32> = nv.temp_c;
+    let mut fans: Vec<FanChannel> = Vec::new();
     let mut ds_ok = false;
+    let mut hwinfo_ok = false;
+    let mut ds_profile_name: Option<String> = None;
 
-    if port > 0 {
-        if let Some(json) = fetch_local_http_json(port, "/data.json")
-            .or_else(|| fetch_local_http_json(port, "/"))
-        {
-            ds_ok = true;
-            let (ct, gt, fans) = parse_dataserver_sensors(&json);
-            ds_cpu_t = ct;
-            ds_gpu_t = gt;
-            ds_fans = fans;
+    // 1. Try FanControl.DataServer v2.0.1 (auto-reads port/password from %LocalAppData%\FanControl\DataServerConfig.xml)
+    let cfg_port = DATASERVER_PORT.load(Ordering::Relaxed);
+    let (ds_port, ds_pass) = read_dataserver_xml_config(cfg_port);
+    if let Some((ct, gt, dfans, pname)) = poll_fancontrol_dataserver_v2(ds_port, &ds_pass) {
+        ds_ok = true;
+        cpu_temp = cpu_temp.or(ct);
+        gpu_temp = gpu_temp.or(gt);
+        fans.extend(dfans);
+        ds_profile_name = pname;
+    }
+
+    // 2. Try HWiNFO64 Shared Memory (Global\HWiNFO_SENS_SM2 — <0.1ms, zero admin needed)
+    if let Some((ct, gt, hfans)) = read_hwinfo_shared_memory() {
+        hwinfo_ok = true;
+        cpu_temp = cpu_temp.or(ct);
+        gpu_temp = gpu_temp.or(gt);
+        if fans.is_empty() {
+            fans.extend(hfans);
+        }
+    }
+
+    // 3. Try LibreHardwareMonitor Remote Web Server (:8085/data.json)
+    if !ds_ok && !hwinfo_ok {
+        if let Some(json) = fetch_local_http_json(8085, "/data.json", None) {
+            let (ct, gt, lfans) = parse_dataserver_sensors(&json);
+            if ct.is_some() || !lfans.is_empty() {
+                ds_ok = true;
+                cpu_temp = cpu_temp.or(ct);
+                gpu_temp = gpu_temp.or(gt);
+                fans.extend(lfans);
+            }
+        }
+    }
+
+    // 4. Always merge NVIDIA NVML GPU fans if not already listed
+    if fans.is_empty() {
+        fans.extend(nv.fans);
+    } else if !nv.fans.is_empty() && !fans.iter().any(|f| f.name.to_lowercase().contains("gpu")) {
+        for nf in nv.fans {
+            if fans.len() < 6 {
+                fans.push(nf);
+            }
         }
     }
 
@@ -577,7 +1146,13 @@ fn refresh_snapshot_now(rescan_exe: bool) {
         (None, None, None)
     };
 
-    let active_prof = active_profile_lock()
+    let active_prof = ds_profile_name.unwrap_or_else(|| {
+        active_profile_lock()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    });
+    let plugin_st = plugin_status_lock()
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
@@ -587,23 +1162,16 @@ fn refresh_snapshot_now(rescan_exe: bool) {
         s.ram_used_gb = ram_used_gb;
         s.ram_total_gb = ram_total_gb;
         s.ram_pct = ram_pct;
-        s.cpu_temp_c = ds_cpu_t;
-        s.gpu_temp_c = nv_temp.or(ds_gpu_t);
-        s.gpu_pct = nv_util;
-        s.gpu_fan_pct = nv_fan_pct;
-        s.gpu_fan_rpm = nv_fan_rpm;
+        s.cpu_temp_c = cpu_temp;
+        s.gpu_temp_c = gpu_temp;
+        s.gpu_pct = nv.util_pct;
+        s.gpu_fan_pct = nv.fan_pct;
+        s.gpu_fan_rpm = nv.fan_rpm;
         s.dataserver_connected = ds_ok;
+        s.hwinfo_connected = hwinfo_ok;
         s.active_profile = active_prof;
-
-        let mut fans = ds_fans;
-        if fans.is_empty() && (nv_fan_rpm.is_some() || nv_fan_pct.is_some()) {
-            fans.push(FanChannel {
-                name: "GPU Вентилятор".to_string(),
-                rpm: nv_fan_rpm,
-                pct: nv_fan_pct,
-            });
-        }
         s.fans = fans;
+        s.plugin_status = plugin_st;
 
         if let Some(e) = fc_exe {
             s.fancontrol_exe = e;
@@ -619,13 +1187,14 @@ fn refresh_snapshot_now(rescan_exe: bool) {
 
 // ---------------- COSMIC GLASS FAN CONTROL POPOVER ----------------
 
-const FP_W: i32 = 328;
+const FP_W: i32 = 340;
 
 #[derive(Clone)]
 enum FanPopAction {
     Close,
     ApplyProfile(FanProfile),
     OpenFanControl,
+    InstallDataServer,
     Rescan,
     OpenSettings,
 }
@@ -735,7 +1304,7 @@ pub fn create_fan_popover(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings
         hits: Vec::new(),
         hover_idx: None,
         width: FP_W as u32,
-        height: 300,
+        height: 320,
         utf16_buf: Vec::with_capacity(128),
     });
     let ptr = Box::into_raw(state);
@@ -748,7 +1317,7 @@ pub fn create_fan_popover(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings
             100,
             100,
             FP_W,
-            300,
+            320,
             None,
             None,
             instance,
@@ -795,8 +1364,10 @@ pub fn toggle_fan_popover(fp_hwnd: HWND, screen_x: i32, tb_top: i32) {
         let scale = (st.dpi / 96.0).max(1.0);
         let snap = get_snapshot();
         let prof_rows = ((snap.profiles.len().min(6) + 1) / 2) as i32;
-        let fan_rows = snap.fans.len().min(4) as i32;
-        let log_h = 196 + fan_rows * 24 + prof_rows.max(1) * 34;
+        let fan_rows = snap.fans.len().min(5) as i32;
+        let need_bridge_btn = !snap.dataserver_connected && !snap.hwinfo_connected && snap.fancontrol_exe.is_some();
+        let extra_h = if need_bridge_btn { 36 } else { 0 };
+        let log_h = 200 + fan_rows * 24 + prof_rows.max(1) * 34 + extra_h;
         let phys_w = ((FP_W as f32) * scale).round() as i32;
         let phys_h = ((log_h as f32) * scale).round() as i32;
         st.width = phys_w.max(1) as u32;
@@ -919,24 +1490,26 @@ impl FanPopState {
 
         let status_txt = if snap.dataserver_connected {
             "● FanControl DataServer подключён"
+        } else if snap.hwinfo_connected {
+            "● HWiNFO датчики подключены"
         } else if snap.fancontrol_running {
-            "● FanControl запущен (профили + NVML)"
+            "● FanControl запущен (нужен DataServer для всех RPM)"
         } else if snap.fancontrol_exe.is_some() {
-            "○ FanControl найден (готов к запуску)"
+            "○ FanControl найден (профили доступны)"
         } else {
-            "○ Только системные датчики / NVML"
+            "○ NVIDIA NVML / системные датчики"
         };
         self.draw_str(
             &target,
             status_txt,
             &small_fmt,
             D2D_RECT_F { left: 14.0, top: 32.0, right: w - 14.0, bottom: 50.0 },
-            if snap.fancontrol_running || snap.dataserver_connected { &b_success } else { &b_muted },
+            if snap.dataserver_connected || snap.hwinfo_connected { &b_success } else { &b_muted },
         );
 
         // Live Sensors Card
         let mut cy = 56.0;
-        let sens_h = 68.0 + (snap.fans.len().min(4) as f32) * 24.0;
+        let sens_h = 68.0 + (snap.fans.len().min(5) as f32) * 24.0;
         let sens_r = D2D_RECT_F { left: 12.0, top: cy, right: w - 12.0, bottom: cy + sens_h };
         unsafe {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sens_r, radiusX: 10.0, radiusY: 10.0 }, &b_pill);
@@ -963,18 +1536,42 @@ impl FanPopState {
         self.draw_str(&target, &ram_val, &mono_fmt, D2D_RECT_F { left: w * 0.5, top: cy + 50.0, right: w - 22.0, bottom: cy + 66.0 }, &b_muted);
 
         let mut fy = cy + 70.0;
-        for f in snap.fans.iter().take(4) {
+        for f in snap.fans.iter().take(5) {
             let fval = match (f.rpm, f.pct) {
+                (Some(0), Some(0)) => "0% (Стоп)".to_string(),
                 (Some(r), Some(p)) => format!("{}% · {} RPM", p, r),
+                (Some(0), None) => "0 RPM (Стоп)".to_string(),
                 (Some(r), None) => format!("{} RPM", r),
+                (None, Some(0)) => "0% (Стоп)".to_string(),
                 (None, Some(p)) => format!("{}%", p),
                 _ => "—".to_string(),
             };
-            self.draw_str(&target, &f.name, &small_fmt, D2D_RECT_F { left: 22.0, top: fy, right: w * 0.6, bottom: fy + 20.0 }, &b_text);
-            self.draw_str(&target, &fval, &mono_fmt, D2D_RECT_F { left: w * 0.5, top: fy, right: w - 22.0, bottom: fy + 20.0 }, &b_accent);
+            self.draw_str(&target, &f.name, &small_fmt, D2D_RECT_F { left: 22.0, top: fy, right: w * 0.58, bottom: fy + 20.0 }, &b_text);
+            self.draw_str(&target, &fval, &mono_fmt, D2D_RECT_F { left: w * 0.48, top: fy, right: w - 22.0, bottom: fy + 20.0 }, &b_accent);
             fy += 24.0;
         }
         cy += sens_h + 10.0;
+
+        // 1-click DataServer plugin install button when FanControl is found but DataServer isn't connected yet
+        if !snap.dataserver_connected && !snap.hwinfo_connected && snap.fancontrol_exe.is_some() {
+            let ds_r = D2D_RECT_F { left: 12.0, top: cy, right: w - 12.0, bottom: cy + 28.0 };
+            let hi = self.hits.len();
+            unsafe {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: ds_r, radiusX: 8.0, radiusY: 8.0 },
+                    if self.hover_idx == Some(hi) { &b_soft } else { &b_pill },
+                );
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ds_r, radiusX: 8.0, radiusY: 8.0 }, &b_accent, 1.0, None);
+            }
+            let lbl = if snap.plugin_status.is_empty() {
+                "Установить плагин FanControl.DataServer (все RPM)"
+            } else {
+                &snap.plugin_status
+            };
+            self.draw_str(&target, lbl, &center_fmt, ds_r, &b_accent);
+            self.hits.push(FanPopHit { l: ds_r.left, t: ds_r.top, r: ds_r.right, b: ds_r.bottom, act: FanPopAction::InstallDataServer });
+            cy += 36.0;
+        }
 
         // Profiles Grid
         self.draw_str(&target, "Профили Fan Control (1 клик):", &small_fmt, D2D_RECT_F { left: 14.0, top: cy, right: w - 14.0, bottom: cy + 18.0 }, &b_muted);
@@ -1015,9 +1612,9 @@ impl FanPopState {
 
         // Bottom Buttons
         let btn_y = (h - 38.0).max(cy);
-        let b1 = D2D_RECT_F { left: 12.0, top: btn_y, right: 158.0, bottom: btn_y + 28.0 };
-        let b2 = D2D_RECT_F { left: 164.0, top: btn_y, right: 238.0, bottom: btn_y + 28.0 };
-        let b3 = D2D_RECT_F { left: 244.0, top: btn_y, right: w - 12.0, bottom: btn_y + 28.0 };
+        let b1 = D2D_RECT_F { left: 12.0, top: btn_y, right: 168.0, bottom: btn_y + 28.0 };
+        let b2 = D2D_RECT_F { left: 174.0, top: btn_y, right: 248.0, bottom: btn_y + 28.0 };
+        let b3 = D2D_RECT_F { left: 254.0, top: btn_y, right: w - 12.0, bottom: btn_y + 28.0 };
         for (rect, lbl, act) in [
             (b1, "Открыть Fan Control", FanPopAction::OpenFanControl),
             (b2, "Обнов.", FanPopAction::Rescan),
@@ -1117,6 +1714,10 @@ unsafe extern "system" fn fp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
+                    FanPopAction::InstallDataServer => {
+                        trigger_install_dataserver_plugin();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                     FanPopAction::Rescan => {
                         trigger_immediate_rescan();
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1157,6 +1758,27 @@ mod tests {
         assert_eq!(fans.len(), 2);
         assert_eq!(fans[0].rpm, Some(1180));
         assert_eq!(fans[1].rpm, Some(910));
+    }
+
+    #[test]
+    fn parses_dataserver_v2_profile_and_readings() {
+        let prof = r#"{"profileId":3,"profileName":"Gaming","sensors":[{"identifier":"s1","name":"CPU Tctl","dataSource":"lhm"}],"controls":[{"identifier":"c1","name":"Case Front","dataSource":"curve1"}]}"#;
+        let reads = r#"{"sequence":12,"profileId":3,"sensors":[{"identifier":"s1","value":58.5}],"controls":[{"identifier":"c1","value":62.0}]}"#;
+        let s_names = parse_ds_element_names(prof, "sensors");
+        let c_names = parse_ds_element_names(prof, "controls");
+        assert_eq!(s_names.get("s1").map(String::as_str), Some("CPU Tctl"));
+        assert_eq!(c_names.get("c1").map(String::as_str), Some("Case Front"));
+        let s_vals = parse_ds_reading_values(reads, "sensors");
+        let c_vals = parse_ds_reading_values(reads, "controls");
+        assert_eq!(s_vals, vec![("s1".to_string(), 58.5)]);
+        assert_eq!(c_vals, vec![("c1".to_string(), 62.0)]);
+    }
+
+    #[test]
+    fn parses_dataserver_xml_tags() {
+        let xml = "<ServerSettings><Port>8765</Port><Password>MySecret</Password></ServerSettings>";
+        assert_eq!(extract_xml_tag(xml, "Port").as_deref(), Some("8765"));
+        assert_eq!(extract_xml_tag(xml, "Password").as_deref(), Some("MySecret"));
     }
 
     #[test]

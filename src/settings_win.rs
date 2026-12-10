@@ -17,7 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::fan_control::{
-    apply_fan_profile, get_snapshot, open_fan_control_ui, trigger_immediate_rescan, FanProfile,
+    apply_fan_profile, get_snapshot, open_fan_control_ui, trigger_immediate_rescan,
+    trigger_install_dataserver_plugin, FanProfile,
 };
 use crate::punto::set_hotkey_recording;
 use crate::settings::{
@@ -60,6 +61,7 @@ enum SwAction {
     ResetDeskPositions,
     ApplyFanProfile(FanProfile),
     OpenFanControlUi,
+    InstallDataServerPlugin,
     RescanFanControl,
     RecordHotkey(u8),
     TogglePuntoAuto,
@@ -860,14 +862,25 @@ impl SettingsWinState {
                     cy += rows * 40.0 + 8.0;
                 }
 
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + 220.0, bottom: cy + 34.0 }, "Открыть окно Fan Control", false, false, SwAction::OpenFanControlUi);
+                let hw = (cw - 8.0) * 0.5;
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 }, "Открыть окно Fan Control", false, false, SwAction::OpenFanControlUi);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, "Установить плагин DataServer", !snap.dataserver_connected, false, SwAction::InstallDataServerPlugin);
                 cy += 44.0;
+                let tip_str = if !snap.plugin_status.is_empty() {
+                    snap.plugin_status.clone()
+                } else if snap.dataserver_connected {
+                    "✓ FanControl.DataServer (порт 8765) подключён — датчики и вентиляторы активны.".to_string()
+                } else if snap.hwinfo_connected {
+                    "✓ HWiNFO Shared Memory подключён — температуры CPU и обороты RPM активны.".to_string()
+                } else {
+                    "Для температур CPU и всех корпусных RPM: нажмите «Установить плагин DataServer» или включите Shared Memory в HWiNFO.".to_string()
+                };
                 self.draw_str(
                     &target,
-                    "Совет: для температур CPU и всех корпусных RPM поставь плагин FanControl.DataServer (порт 5555).",
+                    &tip_str,
                     &sub_fmt,
-                    D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 },
-                    &b_muted,
+                    D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 28.0 },
+                    if snap.dataserver_connected || snap.hwinfo_connected { &b_success } else { &b_muted },
                 );
             }
 
@@ -1192,6 +1205,9 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             let _ = AllowSetForegroundWindow(ASFW_ANY);
                             open_fan_control_ui(&exe);
                         }
+                    }
+                    SwAction::InstallDataServerPlugin => {
+                        trigger_install_dataserver_plugin();
                     }
                     SwAction::RescanFanControl => {
                         trigger_immediate_rescan();
