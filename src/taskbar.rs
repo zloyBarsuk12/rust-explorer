@@ -22,6 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::fan_control::{
+    create_fan_popover, get_snapshot, toggle_fan_popover, update_fan_popover_settings,
+};
 use crate::icons::{
     draw_file_icon, draw_folder_icon, draw_gear_icon, draw_search_icon, draw_speaker_icon,
     draw_wifi_icon, hicon_to_d2d_bitmap, hicon_to_d2d_bitmap_sized,
@@ -101,6 +104,7 @@ enum TaskAction {
     MediaKey(u8),
     ToggleMediaCard,
     RefreshWeather,
+    ToggleFanPopover,
     TrayIconClick(TrayIconEntry),
     ToggleTrayPopup,
     SwitchLanguage,
@@ -302,6 +306,7 @@ pub struct TaskbarState {
     cal_hwnd: HWND,
     tm_hwnd: HWND,
     tp_hwnd: HWND,
+    fp_hwnd: HWND,
     last_external_fg: HWND,
     factory: ID2D1Factory,
     target: Option<ID2D1HwndRenderTarget>,
@@ -727,6 +732,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         cal_hwnd,
         tm_hwnd: HWND::default(),
         tp_hwnd: HWND::default(),
+        fp_hwnd: HWND::default(),
         last_external_fg: main_hwnd,
         factory,
         target: None,
@@ -828,6 +834,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
+        (*state_ptr).fp_hwnd = create_fan_popover(main_hwnd, hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd);
         set_media_only_patefon(settings.media_only_patefon);
         start_media_info_poller(hwnd);
@@ -900,6 +907,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
 
         update_task_menu_settings(state.tm_hwnd, settings);
         update_tray_popup_settings(state.tp_hwnd, settings);
+        update_fan_popover_settings(state.fp_hwnd, settings);
 
         let d = GetDpiForWindow(hwnd);
         if d > 0 {
@@ -1011,6 +1019,7 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
         || hwnd == state.cal_hwnd
         || hwnd == state.tm_hwnd
         || hwnd == state.tp_hwnd
+        || hwnd == state.fp_hwnd
         || !IsWindowVisible(hwnd).as_bool()
     {
         return false;
@@ -1079,6 +1088,8 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
             | "NativeHWNDHost"
             | "Windows.UI.Input.InputSite.WindowClass"
             | "DummyDWMListenerWindow"
+            | "RustShellDesktopWidgetClass"
+            | "RustShellFanPopoverClass"
             | "Progman"
             | "WorkerW"
             | "IME"
@@ -1119,6 +1130,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         && fg != state.cal_hwnd
         && fg != state.tm_hwnd
         && fg != state.tp_hwnd
+        && fg != state.fp_hwnd
     {
         state.last_external_fg = fg;
     }
@@ -2053,8 +2065,29 @@ impl TaskbarState {
         self.draw_str(&target, lang, &small_fmt, lang_r, &b_text);
         self.hits.push(TaskHit { left: lang_r.left, right: lang_r.right, action: TaskAction::SwitchLanguage });
 
-        // Widgets Area (left of RU/EN): CPU% + Free RAM, Media Controls, Weather, and Shell RAM Pill
+        // Widgets Area (left of RU/EN): Thermal/Fan Control, CPU% + Free RAM, Media Controls, Weather
         let mut rx = lang_r.left - 6.0;
+
+        if self.settings.widget_thermal {
+            let snap = get_snapshot();
+            let therm_txt = snap.taskbar_badge();
+            let therm_w = (therm_txt.chars().count() as f32 * 6.8 + 22.0).clamp(84.0, 128.0);
+            let therm_r = D2D_RECT_F { left: rx - therm_w, top: 7.0, right: rx, bottom: h - 7.0 };
+            if therm_r.left > x + 6.0 {
+                let fp_vis = unsafe { IsWindowVisible(self.fp_hwnd).as_bool() };
+                let hit_i = self.hits.len();
+                unsafe {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: therm_r, radiusX: 8.0, radiusY: 8.0 },
+                        if fp_vis || self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
+                    );
+                }
+                let hot = snap.primary_temp_c().map(|t| t >= 82.0).unwrap_or(false);
+                self.draw_str(&target, &therm_txt, &small_fmt, therm_r, if hot { &b_danger } else { &b_text });
+                self.hits.push(TaskHit { left: therm_r.left, right: therm_r.right, action: TaskAction::ToggleFanPopover });
+                rx = therm_r.left - 6.0;
+            }
+        }
 
         if self.settings.widget_cpu_ram {
             let cpu_w = 132.0;
@@ -3069,7 +3102,7 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
     hide_media_card();
-    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
+    for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd, state.fp_hwnd] {
         if !h.0.is_null() {
             let _ = ShowWindow(h, SW_HIDE);
         }
@@ -3805,6 +3838,14 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         state.weather_str.clear();
                         trigger_weather_fetch(hwnd, &state.settings.weather_city);
                     }
+                    TaskAction::ToggleFanPopover => {
+                        let was_vis = IsWindowVisible(state.fp_hwnd).as_bool();
+                        hide_all_flyouts(state);
+                        if !was_vis {
+                            let cx = tb_rect.left + (((btn_left + btn_right) * 0.5) * scale) as i32;
+                            toggle_fan_popover(state.fp_hwnd, cx, tb_rect.top);
+                        }
+                    }
                     TaskAction::TrayIconClick(entry) => {
                         hide_all_flyouts(state);
                         let mut pt = POINT::default();
@@ -3841,7 +3882,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let _ = DeregisterShellHookWindow(hwnd);
             destroy_tray_host();
             destroy_aux_popups();
-            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd] {
+            for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd, state.fp_hwnd] {
                 if !h.0.is_null() {
                     let _ = DestroyWindow(h);
                 }

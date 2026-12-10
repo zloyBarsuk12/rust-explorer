@@ -104,6 +104,16 @@ impl ThemeId {
         matches!(self, Self::FrostedLight)
     }
 
+    pub fn swatch_color(self) -> D2D1_COLOR_F {
+        match self {
+            Self::CosmicGlass => c(0.42, 0.48, 0.96, 1.0),
+            Self::Win11Mica => c(0.22, 0.74, 0.97, 1.0),
+            Self::NordFrost => c(0.53, 0.75, 0.82, 1.0),
+            Self::ObsidianEmerald => c(0.20, 0.83, 0.60, 1.0),
+            Self::FrostedLight => c(0.84, 0.91, 0.99, 1.0),
+        }
+    }
+
     pub fn palette(self) -> ThemePalette {
         match self {
             Self::CosmicGlass => ThemePalette {
@@ -276,6 +286,18 @@ pub struct AppSettings {
     pub widget_weather: bool,
     pub weather_city: String,
     pub media_only_patefon: bool,
+    pub widget_thermal: bool,
+    pub silent_shell_start: bool,
+    pub desk_widget_clock: bool,
+    pub desk_widget_hw: bool,
+    pub desk_widget_drives: bool,
+    pub desk_widgets_locked: bool,
+    pub desk_clock_pos: (i32, i32),
+    pub desk_hw_pos: (i32, i32),
+    pub desk_drives_pos: (i32, i32),
+    pub fan_control_path: String,
+    pub fan_active_profile: String,
+    pub fan_dataserver_port: u16,
     pub layout_hotkey_mods: u32,
     pub layout_hotkey_vk: u32,
     pub punto_hotkey_mods: u32,
@@ -342,6 +364,18 @@ impl Default for AppSettings {
             widget_weather: true,
             weather_city: "Moscow".to_string(),
             media_only_patefon: true,
+            widget_thermal: true,
+            silent_shell_start: true,
+            desk_widget_clock: true,
+            desk_widget_hw: true,
+            desk_widget_drives: true,
+            desk_widgets_locked: false,
+            desk_clock_pos: (24, 24),
+            desk_hw_pos: (24, 168),
+            desk_drives_pos: (24, 376),
+            fan_control_path: String::new(),
+            fan_active_profile: String::new(),
+            fan_dataserver_port: 5555,
             layout_hotkey_mods: 0,
             layout_hotkey_vk: 0,
             punto_hotkey_mods: 0,
@@ -409,6 +443,36 @@ impl AppSettings {
                     "widget_weather" => s.widget_weather = v != "false",
                     "weather_city" => s.weather_city = v.to_string(),
                     "media_only_patefon" => s.media_only_patefon = v != "false",
+                    "widget_thermal" => s.widget_thermal = v != "false",
+                    "silent_shell_start" => s.silent_shell_start = v != "false",
+                    "desk_widget_clock" => s.desk_widget_clock = v != "false",
+                    "desk_widget_hw" => s.desk_widget_hw = v != "false",
+                    "desk_widget_drives" => s.desk_widget_drives = v != "false",
+                    "desk_widgets_locked" => s.desk_widgets_locked = v == "true",
+                    "desk_clock_pos" => {
+                        if let Some(pos) = parse_xy(v) {
+                            s.desk_clock_pos = pos;
+                        }
+                    }
+                    "desk_hw_pos" => {
+                        if let Some(pos) = parse_xy(v) {
+                            s.desk_hw_pos = pos;
+                        }
+                    }
+                    "desk_drives_pos" => {
+                        if let Some(pos) = parse_xy(v) {
+                            s.desk_drives_pos = pos;
+                        }
+                    }
+                    "fan_control_path" => s.fan_control_path = v.to_string(),
+                    "fan_active_profile" => s.fan_active_profile = v.to_string(),
+                    "fan_dataserver_port" => {
+                        if let Ok(port) = v.parse::<u16>() {
+                            if port > 0 {
+                                s.fan_dataserver_port = port;
+                            }
+                        }
+                    }
                     "layout_hotkey_mods" => {
                         if let Ok(val) = v.parse::<u32>() {
                             s.layout_hotkey_mods = val;
@@ -463,7 +527,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nsilent_shell_start={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -483,6 +547,21 @@ impl AppSettings {
             self.widget_weather,
             self.weather_city,
             self.media_only_patefon,
+            self.widget_thermal,
+            self.silent_shell_start,
+            self.desk_widget_clock,
+            self.desk_widget_hw,
+            self.desk_widget_drives,
+            self.desk_widgets_locked,
+            self.desk_clock_pos.0,
+            self.desk_clock_pos.1,
+            self.desk_hw_pos.0,
+            self.desk_hw_pos.1,
+            self.desk_drives_pos.0,
+            self.desk_drives_pos.1,
+            self.fan_control_path,
+            self.fan_active_profile,
+            self.fan_dataserver_port,
             self.layout_hotkey_mods,
             self.layout_hotkey_vk,
             self.punto_hotkey_mods,
@@ -497,4 +576,11 @@ impl AppSettings {
         }
         let _ = std::fs::write(path, data);
     }
+}
+
+fn parse_xy(v: &str) -> Option<(i32, i32)> {
+    let (xs, ys) = v.split_once(',')?;
+    let x = xs.trim().parse::<i32>().ok()?;
+    let y = ys.trim().parse::<i32>().ok()?;
+    Some((x, y))
 }

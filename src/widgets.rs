@@ -1,0 +1,652 @@
+use std::ffi::c_void;
+use std::path::PathBuf;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::fan_control::get_snapshot;
+use crate::listing::{scan_drives, DriveInfo};
+use crate::settings::{AppSettings, ThemeId};
+use crate::sys_controls::get_uptime_string;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WidgetKind {
+    Clock,
+    Hardware,
+    Drives,
+}
+
+impl WidgetKind {
+    fn logical_size(self) -> (i32, i32) {
+        match self {
+            Self::Clock => (232, 126),
+            Self::Hardware => (264, 196),
+            Self::Drives => (232, 154),
+        }
+    }
+
+    fn timer_ms(self) -> u32 {
+        match self {
+            Self::Clock => 1000,
+            Self::Hardware => 2000,
+            Self::Drives => 6000,
+        }
+    }
+
+    fn is_enabled(self, s: &AppSettings) -> bool {
+        match self {
+            Self::Clock => s.desk_widget_clock,
+            Self::Hardware => s.desk_widget_hw,
+            Self::Drives => s.desk_widget_drives,
+        }
+    }
+
+    fn saved_pos(self, s: &AppSettings) -> (i32, i32) {
+        match self {
+            Self::Clock => s.desk_clock_pos,
+            Self::Hardware => s.desk_hw_pos,
+            Self::Drives => s.desk_drives_pos,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct DesktopWidgets {
+    pub clock: HWND,
+    pub hw: HWND,
+    pub drives: HWND,
+}
+
+struct DriveHit {
+    t: f32,
+    b: f32,
+    path: PathBuf,
+}
+
+struct WidgetState {
+    hwnd: HWND,
+    main_hwnd: HWND,
+    kind: WidgetKind,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
+    loaded_theme: Option<ThemeId>,
+    big_fmt: IDWriteTextFormat,
+    hdr_fmt: IDWriteTextFormat,
+    text_fmt: IDWriteTextFormat,
+    mono_fmt: IDWriteTextFormat,
+    badge_fmt: IDWriteTextFormat,
+    b_bg: Option<ID2D1SolidColorBrush>,
+    b_pill: Option<ID2D1SolidColorBrush>,
+    b_soft: Option<ID2D1SolidColorBrush>,
+    b_border: Option<ID2D1SolidColorBrush>,
+    b_text: Option<ID2D1SolidColorBrush>,
+    b_muted: Option<ID2D1SolidColorBrush>,
+    b_accent: Option<ID2D1SolidColorBrush>,
+    b_success: Option<ID2D1SolidColorBrush>,
+    b_amber: Option<ID2D1SolidColorBrush>,
+    b_danger: Option<ID2D1SolidColorBrush>,
+    settings: AppSettings,
+    drives: Vec<DriveInfo>,
+    drive_hits: Vec<DriveHit>,
+    dragging: bool,
+    moved: bool,
+    drag_start_cursor: POINT,
+    drag_start_win: POINT,
+    width: u32,
+    height: u32,
+    utf16_buf: Vec<u16>,
+}
+
+pub fn create_desktop_widgets(main_hwnd: HWND, settings: &AppSettings) -> DesktopWidgets {
+    let clock = create_one_widget(main_hwnd, WidgetKind::Clock, settings).unwrap_or_default();
+    let hw = create_one_widget(main_hwnd, WidgetKind::Hardware, settings).unwrap_or_default();
+    let drives = create_one_widget(main_hwnd, WidgetKind::Drives, settings).unwrap_or_default();
+    DesktopWidgets { clock, hw, drives }
+}
+
+pub fn sync_desktop_widgets(dw: &DesktopWidgets, settings: &AppSettings) {
+    for (hwnd, kind) in [
+        (dw.clock, WidgetKind::Clock),
+        (dw.hw, WidgetKind::Hardware),
+        (dw.drives, WidgetKind::Drives),
+    ] {
+        if hwnd.0.is_null() {
+            continue;
+        }
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
+            if ptr.is_null() {
+                continue;
+            }
+            let st = &mut *ptr;
+            let prev_pos = kind.saved_pos(&st.settings);
+            let next_pos = kind.saved_pos(settings);
+            st.settings = settings.clone();
+            st.loaded_theme = None;
+            apply_widget_backdrop(hwnd, settings);
+            if next_pos != prev_pos && !st.dragging {
+                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+                let nx = next_pos.0.clamp(8, (sw - st.width as i32 - 8).max(8));
+                let ny = next_pos.1.clamp(8, (sh - st.height as i32 - 58).max(8));
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            let show = kind.is_enabled(settings);
+            if show {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = InvalidateRect(hwnd, None, false);
+            } else {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+pub fn destroy_desktop_widgets(dw: &DesktopWidgets) {
+    for h in [dw.clock, dw.hw, dw.drives] {
+        if !h.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+}
+
+fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) -> Result<HWND> {
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let cls = w!("RustShellDesktopWidgetClass");
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(widget_proc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+
+    let mk = |font: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
+        let f = unsafe {
+            dwrite.CreateTextFormat(
+                font,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("ru-ru"),
+            )?
+        };
+        unsafe {
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetTextAlignment(align)?;
+        }
+        Ok(f)
+    };
+
+    let init_dpi = unsafe {
+        let d = GetDpiForWindow(main_hwnd);
+        if d > 0 { d as f32 } else { 96.0 }
+    };
+    let scale = (init_dpi / 96.0).max(1.0);
+    let (lw, lh) = kind.logical_size();
+    let pw = ((lw as f32) * scale).round() as i32;
+    let ph = ((lh as f32) * scale).round() as i32;
+
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN).max(800) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN).max(600) };
+    let (sx, sy) = kind.saved_pos(settings);
+    let x = sx.clamp(8, (sw - pw - 8).max(8));
+    let y = sy.clamp(8, (sh - ph - 58).max(8));
+
+    let drives = if kind == WidgetKind::Drives { scan_drives() } else { Vec::new() };
+
+    let state = Box::new(WidgetState {
+        hwnd: HWND::default(),
+        main_hwnd,
+        kind,
+        factory,
+        target: None,
+        dpi: init_dpi,
+        loaded_theme: None,
+        big_fmt: mk(w!("Segoe UI Variable Display"), 32.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        hdr_fmt: mk(w!("Segoe UI Variable Text"), 10.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        text_fmt: mk(w!("Segoe UI Variable Text"), 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        mono_fmt: mk(w!("Consolas"), 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        badge_fmt: mk(w!("Segoe UI Variable Text"), 10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        b_bg: None,
+        b_pill: None,
+        b_soft: None,
+        b_border: None,
+        b_text: None,
+        b_muted: None,
+        b_accent: None,
+        b_success: None,
+        b_amber: None,
+        b_danger: None,
+        settings: settings.clone(),
+        drives,
+        drive_hits: Vec::new(),
+        dragging: false,
+        moved: false,
+        drag_start_cursor: POINT::default(),
+        drag_start_win: POINT::default(),
+        width: pw.max(1) as u32,
+        height: ph.max(1) as u32,
+        utf16_buf: Vec::with_capacity(128),
+    });
+    let ptr = Box::into_raw(state);
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls,
+            w!("Rust Desktop Widget"),
+            WS_POPUP,
+            x,
+            y,
+            pw,
+            ph,
+            None,
+            None,
+            instance,
+            Some(ptr as *const c_void),
+        )?
+    };
+    apply_widget_backdrop(hwnd, settings);
+    unsafe {
+        let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
+        if kind.is_enabled(settings) {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, pw, ph, SWP_NOACTIVATE);
+        }
+    }
+    Ok(hwnd)
+}
+
+fn apply_widget_backdrop(hwnd: HWND, settings: &AppSettings) {
+    unsafe {
+        let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let corner: u32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
+        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let val: u32 = settings.backdrop as u32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &val as *const _ as *const c_void, 4);
+    }
+}
+
+fn ru_weekday(dow: u16) -> &'static str {
+    match dow {
+        0 => "Воскресенье",
+        1 => "Понедельник",
+        2 => "Вторник",
+        3 => "Среда",
+        4 => "Четверг",
+        5 => "Пятница",
+        _ => "Суббота",
+    }
+}
+
+fn ru_month_gen(m: u16) -> &'static str {
+    match m {
+        1 => "января",
+        2 => "февраля",
+        3 => "марта",
+        4 => "апреля",
+        5 => "мая",
+        6 => "июня",
+        7 => "июля",
+        8 => "августа",
+        9 => "сентября",
+        10 => "октября",
+        11 => "ноября",
+        _ => "декабря",
+    }
+}
+
+impl WidgetState {
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_none() {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.loaded_theme = None;
+        }
+        if self.loaded_theme != Some(self.settings.theme) {
+            let rt: ID2D1RenderTarget = self.target.as_ref().unwrap().cast()?;
+            let p = self.settings.theme.palette();
+            let mk = |col: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                unsafe { rt.CreateSolidColorBrush(&col, None) }
+            };
+            let mut bg = p.dock;
+            bg.a = (self.settings.taskbar_opacity + 0.08).clamp(0.18, 0.82);
+            self.b_bg = Some(mk(bg)?);
+            self.b_pill = Some(mk(p.pill)?);
+            self.b_soft = Some(mk(p.accent_soft)?);
+            self.b_border = Some(mk(p.border)?);
+            self.b_text = Some(mk(p.text)?);
+            self.b_muted = Some(mk(p.muted)?);
+            self.b_accent = Some(mk(p.accent)?);
+            self.b_success = Some(mk(p.success)?);
+            self.b_amber = Some(mk(D2D1_COLOR_F { r: 0.96, g: 0.68, b: 0.16, a: 1.0 })?);
+            self.b_danger = Some(mk(p.danger)?);
+            self.loaded_theme = Some(self.settings.theme);
+        }
+        Ok(())
+    }
+
+    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        self.utf16_buf.clear();
+        self.utf16_buf.extend(text.encode_utf16());
+        unsafe {
+            target.DrawText(&self.utf16_buf, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    fn draw_bar(
+        target: &ID2D1HwndRenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        ratio: f32,
+        b_track: &ID2D1SolidColorBrush,
+        b_fill: &ID2D1SolidColorBrush,
+    ) {
+        let cl = ratio.clamp(0.0, 1.0);
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 5.0 },
+                    radiusX: 2.5,
+                    radiusY: 2.5,
+                },
+                b_track,
+            );
+            if cl > 0.01 {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: x, top: y, right: x + (w * cl).max(5.0), bottom: y + 5.0 },
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    },
+                    b_fill,
+                );
+            }
+        }
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let target = self.target.as_ref().unwrap().clone();
+        let scale = (self.dpi / 96.0).max(1.0);
+        let w = self.width as f32 / scale;
+        let h = self.height as f32 / scale;
+
+        let b_bg = self.b_bg.as_ref().unwrap().clone();
+        let b_pill = self.b_pill.as_ref().unwrap().clone();
+        let b_soft = self.b_soft.as_ref().unwrap().clone();
+        let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_text = self.b_text.as_ref().unwrap().clone();
+        let b_muted = self.b_muted.as_ref().unwrap().clone();
+        let b_accent = self.b_accent.as_ref().unwrap().clone();
+        let b_success = self.b_success.as_ref().unwrap().clone();
+        let b_amber = self.b_amber.as_ref().unwrap().clone();
+        let b_danger = self.b_danger.as_ref().unwrap().clone();
+
+        let big_fmt = self.big_fmt.clone();
+        let hdr_fmt = self.hdr_fmt.clone();
+        let text_fmt = self.text_fmt.clone();
+        let mono_fmt = self.mono_fmt.clone();
+        let badge_fmt = self.badge_fmt.clone();
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_bg);
+            target.DrawRectangle(&D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, &b_border, 1.0, None);
+        }
+
+        match self.kind {
+            WidgetKind::Clock => {
+                let st = unsafe { GetLocalTime() };
+                self.draw_str(&target, "ЧАСЫ · АПТАЙМ", &hdr_fmt, D2D_RECT_F { left: 16.0, top: 10.0, right: w - 28.0, bottom: 26.0 }, &b_muted);
+                unsafe {
+                    target.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: w - 18.0, y: 18.0 }, radiusX: 3.5, radiusY: 3.5 },
+                        &b_success,
+                    );
+                }
+                let time_s = format!("{:02}:{:02}", st.wHour, st.wMinute);
+                self.draw_str(&target, &time_s, &big_fmt, D2D_RECT_F { left: 16.0, top: 26.0, right: w - 16.0, bottom: 66.0 }, &b_text);
+                let date_s = format!("{}, {} {}", ru_weekday(st.wDayOfWeek), st.wDay, ru_month_gen(st.wMonth));
+                self.draw_str(&target, &date_s, &text_fmt, D2D_RECT_F { left: 16.0, top: 68.0, right: w - 16.0, bottom: 88.0 }, &b_muted);
+                unsafe {
+                    target.DrawLine(D2D_POINT_2F { x: 16.0, y: 94.0 }, D2D_POINT_2F { x: w - 16.0, y: 94.0 }, &b_border, 1.0, None);
+                }
+                let up = get_uptime_string();
+                self.draw_str(&target, &up, &text_fmt, D2D_RECT_F { left: 16.0, top: 98.0, right: w - 16.0, bottom: h - 6.0 }, &b_muted);
+            }
+
+            WidgetKind::Hardware => {
+                let snap = get_snapshot();
+                self.draw_str(&target, "МОНИТОР ЖЕЛЕЗА", &hdr_fmt, D2D_RECT_F { left: 16.0, top: 12.0, right: w - 92.0, bottom: 28.0 }, &b_muted);
+                let prof_lbl = if !snap.active_profile.is_empty() {
+                    snap.active_profile.chars().take(10).collect::<String>()
+                } else if snap.fancontrol_running {
+                    "FanCtrl".to_string()
+                } else {
+                    "Live".to_string()
+                };
+                let pr = D2D_RECT_F { left: w - 86.0, top: 10.0, right: w - 14.0, bottom: 28.0 };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                }
+                self.draw_str(&target, &prof_lbl, &badge_fmt, pr, &b_accent);
+
+                let bw = w - 32.0;
+                // CPU
+                let cpu_s = match snap.cpu_temp_c {
+                    Some(t) => format!("{}% · {:.0}°C", snap.cpu_pct, t),
+                    None => format!("{}%", snap.cpu_pct),
+                };
+                self.draw_str(&target, "CPU", &text_fmt, D2D_RECT_F { left: 16.0, top: 38.0, right: 90.0, bottom: 56.0 }, &b_text);
+                self.draw_str(&target, &cpu_s, &mono_fmt, D2D_RECT_F { left: 90.0, top: 38.0, right: w - 16.0, bottom: 56.0 }, &b_accent);
+                Self::draw_bar(&target, 16.0, 58.0, bw, snap.cpu_pct as f32 / 100.0, &b_pill, &b_accent);
+
+                // GPU
+                let gpu_s = match (snap.gpu_pct, snap.gpu_temp_c) {
+                    (Some(u), Some(t)) => format!("{}% · {:.0}°C", u, t),
+                    (None, Some(t)) => format!("{:.0}°C", t),
+                    _ => "—".to_string(),
+                };
+                let gpu_ratio = snap.gpu_pct.map(|u| u as f32 / 100.0)
+                    .or_else(|| snap.gpu_temp_c.map(|t| (t / 95.0).clamp(0.0, 1.0)))
+                    .unwrap_or(0.0);
+                self.draw_str(&target, "GPU", &text_fmt, D2D_RECT_F { left: 16.0, top: 74.0, right: 90.0, bottom: 92.0 }, &b_text);
+                self.draw_str(&target, &gpu_s, &mono_fmt, D2D_RECT_F { left: 90.0, top: 74.0, right: w - 16.0, bottom: 92.0 }, &b_success);
+                Self::draw_bar(&target, 16.0, 94.0, bw, gpu_ratio, &b_pill, &b_success);
+
+                // RAM
+                let ram_s = format!("{:.1} / {:.0} ГБ", snap.ram_used_gb, snap.ram_total_gb);
+                self.draw_str(&target, "ОЗУ (RAM)", &text_fmt, D2D_RECT_F { left: 16.0, top: 110.0, right: 110.0, bottom: 128.0 }, &b_text);
+                self.draw_str(&target, &ram_s, &mono_fmt, D2D_RECT_F { left: 110.0, top: 110.0, right: w - 16.0, bottom: 128.0 }, &b_text);
+                Self::draw_bar(&target, 16.0, 130.0, bw, snap.ram_pct as f32 / 100.0, &b_pill, &b_accent);
+
+                unsafe {
+                    target.DrawLine(D2D_POINT_2F { x: 16.0, y: 152.0 }, D2D_POINT_2F { x: w - 16.0, y: 152.0 }, &b_border, 1.0, None);
+                }
+                let fan_s = match (snap.primary_rpm(), snap.gpu_fan_pct) {
+                    (Some(r), _) => format!("{} RPM", r),
+                    (None, Some(p)) => format!("GPU {}%", p),
+                    _ => "Авто".to_string(),
+                };
+                self.draw_str(&target, "Вентиляторы", &text_fmt, D2D_RECT_F { left: 16.0, top: 158.0, right: 130.0, bottom: h - 10.0 }, &b_muted);
+                self.draw_str(&target, &fan_s, &mono_fmt, D2D_RECT_F { left: 120.0, top: 158.0, right: w - 16.0, bottom: h - 10.0 }, &b_text);
+            }
+
+            WidgetKind::Drives => {
+                self.drive_hits.clear();
+                self.draw_str(&target, "ДИСКИ", &hdr_fmt, D2D_RECT_F { left: 16.0, top: 12.0, right: w - 16.0, bottom: 28.0 }, &b_muted);
+                let drives = self.drives.clone();
+                let bw = w - 32.0;
+                let mut dy = 36.0;
+                for d in drives.iter().take(3) {
+                    self.draw_str(&target, &d.label, &text_fmt, D2D_RECT_F { left: 16.0, top: dy, right: 102.0, bottom: dy + 18.0 }, &b_text);
+                    self.draw_str(&target, &d.stats, &mono_fmt, D2D_RECT_F { left: 96.0, top: dy, right: w - 16.0, bottom: dy + 18.0 }, &b_muted);
+                    let fill_b = if d.used_ratio >= 0.90 {
+                        &b_danger
+                    } else if d.used_ratio >= 0.75 {
+                        &b_amber
+                    } else {
+                        &b_accent
+                    };
+                    Self::draw_bar(&target, 16.0, dy + 22.0, bw, d.used_ratio, &b_pill, fill_b);
+                    self.drive_hits.push(DriveHit { t: dy - 2.0, b: dy + 32.0, path: d.path.clone() });
+                    dy += 36.0;
+                }
+            }
+        }
+
+        let _ = unsafe { target.EndDraw(None, None) };
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let ptr = cs.lpCreateParams as *mut WidgetState;
+        (*ptr).hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    let scale = (st.dpi / 96.0).max(1.0);
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if IsWindowVisible(hwnd).as_bool() {
+                if st.kind == WidgetKind::Drives {
+                    st.drives = scan_drives();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            st.dragging = !st.settings.desk_widgets_locked;
+            st.moved = false;
+            st.drag_start_cursor = pt;
+            st.drag_start_win = POINT { x: rc.left, y: rc.top };
+            if st.dragging {
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if st.dragging {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let dx = pt.x - st.drag_start_cursor.x;
+                let dy = pt.y - st.drag_start_cursor.y;
+                if dx.abs() > 4 || dy.abs() > 4 {
+                    st.moved = true;
+                }
+                if st.moved {
+                    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+                    let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+                    let nx = (st.drag_start_win.x + dx).clamp(8, (sw - st.width as i32 - 8).max(8));
+                    let ny = (st.drag_start_win.y + dy).clamp(8, (sh - st.height as i32 - 58).max(8));
+                    let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if st.dragging {
+                st.dragging = false;
+                let _ = ReleaseCapture();
+            }
+            if st.moved {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    crate::window::save_desktop_widget_pos(st.main_hwnd, st.kind, rc.left, rc.top);
+                }
+            } else if st.kind == WidgetKind::Drives {
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                for dh in &st.drive_hits {
+                    if y >= dh.t && y <= dh.b {
+                        crate::window::navigate_from_taskbar(st.main_hwnd, dh.path.clone());
+                        break;
+                    }
+                }
+            }
+            st.moved = false;
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let _ = st.render();
+            let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, 1);
+            let _ = Box::from_raw(ptr);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

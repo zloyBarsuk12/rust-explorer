@@ -134,6 +134,7 @@ pub fn download_and_stage_update(
     if shell_mode {
         args.push("--shell-mode".to_string());
     }
+    args.push("--background".to_string());
     Ok((cur_exe, args))
 }
 

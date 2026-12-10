@@ -202,11 +202,12 @@ fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates:
         }
     }
 
-    // Launch newly installed Rust Explorer
+    // Launch newly installed Rust Explorer silently in background (taskbar + tray + widgets without popping Explorer window)
     let mut cmd = std::process::Command::new(&dest_exe);
     if replace_explorer {
         cmd.arg("--shell-mode");
     }
+    cmd.arg("--background");
     cmd.spawn().map_err(|e| format!("Не удалось запустить rust-explorer.exe: {e}"))?;
     Ok(())
 }

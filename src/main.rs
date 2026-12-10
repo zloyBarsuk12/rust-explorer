@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod fan_control;
 mod icons;
 mod listing;
 mod ops;
 mod punto;
 mod renderer;
 mod settings;
+mod settings_win;
 mod shot;
 mod sys_controls;
 mod task_menu;
@@ -13,6 +15,7 @@ mod taskbar;
 mod tray_host;
 mod tray_popup;
 mod updater;
+mod widgets;
 mod window;
 
 use std::os::windows::process::CommandExt;
@@ -64,6 +67,7 @@ fn main() {
     updater::cleanup_old_binary();
 
     let mut shell_mode = false;
+    let mut start_hidden = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--rollback-shell" | "--rollback" => {
@@ -81,11 +85,14 @@ fn main() {
             "--shell-mode" => {
                 shell_mode = true;
             }
+            "--background" | "--silent" => {
+                start_hidden = true;
+            }
             _ => {}
         }
     }
 
-    if let Err(err) = window::run(shell_mode) {
+    if let Err(err) = window::run(shell_mode, start_hidden) {
         eprintln!("Fatal error: {err}");
     }
 }

@@ -30,6 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::fan_control::{configure_fan_control, start_telemetry_poller};
 use crate::listing::{
     default_favorites, format_date, format_size, load_quick_preview, scan_drives, DirListing,
     DriveInfo, FavoriteItem, SortColumn,
@@ -44,6 +45,9 @@ use crate::renderer::*;
 use crate::settings::{
     format_hotkey_label, AppSettings, BackdropMode, TaskbarStyle, ThemeId, ViewMode,
 };
+use crate::settings_win::{
+    create_settings_window, show_settings_window, sync_settings_window, toggle_settings_window,
+};
 use crate::shot::{start_fullscreen_shot, start_record_overlay, start_region_shot};
 use crate::taskbar::{
     create_taskbar, rollback_shell, set_windows_taskbar_visible, toggle_show_desktop,
@@ -52,6 +56,10 @@ use crate::taskbar::{
 use crate::updater::{
     check_latest_release, download_and_stage_update, spawn_staged_update, ReleaseInfo,
     CURRENT_VERSION,
+};
+use crate::widgets::{
+    create_desktop_widgets, destroy_desktop_widgets, sync_desktop_widgets, DesktopWidgets,
+    WidgetKind,
 };
 
 struct CachedInspector {
@@ -237,6 +245,8 @@ struct AppState {
     inspector_cache: Option<CachedInspector>,
     hits: Vec<HitRegion>,
     taskbar_hwnd: HWND,
+    settings_hwnd: HWND,
+    desktop_widgets: DesktopWidgets,
     main_hwnd: HWND,
     shell_mode: bool,
     force_exit: bool,
@@ -1031,6 +1041,22 @@ impl AppState {
         apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
         update_taskbar_settings(self.taskbar_hwnd, &self.settings);
         set_windows_taskbar_visible(!self.settings.hide_windows_taskbar);
+        set_punto_auto_enabled(self.settings.punto_auto);
+        unsafe {
+            ensure_all_hotkeys(hwnd, &self.settings, &mut self.hotkeys, true);
+        }
+        configure_fan_control(
+            &self.settings.fan_control_path,
+            &self.settings.fan_active_profile,
+            self.settings.fan_dataserver_port,
+        );
+        sync_desktop_widgets(&self.desktop_widgets, &self.settings);
+        sync_settings_window(
+            self.settings_hwnd,
+            &self.settings,
+            &self.update_label,
+            self.pending_release.is_some(),
+        );
     }
 
     fn start_update_check(&mut self, hwnd: HWND, silent: bool) {
@@ -1074,7 +1100,7 @@ impl AppState {
     }
 }
 
-pub fn run(shell_mode: bool) -> Result<()> {
+pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -1124,6 +1150,8 @@ pub fn run(shell_mode: bool) -> Result<()> {
         inspector_cache: None,
         hits: Vec::with_capacity(128),
         taskbar_hwnd: HWND::default(),
+        settings_hwnd: HWND::default(),
+        desktop_widgets: DesktopWidgets::default(),
         main_hwnd: HWND::default(),
         shell_mode,
         force_exit: false,
@@ -1171,8 +1199,11 @@ pub fn run(shell_mode: bool) -> Result<()> {
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        start_telemetry_poller(&st.settings);
         st.start_dir_watcher(start_dir);
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
+        st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();
+        st.desktop_widgets = create_desktop_widgets(hwnd, &st.settings);
         if st.settings.hide_windows_taskbar {
             set_windows_taskbar_visible(false);
         }
@@ -1184,7 +1215,10 @@ pub fn run(shell_mode: bool) -> Result<()> {
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let hide_on_start = start_hidden || (shell_mode && st.settings.silent_shell_start);
+        if !hide_on_start {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
     }
 
     let mut msg = MSG::default();
@@ -1338,12 +1372,126 @@ pub fn toggle_settings_from_taskbar(main_hwnd: HWND) {
         return;
     }
     unsafe {
-        let _ = ShowWindow(main_hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(main_hwnd);
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
-            (*ptr).settings_open = true;
-            let _ = InvalidateRect(main_hwnd, None, false);
+            let st = &mut *ptr;
+            st.settings_open = false;
+            sync_settings_window(
+                st.settings_hwnd,
+                &st.settings,
+                &st.update_label,
+                st.pending_release.is_some(),
+            );
+            toggle_settings_window(st.settings_hwnd);
+        }
+    }
+}
+
+pub fn open_settings_tab_from_taskbar(main_hwnd: HWND, tab: usize) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings_open = false;
+            sync_settings_window(
+                st.settings_hwnd,
+                &st.settings,
+                &st.update_label,
+                st.pending_release.is_some(),
+            );
+            show_settings_window(st.settings_hwnd, Some(tab));
+        }
+    }
+}
+
+pub fn apply_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            let hidden_changed = st.settings.show_hidden != new_settings.show_hidden;
+            st.settings = new_settings;
+            if hidden_changed {
+                let sh = st.settings.show_hidden;
+                for tab in &mut st.tabs {
+                    for pane in &mut tab.panes {
+                        pane.apply_filter("", sh);
+                    }
+                }
+            }
+            st.clamp_scroll();
+            st.sync_settings(main_hwnd);
+            if IsWindowVisible(main_hwnd).as_bool() {
+                let _ = InvalidateRect(main_hwnd, None, false);
+            }
+        }
+    }
+}
+
+pub fn save_desktop_widget_pos(main_hwnd: HWND, kind: WidgetKind, x: i32, y: i32) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            match kind {
+                WidgetKind::Clock => st.settings.desk_clock_pos = (x, y),
+                WidgetKind::Hardware => st.settings.desk_hw_pos = (x, y),
+                WidgetKind::Drives => st.settings.desk_drives_pos = (x, y),
+            }
+            st.settings.save();
+        }
+    }
+}
+
+pub fn set_active_fan_profile_from_ui(main_hwnd: HWND, profile_name: String) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.fan_active_profile = profile_name;
+            st.settings.save();
+            sync_desktop_widgets(&st.desktop_widgets, &st.settings);
+            sync_settings_window(
+                st.settings_hwnd,
+                &st.settings,
+                &st.update_label,
+                st.pending_release.is_some(),
+            );
+        }
+    }
+}
+
+pub fn trigger_update_from_settings(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            if st.pending_release.is_some() {
+                st.start_update_download(main_hwnd);
+            } else {
+                st.start_update_check(main_hwnd, false);
+            }
+            sync_settings_window(
+                st.settings_hwnd,
+                &st.settings,
+                &st.update_label,
+                st.pending_release.is_some(),
+            );
         }
     }
 }
@@ -1533,6 +1681,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             }
+            sync_settings_window(
+                state.settings_hwnd,
+                &state.settings,
+                &state.update_label,
+                state.pending_release.is_some(),
+            );
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1565,6 +1719,12 @@ unsafe extern "system" fn wnd_proc(
                 Err(err) => {
                     state.update_label = format!("Ошибка обновления — повторить (v{})", CURRENT_VERSION);
                     state.show_toast(hwnd, err);
+                    sync_settings_window(
+                        state.settings_hwnd,
+                        &state.settings,
+                        &state.update_label,
+                        state.pending_release.is_some(),
+                    );
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1924,7 +2084,14 @@ unsafe extern "system" fn wnd_proc(
                         state.refresh_inspector();
                     }
                     ClickAction::ToggleSettings => {
-                        state.settings_open = !state.settings_open;
+                        state.settings_open = false;
+                        sync_settings_window(
+                            state.settings_hwnd,
+                            &state.settings,
+                            &state.update_label,
+                            state.pending_release.is_some(),
+                        );
+                        toggle_settings_window(state.settings_hwnd);
                     }
                     ClickAction::WinMinimize => {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -2412,7 +2579,14 @@ unsafe extern "system" fn wnd_proc(
             let total = state.pane().visible_indices.len();
 
             if ctrl && vk == VK_OEM_COMMA.0 {
-                state.settings_open = !state.settings_open;
+                state.settings_open = false;
+                sync_settings_window(
+                    state.settings_hwnd,
+                    &state.settings,
+                    &state.update_label,
+                    state.pending_release.is_some(),
+                );
+                toggle_settings_window(state.settings_hwnd);
             } else if ctrl && vk == VK_OEM_PLUS.0 {
                 state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
                 state.sync_settings(hwnd);
@@ -2517,6 +2691,10 @@ unsafe extern "system" fn wnd_proc(
             unregister_all_hotkeys(hwnd, &mut state.hotkeys);
             if state.settings.hide_windows_taskbar && !state.force_exit {
                 set_windows_taskbar_visible(true);
+            }
+            destroy_desktop_widgets(&state.desktop_widgets);
+            if !state.settings_hwnd.0.is_null() {
+                let _ = DestroyWindow(state.settings_hwnd);
             }
             if !state.taskbar_hwnd.0.is_null() {
                 let _ = DestroyWindow(state.taskbar_hwnd);
