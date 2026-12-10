@@ -38,11 +38,11 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetWindow, GetWindowLongW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
     PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, ASFW_ANY, GWL_STYLE, HICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
+    SwitchToThisWindow, ASFW_ANY, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -274,6 +274,21 @@ pub fn is_patefon_id(id: &str) -> bool {
     l.contains("patefon") || l.contains("patephon") || l.contains("патефон") || l.contains("unison")
 }
 
+const WM_PATEFON_MEDIA: u32 = WM_APP + 0x544;
+
+unsafe fn is_auxiliary_chromium_or_ime_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Chrome_WidgetWin_0"
+            | "Chrome_SystemMediaControls"
+            | "Chrome_RenderWidgetHostHWND"
+            | "Intermediate D3D Window"
+            | "DummyDWMListenerWindow"
+            | "IME"
+            | "MSCTFIME UI"
+    ) || cls.starts_with("TrayIcon")
+}
+
 fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
     struct Ctx {
         best_score: u8,
@@ -287,10 +302,20 @@ fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
         if p == 0 {
             return TRUE;
         }
+        let mut cbuf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cbuf);
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+        if is_auxiliary_chromium_or_ime_class(&cls) {
+            return TRUE;
+        }
         let exe_match = get_process_exe_path(p)
             .map(|ep| is_patefon_id(&ep.to_string_lossy()))
             .unwrap_or(false);
-        let mut tbuf = [0u16; 128];
+        let mut tbuf = [0u16; 160];
         let tlen = GetWindowTextW(hwnd, &mut tbuf);
         let title_match = if tlen > 0 {
             let t = String::from_utf16_lossy(&tbuf[..tlen as usize]);
@@ -303,14 +328,27 @@ fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let has_cap = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
+        let unowned = GetWindow(hwnd, GW_OWNER).map(|o| o.0.is_null()).unwrap_or(true);
         let vis = IsWindowVisible(hwnd).as_bool();
-        let score = match (vis, has_cap, tlen > 0) {
-            (true, true, true) => 8,
-            (false, true, true) => 6,
-            (true, true, false) => 5,
-            (false, true, false) => 4,
-            _ => 2,
-        };
+        let mut score: u8 = 1;
+        if cls == "Chrome_WidgetWin_1" {
+            score += 20;
+        }
+        if title_match {
+            score += 10;
+        }
+        if has_cap {
+            score += 4;
+        }
+        if unowned {
+            score += 4;
+        }
+        if vis {
+            score += 2;
+        }
+        if tlen > 0 {
+            score += 2;
+        }
         if score > ctx.best_score {
             ctx.best_score = score;
             ctx.best_hwnd = hwnd.0 as isize;
@@ -699,8 +737,13 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
 
 pub fn focus_active_media_player() {
     std::thread::spawn(|| {
-        let pid = find_active_wasapi_player_pid();
-        if let Some(hwnd) = find_main_hwnd_for_pid(pid) {
+        let target_hwnd = if is_media_only_patefon() {
+            find_patefon_window_and_pid().map(|(h, _)| h)
+        } else {
+            let pid = find_active_wasapi_player_pid();
+            find_main_hwnd_for_pid(pid)
+        };
+        if let Some(hwnd) = target_hwnd {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 if !IsWindowVisible(hwnd).as_bool() {
@@ -892,12 +935,23 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
         if !exe_match {
             return TRUE;
         }
+        let mut cbuf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cbuf);
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+        if is_auxiliary_chromium_or_ime_class(&cls) {
+            return TRUE;
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let has_cap = (style & WS_CAPTION.0) != 0 || (style & WS_SYSMENU.0) != 0;
+        let unowned = GetWindow(hwnd, GW_OWNER).map(|o| o.0.is_null()).unwrap_or(true);
         let vis = IsWindowVisible(hwnd).as_bool();
         let mut tbuf = [0u16; 64];
         let has_title = GetWindowTextW(hwnd, &mut tbuf) > 0;
-        let base_score = match (vis, has_cap, has_title) {
+        let mut base_score: u8 = match (vis, has_cap, has_title) {
             (true, true, true) => 8,
             (true, true, false) => 6,
             (false, true, true) => 5,
@@ -905,8 +959,14 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
             (true, false, true) => 3,
             _ => 1,
         };
-        // Prefer exact PID slightly if both have visible captioned windows, otherwise prefer the
-        // real captioned main window (crucial for Electron/Chromium AudioService child PIDs!).
+        if cls == "Chrome_WidgetWin_1" {
+            base_score += 20;
+        }
+        if unowned {
+            base_score += 3;
+        }
+        // Prefer exact PID slightly if both are real top-level app windows; Chrome_WidgetWin_1
+        // ensures parent BrowserWindow always beats AudioService child utility windows even when hidden in tray!
         let score = if pid_match { base_score + 1 } else { base_score };
         if score > ctx.best_score {
             ctx.best_score = score;
@@ -931,14 +991,47 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
     }
 }
 
+/// Sends a direct Win32 message straight to Патефонъ's `Chrome_WidgetWin_1` `BrowserWindow` HWND.
+/// Works 100% deterministically even when Патефонъ is minimized, hidden in tray, loading a track
+/// over the network, or paused before first Play, and is completely immune to foreground apps
+/// (Firefox/Chrome/Telegram) stealing global `VK_MEDIA_*` keys or Windows SMTC focus.
+fn try_direct_patefon_media_key(kind: u8) -> bool {
+    let Some((hwnd, _)) = find_patefon_window_and_pid() else {
+        return false;
+    };
+    // 1. Dedicated Win32 hookWindowMessage channel (Патефонъ v1.2.15+, handled in PreHandleMSG)
+    let posted = unsafe {
+        PostMessageW(hwnd, WM_PATEFON_MEDIA, WPARAM(kind as usize), LPARAM(0)).is_ok()
+    };
+    // 2. Direct WM_APPCOMMAND fallback (works on Патефонъ v1.2.14 as well; note 46 = APPCOMMAND_MEDIA_PLAY
+    //    emits 'media-play', which invokes toggle() in both v1.2.14 & v1.2.15; v1.2.15 deduplicates within 75ms).
+    let appcmd: usize = match kind {
+        0 => 12, // APPCOMMAND_MEDIA_PREVIOUSTRACK -> 'media-previoustrack'
+        1 => 46, // APPCOMMAND_MEDIA_PLAY -> 'media-play' (toggle)
+        _ => 11, // APPCOMMAND_MEDIA_NEXTTRACK -> 'media-nexttrack'
+    };
+    let mut handled: usize = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_APPCOMMAND,
+            WPARAM(hwnd.0 as usize),
+            LPARAM((appcmd << 16) as isize),
+            SMTO_ABORTIFHUNG,
+            250,
+            Some(&mut handled),
+        )
+        .0 != 0
+    };
+    posted || sent
+}
+
 fn try_appcommand_to_player(kind: u8) -> bool {
     let pid = find_active_wasapi_player_pid();
     if pid != 0 {
-        // Patefon/Unison registers globalShortcut for MediaPlayPause/Next/Prev, so sending
-        // WM_APPCOMMAND + SendInput would trigger Next twice (skipping 2 tracks).
         if let Some(exe) = get_process_exe_path(pid) {
             if is_patefon_id(&exe.to_string_lossy()) {
-                return false;
+                return try_direct_patefon_media_key(kind);
             }
         }
     }
@@ -1003,23 +1096,42 @@ fn send_extended_media_key_input(kind: u8) {
 pub fn send_media_key(kind: u8) {
     std::thread::spawn(move || {
         let schedule_polls = || {
-            std::thread::sleep(std::time::Duration::from_millis(140));
-            trigger_media_poll_now();
-            std::thread::sleep(std::time::Duration::from_millis(360));
-            trigger_media_poll_now();
+            for delay_ms in [120u64, 330, 500, 700] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                trigger_media_poll_now();
+            }
         };
-        // 1. Only use SMTC directly if an SMTC session is actively playing (or Patefon-locked)
-        if try_smtc_media_key(kind, !is_media_only_patefon()) {
+        // 1. In "Only Patefon" mode, talk directly to Patefon's BrowserWindow HWND first!
+        //    Bypasses flaky Chromium SMTC state during stream resolution/pause and prevents
+        //    foreground browsers from hijacking global VK_MEDIA_* keys when Patefon is minimized.
+        if is_media_only_patefon() {
+            if try_direct_patefon_media_key(kind) {
+                schedule_polls();
+                return;
+            }
+            if try_smtc_media_key(kind, false) {
+                schedule_polls();
+                return;
+            }
+            return;
+        }
+        // 2. All-players mode: if active player is Patefon, still prefer direct HWND channel
+        let active_pid = find_active_wasapi_player_pid();
+        if active_pid != 0 {
+            if let Some(exe) = get_process_exe_path(active_pid) {
+                if is_patefon_id(&exe.to_string_lossy()) && try_direct_patefon_media_key(kind) {
+                    schedule_polls();
+                    return;
+                }
+            }
+        }
+        // 3. Actively playing SMTC session -> WM_APPCOMMAND -> hardware SendInput
+        if try_smtc_media_key(kind, true) {
             schedule_polls();
             return;
         }
-        // 2. Try direct WM_APPCOMMAND to the active/last WASAPI player window (or Patefon)
         if try_appcommand_to_player(kind) {
             schedule_polls();
-            return;
-        }
-        // 3. In "Only Patefon" mode, only send global media key if Patefon is actually running
-        if is_media_only_patefon() && find_patefon_window_and_pid().is_none() {
             return;
         }
         send_extended_media_key_input(kind);
