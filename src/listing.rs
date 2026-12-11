@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortColumn {
@@ -175,7 +176,7 @@ pub fn scan_drives() -> Vec<DriveInfo> {
                 let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
                 let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                 out.push(DriveInfo {
-                    label: format!("Диск ({}:)", letter),
+                    label: format!("{}:", letter),
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
                     path: PathBuf::from(root_str),
                     used_ratio: ratio,
@@ -274,6 +275,60 @@ pub fn format_size(bytes: u64, is_dir: bool, buf: &mut String) {
     }
 }
 
+/// Classifies a file or directory name into `(badge_short, kind_label, is_dot_or_hidden, is_special_accent)`
+/// for Fluent Glass Studio's Type column, dim `.dot` styling, and Rich Inspector tiles.
+pub fn classify_entry(name: &str, is_dir: bool, is_hidden: bool) -> (&'static str, &'static str, bool, bool) {
+    let is_dot = name.starts_with('.');
+    let dimmed = is_hidden || is_dot;
+    let low = name.to_ascii_lowercase();
+
+    if is_dir {
+        return match low.as_str() {
+            ".ssh" => ("SSH", "Ключи и конфиг SSH", true, true),
+            ".vscode" | ".vscode-insiders" | ".cursor" => ("IDE", "Настройки редактора", true, false),
+            ".git" => ("GIT", "Репозиторий Git", true, false),
+            ".cache" | "cache" => (".dot", "Кэш приложений", dimmed, false),
+            ".cargo" | ".rustup" => ("RUST", "Инструменты Rust", true, true),
+            "desktop" | "рабочий стол" => ("Стол", "Системная папка", dimmed, true),
+            "documents" | "документы" => ("Док", "Системная папка", dimmed, true),
+            "downloads" | "загрузки" => ("Загр", "Папка загрузок", dimmed, true),
+            "pictures" | "изображения" => ("Фото", "Галерея снимков", dimmed, true),
+            "music" | "музыка" => ("Аудио", "Медиатека", dimmed, true),
+            "videos" | "видео" => ("Видео", "Видеозаписи", dimmed, true),
+            "onedrive" => ("Sync", "Облачное хранилище", dimmed, true),
+            _ if is_dot => (".dot", "Скрытая папка", true, false),
+            _ => ("Папка", "Папка с файлами", dimmed, false),
+        };
+    }
+
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "rs" => ("RS", "Исходный код Rust", dimmed, true),
+        "toml" => ("TOML", "Конфигурация TOML", dimmed, true),
+        "json" => ("JSON", "Данные JSON", dimmed, true),
+        "yaml" | "yml" => ("YAML", "Конфигурация YAML", dimmed, false),
+        "ps1" | "bat" | "cmd" | "sh" => ("SCRIPT", "Сценарий оболочки", dimmed, true),
+        "py" | "js" | "ts" | "go" | "c" | "cpp" | "h" | "cs" => ("CODE", "Исходный код", dimmed, true),
+        "html" | "css" | "xml" | "svg" => ("WEB", "Веб-документ", dimmed, false),
+        "md" | "txt" | "log" | "ini" | "cfg" => ("TXT", "Текстовый документ", dimmed, false),
+        "exe" | "msi" => ("EXE", "Приложение Windows", dimmed, true),
+        "dll" | "sys" => ("DLL", "Системная библиотека", dimmed, false),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" => ("ZIP", "Сжатый архив", dimmed, true),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" => ("IMG", "Изображение", dimmed, true),
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" => ("AUDIO", "Аудиофайл", dimmed, true),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" => ("VIDEO", "Видеофайл", dimmed, true),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => ("DOC", "Офисный документ", dimmed, false),
+        "bin" | "dat" | "cer" | "crt" | "pem" | "key" => ("BIN", "Бинарные данные / Ключ", dimmed, false),
+        _ if is_dot => ("CFG", "Скрытый конфиг", true, false),
+        _ => ("ФАЙЛ", "Файл данных", dimmed, false),
+    }
+}
+
 pub fn format_date(unix_secs: u64, buf: &mut String) {
     buf.clear();
     if unix_secs == 0 {
@@ -299,5 +354,24 @@ pub fn format_date(unix_secs: u64, buf: &mut String) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
 
-    let _ = write!(buf, "{:02}.{:02}.{:04} {:02}:{:02}", d, m, year, hour, min);
+    let now = unsafe { GetLocalTime() };
+    if year == now.wYear as i64 && m == now.wMonth as u64 && d == now.wDay as u64 {
+        let _ = write!(buf, "Сегодня, {:02}:{:02}", hour, min);
+    } else {
+        let _ = write!(buf, "{:02}.{:02}.{:04} {:02}:{:02}", d, m, year, hour, min);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_special_folders_dotfiles_and_code_types() {
+        assert_eq!(classify_entry(".ssh", true, false), ("SSH", "Ключи и конфиг SSH", true, true));
+        assert_eq!(classify_entry(".cache", true, false), (".dot", "Кэш приложений", true, false));
+        assert_eq!(classify_entry("Desktop", true, false), ("Стол", "Системная папка", false, true));
+        assert_eq!(classify_entry("main.rs", false, false), ("RS", "Исходный код Rust", false, true));
+        assert_eq!(classify_entry("Cert_Info.bin", false, false), ("BIN", "Бинарные данные / Ключ", false, false));
+    }
 }

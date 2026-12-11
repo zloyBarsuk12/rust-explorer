@@ -494,23 +494,28 @@ impl AppState {
     }
 
     fn viewport_height(&self) -> f32 {
+        let card_vertical_pad = 16.0;
         let extra = if self.settings.view_mode == ViewMode::DualPane {
-            26.0 + COL_HEADER_H + 4.0
+            26.0 + COL_HEADER_H + 4.0 + card_vertical_pad
         } else if self.settings.view_mode == ViewMode::List {
-            COL_HEADER_H + 4.0
+            COL_HEADER_H + 4.0 + card_vertical_pad
         } else {
-            10.0
+            10.0 + card_vertical_pad
         };
         (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
     }
 
     fn grid_cols(&self) -> usize {
         let w = self.logical_width();
-        let left = if w >= 620.0 { SIDEBAR_W } else { 0.0 };
-        let right = if self.settings.show_inspector && w >= 820.0 { w - INSPECTOR_W } else { w };
+        let left = if w >= 640.0 { SIDEBAR_W } else { 8.0 };
+        let right = if self.settings.show_inspector && w >= 860.0 {
+            w - INSPECTOR_W - 8.0
+        } else {
+            w - 8.0
+        };
         let pw = (right - left).max(120.0);
         let (card_w, _) = grid_card_dims(self.settings.icon_scale);
-        (((pw - 20.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
+        (((pw - 24.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
     }
 
     fn max_scroll(&self) -> f32 {
