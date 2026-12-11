@@ -4,11 +4,58 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
+};
 
+/// Converts an `ITaskbarList3::SetOverlayIcon` `HICON` at its true native pixel resolution
+/// (typically 16×16, 20×20, 24×24, or 32×32) so small rendered numbers ("1", "3", "15", "99+")
+/// never suffer blurry GDI double-resampling before Direct2D draws them!
+pub unsafe fn hicon_overlay_to_d2d_bitmap(
+    target: &ID2D1HwndRenderTarget,
+    hicon_val: isize,
+) -> Option<ID2D1Bitmap> {
+    if hicon_val == 0 {
+        return None;
+    }
+    let hicon = HICON(hicon_val as *mut c_void);
+    let mut native_sz: i32 = 32;
+    let mut ii = ICONINFO::default();
+    if GetIconInfo(hicon, &mut ii).is_ok() {
+        let mut bm = BITMAP::default();
+        if !ii.hbmColor.is_invalid()
+            && GetObjectW(
+                ii.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut c_void),
+            ) > 0
+            && bm.bmWidth >= 12
+            && bm.bmWidth <= 64
+        {
+            native_sz = bm.bmWidth;
+        } else if !ii.hbmMask.is_invalid()
+            && GetObjectW(
+                ii.hbmMask,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut c_void),
+            ) > 0
+            && bm.bmWidth >= 12
+            && bm.bmWidth <= 64
+        {
+            native_sz = bm.bmWidth;
+        }
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor);
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask);
+        }
+    }
+    hicon_to_d2d_bitmap_sized(target, hicon_val, native_sz)
+}
 /// Converts any Win32 HICON cleanly to a premultiplied Direct2D bitmap using DrawIconEx.
 pub unsafe fn hicon_to_d2d_bitmap(
     target: &ID2D1HwndRenderTarget,
@@ -173,13 +220,14 @@ pub fn hash_bgra32(px: &IconBgra32) -> u64 {
 
 /// Color-agnostic unread-badge detector comparing a live 32×32 window/tray icon against one or more
 /// clean disk `.exe` reference renders (e.g., 32×32 and 16×16-upscaled).
-/// Detects red (`#FF3B30`), Bitrix24 pink/magenta (`#F5487F`), Bitrix24 cyan (`#2FC6F6`),
-/// muted gray (`#8E959E`), green, or orange corner badge circles without false-positiving on clean logos.
+/// Detects red (`#FF3B30` / `#FF5752`), Bitrix24 pink/magenta (`#F5487F`), Bitrix24 cyan (`#2FC6F6`),
+/// and muted gray (`#8E959E`) unread badges while ignoring green "Online" and yellow "Away" status dots!
 pub fn detect_bgra32_badge_vs_bases(live: &IconBgra32, bases: &[&IconBgra32]) -> bool {
     if !bases.is_empty() {
         let mut best_min_quad_diff = usize::MAX;
         for base in bases {
             let mut quad_strong = [0usize; 4];
+            let mut quad_presence = [0usize; 4];
             let mut quad_any = [0usize; 4];
             for y in 0..32usize {
                 let qy = if y >= 16 { 2 } else { 0 };
@@ -200,16 +248,31 @@ pub fn detect_bgra32_badge_vs_bases(live: &IconBgra32, bases: &[&IconBgra32]) ->
                     let alpha_delta = (la - ba).abs();
 
                     if la >= 145 && (ba < 45 || rgb_delta >= 105) {
-                        quad_strong[q] += 1;
+                        // Ignore pure green "Online" or amber-yellow "Away" availability presence dots
+                        // (e.g. Bitrix24 SetIconStatus('online'/'away'), Teams/Skype presence)
+                        let is_online_green = lg >= 130 && lg >= lr + 25 && lg >= lb + 15;
+                        let is_away_yellow =
+                            lr >= 180 && lg >= 145 && lb <= 95 && (lr - lg).abs() <= 60;
+                        if is_online_green || is_away_yellow {
+                            quad_presence[q] += 1;
+                        } else {
+                            quad_strong[q] += 1;
+                        }
                     }
                     if alpha_delta >= 80 || (la >= 120 && rgb_delta >= 85) {
                         quad_any[q] += 1;
                     }
                 }
             }
+            // Discount quadrants whose changed pixels are dominated by a green/yellow presence dot (anti-aliased white border < 12px)
+            for q in 0..4 {
+                if quad_presence[q] >= 8 && quad_strong[q] <= quad_presence[q] / 2 + 6 {
+                    quad_strong[q] = 0;
+                }
+            }
             let max_strong = quad_strong.into_iter().max().unwrap_or(0);
             if max_strong < 12 {
-                // Matches this clean base reference closely — no badge overlaid!
+                // Matches this clean base reference (or only has an online/away presence dot) — no unread badge!
                 return false;
             }
             let min_any = quad_any.into_iter().min().unwrap_or(0);
@@ -555,5 +618,14 @@ mod tests {
         let mut red = base;
         paint_circle(&mut red, 25, 7, 4, 0xFF, 0x3B, 0x30);
         assert!(detect_bgra32_badge_vs_bases(&red, &[&base]));
+
+        // 5. Bitrix24 green "Online" and yellow "Away" tray status dots must NOT false-trigger unread alert!
+        let mut online_green = base;
+        paint_circle(&mut online_green, 25, 25, 4, 0x34, 0xC7, 0x59);
+        assert!(!detect_bgra32_badge_vs_bases(&online_green, &[&base]));
+
+        let mut away_yellow = base;
+        paint_circle(&mut away_yellow, 25, 25, 4, 0xF5, 0xC4, 0x28);
+        assert!(!detect_bgra32_badge_vs_bases(&away_yellow, &[&base]));
     }
 }

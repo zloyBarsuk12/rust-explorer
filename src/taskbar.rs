@@ -27,8 +27,8 @@ use crate::fan_control::{
 };
 use crate::icons::{
     detect_bgra32_badge_vs_bases, draw_file_icon, draw_folder_icon, draw_gear_icon,
-    draw_search_icon, draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_to_d2d_bitmap,
-    hicon_to_d2d_bitmap_sized, render_hicon_bgra32, IconBgra32,
+    draw_search_icon, draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_overlay_to_d2d_bitmap,
+    hicon_to_d2d_bitmap, hicon_to_d2d_bitmap_sized, render_hicon_bgra32, IconBgra32,
 };
 use crate::renderer::current_private_or_ws_mb;
 use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
@@ -69,6 +69,7 @@ struct TaskGroup {
     dynamic_icon_hicon: isize,
     dynamic_icon_hash: u64,
     unread_count: u32,
+    has_window_icon_badge: bool,
     has_tray_alert: bool,
     is_self: bool,
 }
@@ -111,9 +112,12 @@ pub(crate) fn parse_overlay_description_badge(desc: &str) -> (u32, bool) {
 }
 
 /// Extracts unread message counter from window titles & multiline tray tooltips such as:
-/// `(3) Битрикс24`, `Битрикс24 (3)`, `(12) Telegram`, `[5] Slack`,
-/// `Битрикс24\nНовых сообщений: 3`, `Непрочитанных: 5`, `2 непрочитанных сообщения`, `Unread: 4`.
+/// `(3) Битрикс24`, `Битрикс24 (3)`, `Битрикс24 (3) — В сети`, `(12) Telegram`, `[5] Slack`,
+/// `Битрикс24 - Сообщений: 7`, `Битрикс24\nСообщений: 2\nУведомлений: 1` (-> 3),
+/// `Непрочитанных: 5`, `2 непрочитанных сообщения`, `Чаты: 4`, `Unread: 4`.
 pub(crate) fn parse_unread_badge(title: &str) -> u32 {
+    let mut keyword_sum: u32 = 0;
+
     for raw_line in title.lines() {
         let t = raw_line.trim();
         if t.is_empty() {
@@ -143,44 +147,80 @@ pub(crate) fn parse_unread_badge(title: &str) -> u32 {
                 }
             }
         }
-        // 3. Explicit unread notification phrases in Russian / English tray tooltips
-        let low = t.to_lowercase();
-        let has_unread_kw = low.contains("непрочитан")
-            || low.contains("новых сообщ")
-            || low.contains("новое сообщ")
-            || low.contains("новых уведомл")
-            || low.contains("новое уведомл")
-            || low.contains("unread")
-            || low.contains("new message")
-            || low.contains("new notification");
-        if has_unread_kw {
-            for tok in low.split(|c: char| !c.is_ascii_digit()) {
-                if !tok.is_empty() {
-                    if let Ok(n) = tok.parse::<u32>() {
-                        if (1..=999).contains(&n) && n != 24 {
+        // 3. Mid-line "(N)" or "[N]" (e.g. "Битрикс24 (3) — Онлайн")
+        for (open_ch, close_ch) in [('(', ')'), ('[', ']')] {
+            let mut search_from = 0usize;
+            while let Some(rel_open) = t[search_from..].find(open_ch) {
+                let abs_open = search_from + rel_open;
+                let after_open = &t[abs_open + 1..];
+                if let Some(rel_close) = after_open.find(close_ch) {
+                    let num_s = after_open[..rel_close].trim().trim_end_matches('+');
+                    if let Ok(n) = num_s.parse::<u32>() {
+                        if (1..=999).contains(&n) {
                             return n;
-                        } else if n == 24 && !low.contains("битрикс24") && !low.contains("bitrix24") {
+                        }
+                    }
+                    search_from = abs_open + 1 + rel_close + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 4. Explicit unread / message / notification phrases in Russian & English tray tooltips.
+        // Strip brand token "битрикс24" / "bitrix24" first so "24" in the product name is never
+        // confused with an unread count, while "Битрикс24 — Сообщений: 24" still yields 24!
+        let cleaned_brand = t
+            .to_lowercase()
+            .replace("битрикс24", "битрикс")
+            .replace("битрикс 24", "битрикс")
+            .replace("bitrix24", "bitrix")
+            .replace("bitrix 24", "bitrix");
+
+        for clause in cleaned_brand.split([',', ';', '|']) {
+            let cl = clause.trim();
+            let has_kw = cl.contains("непрочитан")
+                || cl.contains("сообщен")
+                || cl.contains("уведомлен")
+                || cl.contains("чаты:")
+                || cl.contains("чатов:")
+                || cl.contains("линии:")
+                || cl.contains("unread")
+                || cl.contains("new message")
+                || cl.contains("messages:")
+                || cl.contains("new notification")
+                || cl.contains("notifications:");
+            if has_kw {
+                for tok in cl.split(|c: char| !c.is_ascii_digit()) {
+                    if !tok.is_empty() {
+                        if let Ok(n) = tok.parse::<u32>() {
+                            if (1..=999).contains(&n) {
+                                keyword_sum = keyword_sum.saturating_add(n).min(999);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (cl.starts_with("битрикс:") || cl.starts_with("bitrix:"))
+                && cl.chars().any(|c| c.is_ascii_digit())
+            {
+                if let Some((_, after_colon)) = cl.split_once(':') {
+                    let num_s: String = after_colon
+                        .trim()
+                        .trim_end_matches('+')
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(n) = num_s.parse::<u32>() {
+                        if (1..=999).contains(&n) {
                             return n;
                         }
                     }
                 }
             }
-            // If Bitrix24 tooltip explicitly mentions "Битрикс24 — Непрочитанных: 24", check number after ':'
-            if let Some((_, after_colon)) = low.rsplit_once(':') {
-                let num_s: String = after_colon
-                    .trim()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(n) = num_s.parse::<u32>() {
-                    if (1..=999).contains(&n) {
-                        return n;
-                    }
-                }
-            }
         }
     }
-    0
+    keyword_sum
 }
 
 #[derive(Clone)]
@@ -411,6 +451,7 @@ pub struct TaskbarState {
     exe_base_icons_cache: HashMap<String, Vec<Box<IconBgra32>>>,
     wpn_badges: HashMap<String, WpnBadgeState>,
     toast_unread_by_family: HashMap<String, u32>,
+    seen_popup_notif_hwnds: HashSet<isize>,
     taskbar_button_notified: HashSet<isize>,
     flashing_pids: HashSet<u32>,
     shellhook_msg: u32,
@@ -916,6 +957,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         exe_base_icons_cache: HashMap::with_capacity(16),
         wpn_badges: HashMap::with_capacity(8),
         toast_unread_by_family: HashMap::with_capacity(8),
+        seen_popup_notif_hwnds: HashSet::with_capacity(16),
         taskbar_button_notified: HashSet::with_capacity(32),
         flashing_pids: HashSet::with_capacity(16),
         shellhook_msg: 0,
@@ -1400,6 +1442,8 @@ fn refresh_windows(state: &mut TaskbarState) {
     struct EnumCtx<'a> {
         state_ptr: *const TaskbarState,
         groups: &'a mut Vec<TaskGroup>,
+        popup_notifs: &'a mut Vec<(isize, String)>,
+        sw: i32,
         fg: HWND,
     }
 
@@ -1407,6 +1451,38 @@ fn refresh_windows(state: &mut TaskbarState) {
         let ctx = &mut *(lparam.0 as *mut EnumCtx);
         let st = &*ctx.state_ptr;
         if !is_real_taskbar_window(hwnd, st) {
+            // Detect custom topmost notification popup windows of Bitrix24 (`topmost.show.html` /
+            // `BXIM.desktop.topmostWindow`) & messengers so incoming background popups increment
+            // the numeric counter even before/without WPN notifications!
+            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TOPMOST.0) != 0 {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        let pw = rc.right - rc.left;
+                        let ph = rc.bottom - rc.top;
+                        if (200..=540).contains(&pw)
+                            && (55..=500).contains(&ph)
+                            && rc.right >= ctx.sw - 200
+                        {
+                            let mut npid: u32 = 0;
+                            GetWindowThreadProcessId(hwnd, Some(&mut npid));
+                            if npid != 0 && npid != std::process::id() {
+                                if let Some(exe_low) = get_process_exe_path(npid).and_then(|p| {
+                                    p.file_name().map(|s| s.to_string_lossy().to_lowercase())
+                                }) {
+                                    if is_messenger_exe_name(&exe_low) {
+                                        let fam = canonical_app_family(&exe_low).to_string();
+                                        if !fam.is_empty() {
+                                            ctx.popup_notifs.push((hwnd.0 as isize, fam));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return TRUE;
         }
         let mut buf = [0u16; 128];
@@ -1470,6 +1546,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 dynamic_icon_hicon: 0,
                 dynamic_icon_hash: 0,
                 unread_count: unread,
+                has_window_icon_badge: false,
                 has_tray_alert: false,
                 is_self,
             });
@@ -1477,14 +1554,33 @@ fn refresh_windows(state: &mut TaskbarState) {
         TRUE
     }
 
+    let sw_now = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let mut local_groups = Vec::with_capacity(16);
+    let mut popup_notifs: Vec<(isize, String)> = Vec::new();
     let mut ctx = EnumCtx {
         state_ptr: state as *const TaskbarState,
         groups: &mut local_groups,
+        popup_notifs: &mut popup_notifs,
+        sw: sw_now,
         fg,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    let live_popup_set: HashSet<isize> = popup_notifs.iter().map(|&(h, _)| h).collect();
+    state
+        .seen_popup_notif_hwnds
+        .retain(|h| live_popup_set.contains(h));
+    for (nh, fam) in popup_notifs {
+        if state.seen_popup_notif_hwnds.insert(nh) {
+            let is_fg = local_groups
+                .iter()
+                .any(|g| !g.is_self && g.active && canonical_app_family(&g.exe_name_low) == fam);
+            if !is_fg {
+                let c = state.toast_unread_by_family.entry(fam).or_insert(0);
+                *c = c.saturating_add(1).min(999);
+            }
+        }
     }
     if !local_groups.iter().any(|g| g.is_self) && !state.main_hwnd.0.is_null() {
         local_groups.insert(
@@ -1503,6 +1599,7 @@ fn refresh_windows(state: &mut TaskbarState) {
                 dynamic_icon_hicon: 0,
                 dynamic_icon_hash: 0,
                 unread_count: 0,
+                has_window_icon_badge: false,
                 has_tray_alert: false,
                 is_self: true,
             },
@@ -1633,6 +1730,7 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
         if g.is_self || g.pid == 0 {
             continue;
         }
+        g.has_window_icon_badge = false;
         g.has_tray_alert = false;
         let g_family = canonical_app_family(&g.exe_name_low).to_string();
 
@@ -1692,7 +1790,7 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
                 if let Some(px) = unsafe { render_hicon_bgra32(candidate_hi) } {
                     let h = hash_bgra32(&px);
                     if detect_bgra32_badge_vs_bases(&px, &base_refs) {
-                        g.has_tray_alert = true;
+                        g.has_window_icon_badge = true;
                         g.hicon_is_dynamic = true;
                         g.dynamic_icon_hicon = candidate_hi;
                         g.dynamic_icon_hash = h;
@@ -1976,20 +2074,20 @@ impl TaskbarState {
             for &(wh, _) in &g.windows {
                 let (ov, gen_id) = get_overlay_icon(wh);
                 if ov != 0 && gen_id != 0 && !self.overlay_icon_cache.contains_key(&gen_id) {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, ov, 32) } {
+                    if let Some(bmp) = unsafe { hicon_overlay_to_d2d_bitmap(&target, ov) } {
                         self.overlay_icon_cache.insert(gen_id, bmp);
                     }
                 }
             }
             let (pid_ov, pid_gen) = get_overlay_icon_by_pid(g.pid);
             if pid_ov != 0 && pid_gen != 0 && !self.overlay_icon_cache.contains_key(&pid_gen) {
-                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, pid_ov, 32) } {
+                if let Some(bmp) = unsafe { hicon_overlay_to_d2d_bitmap(&target, pid_ov) } {
                     self.overlay_icon_cache.insert(pid_gen, bmp);
                 }
             }
             let (exe_ov, exe_gen) = get_overlay_icon_by_exe(&g.exe_name_low);
             if exe_ov != 0 && exe_gen != 0 && !self.overlay_icon_cache.contains_key(&exe_gen) {
-                if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, exe_ov, 32) } {
+                if let Some(bmp) = unsafe { hicon_overlay_to_d2d_bitmap(&target, exe_ov) } {
                     self.overlay_icon_cache.insert(exe_gen, bmp);
                 }
             }
@@ -2243,11 +2341,11 @@ impl TaskbarState {
                         })
                         .unwrap_or_else(|| get_overlay_icon_by_exe(&g.exe_name_low))
                 };
-                if ov_hicon != 0 && ov_gen != 0 {
+                if ov_hicon != 0 && ov_gen != 0 && g.unread_count == 0 {
                     if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_gen) {
-                        let ov_sz = (icon_px * 0.68).clamp(15.0, 23.0).round();
-                        let ox = (ix + icon_px - ov_sz + 3.5).round();
-                        let oy = (iy + icon_px - ov_sz + 3.5).round();
+                        let ov_sz = (18.0 * self.settings.icon_scale.clamp(0.95, 1.35)).round();
+                        let ox = (ix + icon_px - ov_sz + 4.5).round();
+                        let oy = (iy + icon_px - ov_sz + 4.0).round();
                         target.DrawBitmap(
                             ov_bmp,
                             Some(&D2D_RECT_F { left: ox, top: oy, right: ox + ov_sz, bottom: oy + ov_sz }),
@@ -2269,7 +2367,18 @@ impl TaskbarState {
                             radiusX: 1.5,
                             radiusY: 1.5,
                         },
-                        if g.unread_count > 0 || ov_hicon != 0 || g.has_tray_alert || is_flashing { &b_danger } else if g.active { &b_accent } else { &b_muted },
+                        if g.unread_count > 0
+                            || ov_hicon != 0
+                            || g.has_window_icon_badge
+                            || g.has_tray_alert
+                            || is_flashing
+                        {
+                            &b_danger
+                        } else if g.active {
+                            &b_accent
+                        } else {
+                            &b_muted
+                        },
                     );
                 }
 
@@ -2280,7 +2389,10 @@ impl TaskbarState {
                     let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
                     target.FillRoundedRectangle(&rr, &b_danger);
                     target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
-                } else if (g.has_tray_alert || is_flashing) && ov_hicon == 0 {
+                } else if (g.has_tray_alert || is_flashing)
+                    && ov_hicon == 0
+                    && !g.has_window_icon_badge
+                {
                     let bx0 = draw_x + item_w - 13.5;
                     let badge_r = D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + 11.0, bottom: 14.0 };
                     let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 5.5, radiusY: 5.5 };
@@ -4785,8 +4897,16 @@ mod tests {
     #[test]
     fn parses_unread_badges_across_titles_and_multiline_bitrix_tooltips() {
         assert_eq!(parse_unread_badge("Битрикс24"), 0);
+        assert_eq!(parse_unread_badge("Битрикс24 — В сети"), 0);
         assert_eq!(parse_unread_badge("(3) Битрикс24"), 3);
         assert_eq!(parse_unread_badge("Битрикс24 (12)"), 12);
+        assert_eq!(parse_unread_badge("Битрикс24 (7) — Онлайн"), 7);
+        assert_eq!(parse_unread_badge("Битрикс24 - Сообщений: 7"), 7);
+        assert_eq!(
+            parse_unread_badge("Битрикс24\nСообщений: 2\nУведомлений: 1"),
+            3
+        );
+        assert_eq!(parse_unread_badge("Битрикс24: 4"), 4);
         assert_eq!(parse_unread_badge("Битрикс24\nНовых сообщений: 5"), 5);
         assert_eq!(parse_unread_badge("Telegram Desktop\n2 непрочитанных сообщения"), 2);
         assert_eq!(parse_unread_badge("Битрикс24 — Непрочитанных: 24"), 24);

@@ -2273,7 +2273,7 @@ pub fn evaluate_explorer_watchdog(
     (next_strikes >= 4, next_strikes)
 }
 
-fn find_explorer_pids() -> Vec<u32> {
+pub(crate) fn find_explorer_pids() -> Vec<u32> {
     let mut pids = vec![0u32; 2048];
     let mut bytes_ret = 0u32;
     unsafe {
@@ -2326,7 +2326,7 @@ fn get_process_cpu_100ns(pid: u32) -> Option<u64> {
     }
 }
 
-fn explorer_pid_has_visible_user_window(target_pid: u32) -> bool {
+pub(crate) fn explorer_pid_has_visible_user_window(target_pid: u32) -> bool {
     struct Ctx {
         target_pid: u32,
         found: bool,
@@ -2376,7 +2376,7 @@ fn explorer_pid_has_visible_user_window(target_pid: u32) -> bool {
     ctx.found
 }
 
-fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
+pub(crate) fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
     unsafe {
         if let Ok(progman) = FindWindowW(w!("Progman"), None) {
             if !progman.0.is_null() {
@@ -2391,7 +2391,7 @@ fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
     false
 }
 
-fn hide_foreign_windows_taskbar() {
+pub(crate) fn hide_foreign_windows_taskbar() {
     let self_pid = std::process::id();
     unsafe {
         for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
@@ -2416,7 +2416,7 @@ fn hide_foreign_windows_taskbar() {
     }
 }
 
-fn terminate_pid_direct(pid: u32) -> bool {
+pub(crate) fn terminate_pid_direct(pid: u32) -> bool {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
             return false;
