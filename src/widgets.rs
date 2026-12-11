@@ -137,10 +137,9 @@ pub fn sync_desktop_widgets(dw: &DesktopWidgets, settings: &AppSettings) {
             st.loaded_theme = None;
             apply_widget_backdrop(hwnd, settings);
             if next_pos != prev_pos && !st.dragging {
-                let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-                let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-                let nx = next_pos.0.clamp(8, (sw - st.width as i32 - 8).max(8));
-                let ny = next_pos.1.clamp(8, (sh - st.height as i32 - 58).max(8));
+                let (vx, vy, vw, vh) = virtual_desktop_bounds();
+                let nx = next_pos.0.clamp(vx + 8, (vx + vw - st.width as i32 - 8).max(vx + 8));
+                let ny = next_pos.1.clamp(vy + 8, (vy + vh - st.height as i32 - 58).max(vy + 8));
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
             let show = kind.is_enabled(settings);
@@ -162,6 +161,18 @@ pub fn destroy_desktop_widgets(dw: &DesktopWidgets) {
                 let _ = DestroyWindow(h);
             }
         }
+    }
+}
+
+unsafe fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw >= 640 && vh >= 480 {
+        (vx, vy, vw, vh)
+    } else {
+        (0, 0, GetSystemMetrics(SM_CXSCREEN).max(800), GetSystemMetrics(SM_CYSCREEN).max(600))
     }
 }
 
@@ -214,11 +225,10 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
     let pw = ((lw as f32) * scale).round() as i32;
     let ph = ((lh as f32) * scale).round() as i32;
 
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN).max(800) };
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN).max(600) };
+    let (vx, vy, vw, vh) = unsafe { virtual_desktop_bounds() };
     let (sx, sy) = kind.saved_pos(settings);
-    let x = sx.clamp(8, (sw - pw - 8).max(8));
-    let y = sy.clamp(8, (sh - ph - 58).max(8));
+    let x = sx.clamp(vx + 8, (vx + vw - pw - 8).max(vx + 8));
+    let y = sy.clamp(vy + 8, (vy + vh - ph - 58).max(vy + 8));
 
     let drives = if kind == WidgetKind::Drives { scan_drives() } else { Vec::new() };
 
@@ -606,10 +616,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     st.moved = true;
                 }
                 if st.moved {
-                    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-                    let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-                    let nx = (st.drag_start_win.x + dx).clamp(8, (sw - st.width as i32 - 8).max(8));
-                    let ny = (st.drag_start_win.y + dy).clamp(8, (sh - st.height as i32 - 58).max(8));
+                    let (vx, vy, vw, vh) = virtual_desktop_bounds();
+                    let nx = (st.drag_start_win.x + dx).clamp(vx + 8, (vx + vw - st.width as i32 - 8).max(vx + 8));
+                    let ny = (st.drag_start_win.y + dy).clamp(vy + 8, (vy + vh - st.height as i32 - 58).max(vy + 8));
                     let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }

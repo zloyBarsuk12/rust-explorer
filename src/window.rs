@@ -1251,13 +1251,15 @@ pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
             let st = &mut *ptr;
-            // Release all global hotkeys BEFORE spawning elevated instance so it claims them cleanly!
+            // Release all global hotkeys & single-instance mutex BEFORE spawning elevated instance!
             unregister_all_hotkeys(main_hwnd, &mut st.hotkeys);
+            crate::release_single_instance_mutex();
             if crate::sys_controls::relaunch_as_admin(st.shell_mode) {
                 uninstall_punto_hook();
                 st.force_exit = true;
                 let _ = DestroyWindow(main_hwnd);
             } else {
+                crate::reclaim_single_instance_mutex();
                 ensure_all_hotkeys(main_hwnd, &st.settings, &mut st.hotkeys, true);
                 st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
                 let _ = InvalidateRect(main_hwnd, None, false);
@@ -1524,8 +1526,13 @@ pub fn navigate_from_taskbar(main_hwnd: HWND, path: PathBuf) {
         return;
     }
     unsafe {
-        let _ = ShowWindow(main_hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(main_hwnd);
+        if !IsWindowVisible(main_hwnd).as_bool() {
+            let _ = ShowWindow(main_hwnd, SW_SHOW);
+        }
+        if IsIconic(main_hwnd).as_bool() {
+            let _ = ShowWindow(main_hwnd, SW_RESTORE);
+        }
+        crate::shot::overlay::force_foreground_window(main_hwnd, false);
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
             (*ptr).settings_open = false;
@@ -1705,16 +1712,18 @@ unsafe extern "system" fn wnd_proc(
             );
             match *boxed {
                 Ok((exe_path, args)) => {
-                    // Release all global hotkeys & low-level keyboard hook FIRST so the new
-                    // version claims Ctrl+Q / PrintScreen / Win+E / Win+D on the very first try!
+                    // Release all global hotkeys, keyboard hook & single-instance mutex FIRST so the new
+                    // version claims single-instance & hotkeys on the very first try!
                     uninstall_punto_hook();
                     unregister_all_hotkeys(hwnd, &mut state.hotkeys);
+                    crate::release_single_instance_mutex();
                     match spawn_staged_update(&exe_path, &args) {
                         Ok(()) => {
                             state.force_exit = true;
                             let _ = DestroyWindow(hwnd);
                         }
                         Err(err) => {
+                            crate::reclaim_single_instance_mutex();
                             install_punto_hook();
                             ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, true);
                             state.update_label =

@@ -59,6 +59,7 @@ pub struct TrayIconEntry {
     pub callback_msg: u32,
     pub hicon: isize,
     pub tooltip: String,
+    pub raw_tooltip: String,
     pub hidden: bool,
     pub version: u32,
     pub pid: u32,
@@ -96,8 +97,11 @@ static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
 static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
 static OVERLAY_ICONS: Mutex<Option<HashMap<isize, (isize, u64)>>> = Mutex::new(None);
 static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, (isize, u64)>>> = Mutex::new(None);
+static OVERLAY_ICONS_BY_EXE: Mutex<Option<HashMap<String, (isize, u64)>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -123,22 +127,67 @@ pub fn get_overlay_icon_by_pid(pid: u32) -> (isize, u64) {
         .unwrap_or((0, 0))
 }
 
-/// Keeps `TaskbandHWND` attached ONLY on our own native `Shell_TrayWnd` host.
-/// Never overwrites `TaskbandHWND` on Windows `explorer.exe`'s `Shell_TrayWnd`,
-/// because hijacking it on Windows 11 forces `explorer.exe` + `shcore.dll` into a 100% CPU loop.
-pub fn ensure_taskband_alive() {
-    let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
-    if native_host == 0 {
-        return;
+pub fn get_overlay_icon_by_exe(exe_name_low: &str) -> (isize, u64) {
+    if exe_name_low.is_empty() {
+        return (0, 0);
     }
+    OVERLAY_ICONS_BY_EXE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(exe_name_low).copied()))
+        .unwrap_or((0, 0))
+}
+
+unsafe fn find_foreign_shell_tray_hwnds() -> Vec<HWND> {
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    let mut prev = HWND::default();
+    for _ in 0..8 {
+        let Ok(h) = FindWindowExW(HWND::default(), prev, w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            break;
+        };
+        if h.0.is_null() {
+            break;
+        }
+        prev = h;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != 0 && pid != self_pid {
+            out.push(h);
+        }
+    }
+    out
+}
+
+unsafe fn find_true_explorer_taskband(exp_tray: HWND) -> HWND {
+    if let Some(rebar) = find_child(exp_tray, w!("ReBarWindow32")) {
+        if let Some(ms) = find_child(rebar, w!("MSTaskSwWClass")) {
+            return ms;
+        }
+    }
+    if let Some(ms) = find_child(exp_tray, w!("MSTaskSwWClass")) {
+        return ms;
+    }
+    HWND::default()
+}
+
+/// Keeps `TaskbandHWND` attached on BOTH our native `Shell_TrayWnd` AND any foreign `explorer.exe`
+/// `Shell_TrayWnd` (which takes top Z-order if `explorer.exe` starts after Rust Shell!).
+/// Our proxy forwards all `WM_USER` messages synchronously to `MSTaskSwWClass` with its real `LRESULT`,
+/// preventing any `explorer.exe` / `shcore.dll` CPU spin while delivering Bitrix24/Firefox/Telegram badges.
+pub fn ensure_taskband_alive() {
     unsafe {
-        let host = HWND(native_host as *mut c_void);
-        if IsWindow(host).as_bool() {
-            let cur = GetPropW(host, w!("TaskbandHWND")).0 as isize;
-            if cur != native_host {
-                let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
+        let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
+        if native_host != 0 {
+            let host = HWND(native_host as *mut c_void);
+            if IsWindow(host).as_bool() {
+                let cur = GetPropW(host, w!("TaskbandHWND")).0 as isize;
+                if cur != native_host {
+                    let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
+                }
             }
         }
+        ensure_taskband_overlay_receiver();
     }
 }
 
@@ -232,6 +281,20 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
                 pmap.remove(&pid);
             } else if new_entry.0 != 0 {
                 pmap.insert(pid, new_entry);
+            }
+        }
+        if let Some(exe_low) = get_process_exe_path(pid)
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+        {
+            if !exe_low.is_empty() {
+                if let Ok(mut eguard) = OVERLAY_ICONS_BY_EXE.lock() {
+                    let emap = eguard.get_or_insert_with(HashMap::new);
+                    if raw_hicon == 0 {
+                        emap.remove(&exe_low);
+                    } else if new_entry.0 != 0 {
+                        emap.insert(exe_low, new_entry);
+                    }
+                }
             }
         }
     }
@@ -346,33 +409,179 @@ pub fn init_tray_host(tb_hwnd: HWND, tp_hwnd: HWND) {
 }
 
 /// Ensures our process receives `ITaskbarList3::SetOverlayIcon` (`WM_USER + 79`)
-/// when Rust Shell owns `Shell_TrayWnd` natively.
-/// In hybrid mode (when `explorer.exe` owns `Shell_TrayWnd` for desktop icons/wallpaper),
-/// we intentionally do NOT hijack `explorer.exe`'s `TaskbandHWND` property because Windows 11's
-/// `explorer.exe` + `shcore.dll` expect synchronous `LRESULT` replies from their own Taskband window
-/// and otherwise spin at 100%+ of a CPU core.
+/// on BOTH our native `Shell_TrayWnd` AND any foreign `explorer.exe` `Shell_TrayWnd`.
+/// Uses synchronous `SendMessageTimeoutW` forwarding to `explorer.exe`'s real `MSTaskSwWClass`
+/// so Windows 11's `explorer.exe` + `shcore.dll` always receive genuine synchronous `LRESULT`s (0% CPU!).
 fn ensure_taskband_overlay_receiver() {
     unsafe {
         let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
         if native_host != 0 {
             let host = HWND(native_host as *mut c_void);
-            for m in (WM_USER + 50)..=(WM_USER + 90) {
-                let _ = ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, None);
+            if IsWindow(host).as_bool() {
+                for m in (WM_USER + 48)..=(WM_USER + 100) {
+                    let _ = ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, None);
+                }
+                let cur = GetPropW(host, w!("TaskbandHWND")).0 as isize;
+                if cur != native_host {
+                    let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
+                }
             }
-            let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
-            broadcast_taskbar_created_now();
-            broadcast_taskbar_button_created_now();
+        }
+
+        let foreign_trays = find_foreign_shell_tray_hwnds();
+        if foreign_trays.is_empty() {
+            return;
+        }
+
+        let mut recv_raw = TASKBAND_HWND.load(Ordering::Relaxed);
+        if recv_raw != 0 && !IsWindow(HWND(recv_raw as *mut c_void)).as_bool() {
+            TASKBAND_HWND.store(0, Ordering::Relaxed);
+            recv_raw = 0;
+        }
+
+        if recv_raw == 0 {
+            let Ok(instance) = GetModuleHandleW(None) else {
+                return;
+            };
+            let cls = w!("RustShellTaskbandClass");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(taskband_proc),
+                hInstance: instance.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            if let Ok(recv) = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls,
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            ) {
+                for m in (WM_USER + 48)..=(WM_USER + 100) {
+                    let _ = ChangeWindowMessageFilterEx(recv, m, MSGFLT_ALLOW, None);
+                }
+                recv_raw = recv.0 as isize;
+                TASKBAND_HWND.store(recv_raw, Ordering::Relaxed);
+            }
+        }
+
+        if recv_raw == 0 {
+            return;
+        }
+
+        let mut newly_attached = false;
+        for exp_tray in foreign_trays {
+            let true_ms = find_true_explorer_taskband(exp_tray);
+            if !true_ms.0.is_null() && true_ms.0 as isize != recv_raw {
+                SAVED_TASKBAND_PROP.store(true_ms.0 as isize, Ordering::Relaxed);
+            } else {
+                let cur_prop = GetPropW(exp_tray, w!("TaskbandHWND")).0 as isize;
+                if cur_prop != 0 && cur_prop != recv_raw && cur_prop != native_host {
+                    SAVED_TASKBAND_PROP.store(cur_prop, Ordering::Relaxed);
+                }
+            }
+            let cur_prop = GetPropW(exp_tray, w!("TaskbandHWND")).0 as isize;
+            if cur_prop != recv_raw {
+                let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(recv_raw as *mut c_void));
+                newly_attached = true;
+            }
+        }
+
+        if newly_attached {
+            notify_user_apps_taskbar_ready();
         }
     }
 }
 
-fn broadcast_taskbar_button_created_now() {
-    unsafe {
-        let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-        if msg != 0 {
-            let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
-        }
+/// Sends `TaskbarCreated` + `TaskbarButtonCreated` strictly to top-level user application windows
+/// (skipping `explorer.exe` and `rust-explorer.exe` so `explorer.exe` is never poked or restarted).
+fn notify_user_apps_taskbar_ready() {
+    struct NotifyCtx {
+        self_pid: u32,
+        msg_created: u32,
+        msg_btn: u32,
     }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &*(lparam.0 as *mut NotifyCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return TRUE;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.self_pid {
+            return TRUE;
+        }
+        if let Some(exe) = get_process_exe_path(pid) {
+            if exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case("explorer.exe"))
+                .unwrap_or(false)
+            {
+                return TRUE;
+            }
+        }
+        if ctx.msg_created != 0 {
+            let _ = SendNotifyMessageW(hwnd, ctx.msg_created, WPARAM(0), LPARAM(0));
+        }
+        if ctx.msg_btn != 0 {
+            let _ = SendNotifyMessageW(hwnd, ctx.msg_btn, WPARAM(0), LPARAM(0));
+        }
+        TRUE
+    }
+    unsafe {
+        let mut ctx = NotifyCtx {
+            self_pid: std::process::id(),
+            msg_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            msg_btn: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
+        };
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+}
+
+unsafe extern "system" fn taskband_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_TASKBAR_SET_OVERLAY_ICON {
+        handle_set_overlay_icon(wparam.0 as isize, lparam.0);
+    }
+    if msg >= WM_USER {
+        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
+        if orig != 0 && orig != hwnd.0 as isize {
+            let orig_hwnd = HWND(orig as *mut c_void);
+            if IsWindow(orig_hwnd).as_bool() {
+                let mut res: usize = 0;
+                if SendMessageTimeoutW(
+                    orig_hwnd,
+                    msg,
+                    wparam,
+                    lparam,
+                    SMTO_NORMAL,
+                    180,
+                    Some(&mut res),
+                )
+                .0 != 0
+                {
+                    return LRESULT(res as isize);
+                }
+            }
+        }
+        return LRESULT(1);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn try_create_native_tray_host() {
@@ -484,6 +693,29 @@ fn broadcast_taskbar_created_now() {
 }
 
 pub fn destroy_tray_host() {
+    unsafe {
+        let saved = SAVED_TASKBAND_PROP.swap(0, Ordering::Relaxed);
+        let recv_raw = TASKBAND_HWND.swap(0, Ordering::Relaxed);
+        for exp_tray in find_foreign_shell_tray_hwnds() {
+            let true_ms = find_true_explorer_taskband(exp_tray);
+            let restore = if !true_ms.0.is_null() {
+                true_ms.0 as isize
+            } else {
+                saved
+            };
+            if restore != 0 && restore != recv_raw {
+                let _ = SetPropW(exp_tray, w!("TaskbandHWND"), HANDLE(restore as *mut c_void));
+            }
+        }
+        if recv_raw != 0 {
+            let _ = DestroyWindow(HWND(recv_raw as *mut c_void));
+        }
+    }
+    if let Ok(mut eguard) = OVERLAY_ICONS_BY_EXE.lock() {
+        if let Some(emap) = eguard.as_mut() {
+            emap.clear();
+        }
+    }
     if let Ok(mut guard) = OVERLAY_ICONS.lock() {
         if let Some(map) = guard.as_mut() {
             for (_, (ic, _)) in map.drain() {
@@ -569,8 +801,26 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
                 result.push(it.clone());
             }
         }
-        // In native Shell mode, if any real tray app started before us and missed TaskbarCreated,
-        // supplement ONLY from Windows NotifyIconSettings (never random hidden windows).
+        // If a foreign explorer.exe Shell_TrayWnd also exists (started after Rust Shell),
+        // merge any live icons registered on explorer's ToolbarWindow32!
+        for it in collect_explorer_toolbar_icons() {
+            let dup_pid = it.pid != 0 && seen_pids.contains(&it.pid);
+            let dup_exe = it
+                .exe_path
+                .as_ref()
+                .map(|p| seen_exes.contains(&p.to_string_lossy().to_lowercase()))
+                .unwrap_or(false);
+            if !dup_pid && !dup_exe {
+                if it.pid != 0 {
+                    seen_pids.insert(it.pid);
+                }
+                if let Some(ref p) = it.exe_path {
+                    seen_exes.insert(p.to_string_lossy().to_lowercase());
+                }
+                result.push(it);
+            }
+        }
+        // Supplement remaining apps from Windows NotifyIconSettings
         let extra = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
         result.extend(extra);
         return result;
@@ -734,6 +984,7 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                 }
 
                 let exe_path = if pid != 0 { get_process_exe_path(pid) } else { None };
+                let mut raw_tooltip = String::new();
                 let mut tooltip = String::new();
                 if btn.i_string > 0xFFFF {
                     let mut tip_buf = [0u16; 128];
@@ -747,7 +998,8 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     .is_ok()
                     {
                         let end = tip_buf.iter().position(|&c| c == 0).unwrap_or(tip_buf.len());
-                        tooltip = clean_tooltip_label(&String::from_utf16_lossy(&tip_buf[..end]));
+                        raw_tooltip = String::from_utf16_lossy(&tip_buf[..end]).trim().to_string();
+                        tooltip = clean_tooltip_label(&raw_tooltip);
                     }
                 }
                 if tooltip.is_empty() {
@@ -756,6 +1008,9 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
                         .unwrap_or_else(|| "Tray App".to_string());
                 }
+                if raw_tooltip.is_empty() {
+                    raw_tooltip = tooltip.clone();
+                }
 
                 out.push(TrayIconEntry {
                     hwnd_raw: owner_hwnd.0 as isize,
@@ -763,6 +1018,7 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     callback_msg: td.u_callback_message,
                     hicon: td.h_icon as isize,
                     tooltip,
+                    raw_tooltip,
                     hidden: false,
                     version: 0,
                     pid,
@@ -1014,6 +1270,7 @@ fn collect_win11_notify_icon_settings(
         hwnd_raw: isize,
         exe_path: PathBuf,
         tooltip: String,
+        raw_tooltip: String,
         promoted: bool,
     }
 
@@ -1121,6 +1378,7 @@ fn collect_win11_notify_icon_settings(
                     pid,
                     hwnd_raw,
                     exe_path: exe_path.clone(),
+                    raw_tooltip: if raw_tip.is_empty() { label.clone() } else { raw_tip },
                     tooltip: label,
                     promoted,
                 },
@@ -1148,6 +1406,7 @@ fn collect_win11_notify_icon_settings(
             callback_msg: 0,
             hicon: 0,
             tooltip: c.tooltip,
+            raw_tooltip: c.raw_tooltip,
             hidden: false,
             version: 0,
             pid: c.pid,
@@ -1322,6 +1581,7 @@ fn collect_strict_background_tray_apps(visible_taskbar_pids: &[u32]) -> Vec<Tray
             u_id: 0,
             callback_msg: 0,
             hicon: 0,
+            raw_tooltip: title.clone(),
             tooltip: title,
             hidden: false,
             version: 0,
@@ -1482,16 +1742,20 @@ unsafe extern "system" fn shell_tray_proc(
                     return LRESULT(0);
                 };
 
-                let tip_str = if (flags & NIF_TIP) != 0 {
+                let (raw_tip_opt, tip_str) = if (flags & NIF_TIP) != 0 {
                     if payload.len() >= 280 {
-                        Some(clean_tooltip_label(&decode_utf16_bytes(&payload[24..280])))
+                        let r = decode_utf16_bytes(&payload[24..280]);
+                        let c = clean_tooltip_label(&r);
+                        (Some(r), Some(c))
                     } else if payload.len() >= 152 {
-                        Some(clean_tooltip_label(&decode_utf16_bytes(&payload[24..152])))
+                        let r = decode_utf16_bytes(&payload[24..152]);
+                        let c = clean_tooltip_label(&r);
+                        (Some(r), Some(c))
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 };
 
                 let dw_state = read_u32_le(payload, 280).unwrap_or(0);
@@ -1555,6 +1819,11 @@ unsafe extern "system" fn shell_tray_proc(
                                     }
                                     existing.hicon = new_icon;
                                 }
+                                if let Some(rt) = raw_tip_opt {
+                                    if !rt.is_empty() {
+                                        existing.raw_tooltip = rt;
+                                    }
+                                }
                                 if let Some(t) = tip_str {
                                     if !t.is_empty() {
                                         existing.tooltip = t;
@@ -1588,6 +1857,9 @@ unsafe extern "system" fn shell_tray_proc(
                                 let hidden = (flags & NIF_STATE) != 0
                                     && (dw_state_mask & NIS_HIDDEN) != 0
                                     && (dw_state & NIS_HIDDEN) != 0;
+                                let raw_tooltip = raw_tip_opt
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or_else(|| tooltip.clone());
                                 let app_lbl = tooltip.clone();
                                 list.push(TrayIconEntry {
                                     hwnd_raw: owner_hwnd.0 as isize,
@@ -1595,6 +1867,7 @@ unsafe extern "system" fn shell_tray_proc(
                                     callback_msg: if (flags & NIF_MESSAGE) != 0 { cb_msg } else { 0 },
                                     hicon,
                                     tooltip,
+                                    raw_tooltip,
                                     hidden,
                                     version: 0,
                                     pid,

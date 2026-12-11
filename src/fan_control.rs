@@ -285,17 +285,31 @@ fn https_download_small(host: &str, path: &str) -> std::result::Result<Vec<u8>, 
             return Err("WinHttpOpenRequest не удался".to_string());
         }
         let mut out = Vec::with_capacity(65536);
+        let mut status: u32 = 0;
         let ok = WinHttpSendRequest(hreq, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(hreq, std::ptr::null_mut()).is_ok();
         if ok {
-            let mut buf = [0u8; 8192];
-            let mut read = 0u32;
-            while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
-                && read > 0
-            {
-                out.extend_from_slice(&buf[..read as usize]);
-                if out.len() > 5 * 1024 * 1024 {
-                    break;
+            let mut slen = std::mem::size_of::<u32>() as u32;
+            let status_ok = WinHttpQueryHeaders(
+                hreq,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut _ as *mut c_void),
+                &mut slen,
+                std::ptr::null_mut(),
+            )
+            .is_err()
+                || (200..300).contains(&status);
+            if status_ok {
+                let mut buf = [0u8; 8192];
+                let mut read = 0u32;
+                while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
+                    && read > 0
+                {
+                    out.extend_from_slice(&buf[..read as usize]);
+                    if out.len() > 5 * 1024 * 1024 {
+                        break;
+                    }
                 }
             }
         }
@@ -303,7 +317,11 @@ fn https_download_small(host: &str, path: &str) -> std::result::Result<Vec<u8>, 
         let _ = WinHttpCloseHandle(hconnect);
         let _ = WinHttpCloseHandle(hsession);
         if out.is_empty() {
-            Err("Не удалось скачать DLL с GitHub".to_string())
+            if status >= 400 {
+                Err(format!("GitHub вернул HTTP {}", status))
+            } else {
+                Err("Не удалось скачать DLL с GitHub".to_string())
+            }
         } else {
             Ok(out)
         }

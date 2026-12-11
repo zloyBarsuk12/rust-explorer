@@ -18,15 +18,57 @@ mod updater;
 mod widgets;
 mod window;
 
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_TIMEOUT};
-use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
+use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+};
+
+static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+/// Releases the single-instance mutex BEFORE spawning a self-update or UAC-elevated replacement
+/// so the new process acquires ownership immediately with zero race or High->Medium IL access error.
+pub fn release_single_instance_mutex() {
+    let raw = SINGLE_INSTANCE_MUTEX.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let h = HANDLE(raw as *mut c_void);
+            let _ = ReleaseMutex(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Re-claims the single-instance mutex if a replacement spawn was cancelled or failed.
+pub fn reclaim_single_instance_mutex() {
+    if SINGLE_INSTANCE_MUTEX.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    if let Ok(hm) = unsafe { CreateMutexW(None, true, w!("Local\\RustExplorerSingleInstanceV1")) } {
+        SINGLE_INSTANCE_MUTEX.store(hm.0 as isize, Ordering::SeqCst);
+    }
+}
+
+unsafe fn activate_existing_explorer_window() {
+    if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
+        if !existing.0.is_null() {
+            let _ = ShowWindow(existing, SW_SHOW);
+            if IsIconic(existing).as_bool() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(existing);
+        }
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -103,57 +145,55 @@ fn main() {
     }
 
     // Single-instance guard so Winlogon/shortcuts never spawn duplicate taskbars or conflict over tray/explorer.
-    // Wait up to 1.2s for an exiting previous process during atomic self-update.
-    // Note: if CreateMutexW returns Err (e.g. ERROR_ACCESS_DENIED when an elevated instance already owns
-    // the mutex and a medium-IL instance tries to open it), another live instance is definitely running!
-    let single_mutex = match unsafe { CreateMutexW(None, true, w!("Local\\RustExplorerSingleInstanceV1")) } {
-        Ok(hm) => {
-            let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
-            if already {
-                let wait_res = unsafe { WaitForSingleObject(hm, 1200) };
-                if wait_res == WAIT_TIMEOUT {
-                    if !explicit_silent {
-                        unsafe {
-                            if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
-                                if !existing.0.is_null() {
-                                    let _ = ShowWindow(existing, SW_SHOW);
-                                    let _ = ShowWindow(existing, SW_RESTORE);
-                                    let _ = SetForegroundWindow(existing);
-                                }
-                            }
-                        }
-                    }
-                    unsafe {
-                        let _ = CloseHandle(hm);
-                    }
-                    return;
+    // Retries across transient ERROR_ACCESS_DENIED (when a previous UAC-elevated instance is exiting)
+    // and waits up to 3.5s for atomic self-update teardown.
+    let mut acquired_handle: Option<HANDLE> = None;
+    for attempt in 0..18 {
+        match unsafe { CreateMutexW(None, true, w!("Local\\RustExplorerSingleInstanceV1")) } {
+            Ok(hm) => {
+                let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+                if !already {
+                    acquired_handle = Some(hm);
+                    break;
                 }
-            }
-            Some(hm)
-        }
-        Err(_) => {
-            if !explicit_silent {
+                let wait_res = unsafe { WaitForSingleObject(hm, 3500) };
+                if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                    acquired_handle = Some(hm);
+                    break;
+                }
                 unsafe {
-                    if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
-                        if !existing.0.is_null() {
-                            let _ = ShowWindow(existing, SW_SHOW);
-                            let _ = ShowWindow(existing, SW_RESTORE);
-                            let _ = SetForegroundWindow(existing);
-                        }
+                    let _ = CloseHandle(hm);
+                }
+                if !explicit_silent {
+                    unsafe {
+                        activate_existing_explorer_window();
                     }
                 }
+                return;
             }
-            return;
+            Err(_) => {
+                // If an elevated instance is currently shutting down after self-update, wait briefly for its handle to close
+                if attempt < 17 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                if !explicit_silent {
+                    unsafe {
+                        activate_existing_explorer_window();
+                    }
+                }
+                return;
+            }
         }
-    };
+    }
+
+    if let Some(hm) = acquired_handle {
+        SINGLE_INSTANCE_MUTEX.store(hm.0 as isize, Ordering::SeqCst);
+    }
 
     if let Err(err) = window::run(shell_mode, start_hidden) {
         eprintln!("Fatal error: {err}");
     }
 
-    if let Some(hm) = single_mutex {
-        unsafe {
-            let _ = CloseHandle(hm);
-        }
-    }
+    release_single_instance_mutex();
 }

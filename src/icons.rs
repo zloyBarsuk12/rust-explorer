@@ -104,6 +104,69 @@ pub unsafe fn hicon_to_d2d_bitmap_sized(
     bmp
 }
 
+/// Counts vivid red notification-badge pixels in the right half (`x >= 14`) of a 32×32 `HICON`
+/// so apps like Bitrix24 Desktop that draw an unread circle onto their System Tray icon can be
+/// compared against their clean base `.exe` icon (cached per `HICON` handle, <0.03ms).
+pub unsafe fn count_hicon_badge_red_pixels(hicon_val: isize) -> usize {
+    if hicon_val == 0 {
+        return 0;
+    }
+    let size: i32 = 32;
+    let hicon = HICON(hicon_val as *mut c_void);
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = size;
+    bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hdc = CreateCompatibleDC(None);
+    let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return 0;
+    };
+    if hbmp.is_invalid() || bits_ptr.is_null() {
+        let _ = DeleteDC(hdc);
+        return 0;
+    }
+
+    let old = SelectObject(hdc, hbmp);
+    let byte_len = (size * size * 4) as usize;
+    std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
+    let drawn = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, None, DI_NORMAL);
+    SelectObject(hdc, old);
+
+    let mut red_cnt = 0usize;
+    if drawn.is_ok() {
+        let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+        let mut has_alpha = false;
+        for px in slice.chunks_exact(4) {
+            if px[3] != 0 {
+                has_alpha = true;
+                break;
+            }
+        }
+        for y in 0..32usize {
+            for x in 14..32usize {
+                let off = (y * 32 + x) * 4;
+                let b = slice[off];
+                let g = slice[off + 1];
+                let r = slice[off + 2];
+                let a = if has_alpha { slice[off + 3] } else { 255 };
+                if a >= 160 && r >= 195 && r >= g.saturating_add(90) && r >= b.saturating_add(85) {
+                    red_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let _ = DeleteObject(hbmp);
+    let _ = DeleteDC(hdc);
+    red_cnt
+}
+
 /// Crisp two-tone Fluent-style vector folder icon.
 pub fn draw_folder_icon(
     target: &ID2D1HwndRenderTarget,

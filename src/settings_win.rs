@@ -1081,6 +1081,14 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            // Cancel hotkey recording if user clicks away to another window so global hotkeys never stay paused!
+            if (wparam.0 & 0xFFFF) == 0 && st.recording_hotkey.take().is_some() {
+                set_hotkey_recording(false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Some(rec) = st.recording_hotkey {
                 let vk = wparam.0 as u32;
