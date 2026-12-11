@@ -104,12 +104,14 @@ pub unsafe fn hicon_to_d2d_bitmap_sized(
     bmp
 }
 
-/// Counts vivid red notification-badge pixels in the right half (`x >= 14`) of a 32×32 `HICON`
-/// so apps like Bitrix24 Desktop that draw an unread circle onto their System Tray icon can be
-/// compared against their clean base `.exe` icon (cached per `HICON` handle, <0.03ms).
-pub unsafe fn count_hicon_badge_red_pixels(hicon_val: isize) -> usize {
+/// Raw 32×32 BGRA pixel buffer (normalized so alpha channel is populated even for legacy mask icons).
+pub type IconBgra32 = [u8; 32 * 32 * 4];
+
+/// Renders a Win32 `HICON` into a normalized 32×32 BGRA buffer (~0.02ms) for live pixel hashing
+/// and color-agnostic unread-badge comparison against an app's clean disk `.exe` icon.
+pub unsafe fn render_hicon_bgra32(hicon_val: isize) -> Option<Box<IconBgra32>> {
     if hicon_val == 0 {
-        return 0;
+        return None;
     }
     let size: i32 = 32;
     let hicon = HICON(hicon_val as *mut c_void);
@@ -125,11 +127,11 @@ pub unsafe fn count_hicon_badge_red_pixels(hicon_val: isize) -> usize {
     let hdc = CreateCompatibleDC(None);
     let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
         let _ = DeleteDC(hdc);
-        return 0;
+        return None;
     };
     if hbmp.is_invalid() || bits_ptr.is_null() {
         let _ = DeleteDC(hdc);
-        return 0;
+        return None;
     }
 
     let old = SelectObject(hdc, hbmp);
@@ -138,25 +140,16 @@ pub unsafe fn count_hicon_badge_red_pixels(hicon_val: isize) -> usize {
     let drawn = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, None, DI_NORMAL);
     SelectObject(hdc, old);
 
-    let mut red_cnt = 0usize;
-    if drawn.is_ok() {
+    let mut out = Box::new([0u8; 32 * 32 * 4]);
+    let ok = drawn.is_ok();
+    if ok {
         let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
-        let mut has_alpha = false;
-        for px in slice.chunks_exact(4) {
-            if px[3] != 0 {
-                has_alpha = true;
-                break;
-            }
-        }
-        for y in 0..32usize {
-            for x in 14..32usize {
-                let off = (y * 32 + x) * 4;
-                let b = slice[off];
-                let g = slice[off + 1];
-                let r = slice[off + 2];
-                let a = if has_alpha { slice[off + 3] } else { 255 };
-                if a >= 160 && r >= 195 && r >= g.saturating_add(90) && r >= b.saturating_add(85) {
-                    red_cnt += 1;
+        out.copy_from_slice(slice);
+        let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+        if !has_alpha {
+            for px in out.chunks_exact_mut(4) {
+                if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                    px[3] = 255;
                 }
             }
         }
@@ -164,7 +157,87 @@ pub unsafe fn count_hicon_badge_red_pixels(hicon_val: isize) -> usize {
 
     let _ = DeleteObject(hbmp);
     let _ = DeleteDC(hdc);
-    red_cnt
+    if ok { Some(out) } else { None }
+}
+
+/// Fast 64-bit FNV-1a fingerprint of a 32×32 icon buffer so in-place / reused-handle `HICON`
+/// updates (Bitrix24, Telegram, Discord) are detected immediately without stale handle caches.
+pub fn hash_bgra32(px: &IconBgra32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in px.iter() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Color-agnostic unread-badge detector comparing a live 32×32 window/tray icon against one or more
+/// clean disk `.exe` reference renders (e.g., 32×32 and 16×16-upscaled).
+/// Detects red (`#FF3B30`), Bitrix24 pink/magenta (`#F5487F`), Bitrix24 cyan (`#2FC6F6`),
+/// muted gray (`#8E959E`), green, or orange corner badge circles without false-positiving on clean logos.
+pub fn detect_bgra32_badge_vs_bases(live: &IconBgra32, bases: &[&IconBgra32]) -> bool {
+    if !bases.is_empty() {
+        let mut best_min_quad_diff = usize::MAX;
+        for base in bases {
+            let mut quad_strong = [0usize; 4];
+            let mut quad_any = [0usize; 4];
+            for y in 0..32usize {
+                let qy = if y >= 16 { 2 } else { 0 };
+                for x in 0..32usize {
+                    let q = qy + if x >= 16 { 1 } else { 0 };
+                    let off = (y * 32 + x) * 4;
+                    let lb = live[off] as i32;
+                    let lg = live[off + 1] as i32;
+                    let lr = live[off + 2] as i32;
+                    let la = live[off + 3] as i32;
+
+                    let bb = base[off] as i32;
+                    let bg = base[off + 1] as i32;
+                    let br = base[off + 2] as i32;
+                    let ba = base[off + 3] as i32;
+
+                    let rgb_delta = (lr - br).abs() + (lg - bg).abs() + (lb - bb).abs();
+                    let alpha_delta = (la - ba).abs();
+
+                    if la >= 145 && (ba < 45 || rgb_delta >= 105) {
+                        quad_strong[q] += 1;
+                    }
+                    if alpha_delta >= 80 || (la >= 120 && rgb_delta >= 85) {
+                        quad_any[q] += 1;
+                    }
+                }
+            }
+            let max_strong = quad_strong.into_iter().max().unwrap_or(0);
+            if max_strong < 12 {
+                // Matches this clean base reference closely — no badge overlaid!
+                return false;
+            }
+            let min_any = quad_any.into_iter().min().unwrap_or(0);
+            if min_any < best_min_quad_diff {
+                best_min_quad_diff = min_any;
+            }
+        }
+        // True badge modifies 1–2 corners (>= 12 pixels) while leaving at least one opposite corner intact!
+        return best_min_quad_diff <= 75;
+    }
+
+    // Fallback when clean disk `.exe` icon is unavailable: detect red / pink / magenta / orange badge cluster
+    let mut badge_px = 0usize;
+    for y in 0..32usize {
+        for x in 14..32usize {
+            let off = (y * 32 + x) * 4;
+            let b = live[off];
+            let g = live[off + 1];
+            let r = live[off + 2];
+            let a = live[off + 3];
+            let is_red_or_orange = a >= 155 && r >= 190 && r >= g.saturating_add(70) && r >= b.saturating_add(65);
+            let is_bitrix_pink = a >= 155 && r >= 210 && g <= 105 && (90..=170).contains(&b);
+            if is_red_or_orange || is_bitrix_pink {
+                badge_px += 1;
+            }
+        }
+    }
+    badge_px >= 12
 }
 
 /// Crisp two-tone Fluent-style vector folder icon.
@@ -409,5 +482,78 @@ pub fn draw_speaker_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush
         target.DrawLine(D2D_POINT_2F { x: cx + 1.5, y: cy + 5.2 }, D2D_POINT_2F { x: cx - 2.0, y: cy + 2.5 }, brush, 1.4, None);
         target.DrawLine(D2D_POINT_2F { x: cx + 4.0, y: cy - 2.8 }, D2D_POINT_2F { x: cx + 4.8, y: cy }, brush, 1.3, None);
         target.DrawLine(D2D_POINT_2F { x: cx + 4.8, y: cy }, D2D_POINT_2F { x: cx + 4.0, y: cy + 2.8 }, brush, 1.3, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_bitrix_base() -> IconBgra32 {
+        let mut buf = [0u8; 32 * 32 * 4];
+        // Bitrix24 cyan rounded square (x: 4..28, y: 4..28) #2FC6F6 + white "24" center
+        for y in 4..28usize {
+            for x in 4..28usize {
+                let off = (y * 32 + x) * 4;
+                let center = (11..21).contains(&x) && (12..20).contains(&y);
+                if center {
+                    buf[off] = 255;
+                    buf[off + 1] = 255;
+                    buf[off + 2] = 255;
+                    buf[off + 3] = 255;
+                } else {
+                    buf[off] = 0xF6; // B
+                    buf[off + 1] = 0xC6; // G
+                    buf[off + 2] = 0x2F; // R
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        buf
+    }
+
+    fn paint_circle(buf: &mut IconBgra32, cx: i32, cy: i32, rad: i32, r: u8, g: u8, b: u8) {
+        for y in 0..32i32 {
+            for x in 0..32i32 {
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= rad * rad {
+                    let off = ((y as usize) * 32 + (x as usize)) * 4;
+                    buf[off] = b;
+                    buf[off + 1] = g;
+                    buf[off + 2] = r;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detects_pink_cyan_gray_and_red_badges_without_false_positives() {
+        let base = synthetic_bitrix_base();
+        assert!(!detect_bgra32_badge_vs_bases(&base, &[&base]));
+
+        // 1. Bitrix24 pink/magenta badge (#F5487F)
+        let mut pink = base;
+        paint_circle(&mut pink, 25, 25, 4, 0xF5, 0x48, 0x7F);
+        assert!(detect_bgra32_badge_vs_bases(&pink, &[&base]));
+        assert!(detect_bgra32_badge_vs_bases(&pink, &[]));
+        assert_ne!(hash_bgra32(&base), hash_bgra32(&pink));
+
+        // 2. Bitrix24 muted channel gray counter (#8E959E)
+        let mut gray = base;
+        paint_circle(&mut gray, 24, 24, 4, 0x8E, 0x95, 0x9E);
+        assert!(detect_bgra32_badge_vs_bases(&gray, &[&base]));
+
+        // 3. Bitrix24 cyan channel badge (#2FC6F6) extending into bottom-right corner + white digit
+        let mut cyan = base;
+        paint_circle(&mut cyan, 27, 27, 4, 0x2F, 0xC6, 0xF6);
+        paint_circle(&mut cyan, 27, 27, 2, 0xFF, 0xFF, 0xFF);
+        assert!(detect_bgra32_badge_vs_bases(&cyan, &[&base]));
+
+        // 4. Classic red badge (#FF3B30)
+        let mut red = base;
+        paint_circle(&mut red, 25, 7, 4, 0xFF, 0x3B, 0x30);
+        assert!(detect_bgra32_badge_vs_bases(&red, &[&base]));
     }
 }

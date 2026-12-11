@@ -17,6 +17,7 @@ mod tray_popup;
 mod updater;
 mod widgets;
 mod window;
+mod wpn_badges;
 
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;

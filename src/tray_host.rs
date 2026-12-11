@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::DataExchange::{
+    GlobalDeleteAtom, GlobalGetAtomNameW, COPYDATASTRUCT,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -29,6 +31,44 @@ pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
 pub const WM_APP_TRAY_TOAST: u32 = WM_APP + 22;
 
 const WM_TASKBAR_SET_OVERLAY_ICON: u32 = WM_USER + 79;
+const WM_TASKBAR_SET_OVERLAY_ALT: u32 = WM_USER + 85;
+
+/// Normalizes related multi-process desktop executables into a single canonical app family
+/// so tray icons, overlays, and WPN notifications owned by helper binaries (e.g. Bitrix24's
+/// `BDisk.exe` <-> `Bitrix24.exe`) always resolve to the same taskbar button!
+pub fn canonical_app_family(exe_name_low: &str) -> &str {
+    let s = exe_name_low.trim();
+    if s.is_empty() {
+        return "";
+    }
+    if s.contains("bitrix") || s == "bdisk.exe" || s == "bdisk" {
+        "bitrix24"
+    } else if s.contains("telegram") {
+        "telegram"
+    } else if s.contains("discord") {
+        "discord"
+    } else if s.contains("slack") {
+        "slack"
+    } else if s.contains("teams") {
+        "teams"
+    } else if s.contains("whatsapp") {
+        "whatsapp"
+    } else if s.contains("viber") {
+        "viber"
+    } else if s.contains("mattermost") {
+        "mattermost"
+    } else if s.contains("element") {
+        "element"
+    } else if s.contains("skype") {
+        "skype"
+    } else if s.contains("zulip") {
+        "zulip"
+    } else if s.contains("rocket") {
+        "rocket"
+    } else {
+        s
+    }
+}
 
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
@@ -58,6 +98,7 @@ pub struct TrayIconEntry {
     pub u_id: u32,
     pub callback_msg: u32,
     pub hicon: isize,
+    pub icon_gen: u64,
     pub tooltip: String,
     pub raw_tooltip: String,
     pub hidden: bool,
@@ -74,7 +115,9 @@ impl TrayIconEntry {
     }
 
     pub fn icon_cache_key(&self) -> isize {
-        if self.hicon != 0 {
+        if self.hicon != 0 && self.icon_gen != 0 {
+            ((self.icon_gen & 0x3FFF_FFFF) as isize) | 0x4000_0000
+        } else if self.hicon != 0 {
             self.hicon
         } else if self.pid != 0 {
             -(self.pid as isize)
@@ -98,12 +141,23 @@ static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
 static OVERLAY_ICONS: Mutex<Option<HashMap<isize, (isize, u64)>>> = Mutex::new(None);
 static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, (isize, u64)>>> = Mutex::new(None);
 static OVERLAY_ICONS_BY_EXE: Mutex<Option<HashMap<String, (isize, u64)>>> = Mutex::new(None);
+static OVERLAY_DESCS: Mutex<Option<HashMap<isize, String>>> = Mutex::new(None);
+static OVERLAY_DESCS_BY_PID: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+static OVERLAY_DESCS_BY_EXE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
+static HOST_NATIVE_TRAY_WHEN_HIDDEN: AtomicBool = AtomicBool::new(true);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_tray_host_hide_windows_bar(hide_windows_bar: bool) {
+    HOST_NATIVE_TRAY_WHEN_HIDDEN.store(hide_windows_bar, Ordering::Relaxed);
+    if hide_windows_bar && !is_hosting_tray() {
+        try_create_native_tray_host();
+    }
+}
 
 pub fn get_overlay_icon(hwnd: HWND) -> (isize, u64) {
     if hwnd.0.is_null() {
@@ -128,14 +182,46 @@ pub fn get_overlay_icon_by_pid(pid: u32) -> (isize, u64) {
 }
 
 pub fn get_overlay_icon_by_exe(exe_name_low: &str) -> (isize, u64) {
-    if exe_name_low.is_empty() {
+    let fam = canonical_app_family(exe_name_low);
+    if fam.is_empty() {
         return (0, 0);
     }
     OVERLAY_ICONS_BY_EXE
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(exe_name_low).copied()))
+        .and_then(|g| g.as_ref().and_then(|m| m.get(fam).copied()))
         .unwrap_or((0, 0))
+}
+
+pub fn get_overlay_description(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    OVERLAY_DESCS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).cloned()))
+}
+
+pub fn get_overlay_description_by_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    OVERLAY_DESCS_BY_PID
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).cloned()))
+}
+
+pub fn get_overlay_description_by_exe(exe_name_low: &str) -> Option<String> {
+    let fam = canonical_app_family(exe_name_low);
+    if fam.is_empty() {
+        return None;
+    }
+    OVERLAY_DESCS_BY_EXE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(fam).cloned()))
 }
 
 unsafe fn find_foreign_shell_tray_hwnds() -> Vec<HWND> {
@@ -177,6 +263,9 @@ unsafe fn find_true_explorer_taskband(exp_tray: HWND) -> HWND {
 /// preventing any `explorer.exe` / `shcore.dll` CPU spin while delivering Bitrix24/Firefox/Telegram badges.
 pub fn ensure_taskband_alive() {
     unsafe {
+        if HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed) && !is_hosting_tray() {
+            try_create_native_tray_host();
+        }
         let native_host = TRAY_HOST_HWND.load(Ordering::Relaxed);
         if native_host != 0 {
             let host = HWND(native_host as *mut c_void);
@@ -185,6 +274,25 @@ pub fn ensure_taskband_alive() {
                 if cur != native_host {
                     let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
                 }
+                // Ensure our native Shell_TrayWnd stays ahead of any hidden background explorer.exe
+                // Shell_TrayWnd in Z-order so Shell_NotifyIconW & new ITaskbarList3 hit us first!
+                if HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed) {
+                    if let Ok(top_tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                        if !top_tray.0.is_null() && top_tray != host {
+                            let _ = SetWindowPos(
+                                host,
+                                HWND_TOPMOST,
+                                -32000,
+                                -32000,
+                                1,
+                                1,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            } else {
+                TRAY_HOST_HWND.store(0, Ordering::Relaxed);
             }
         }
         ensure_taskband_overlay_receiver();
@@ -274,6 +382,13 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
             alive
         });
     }
+    if raw_hicon == 0 {
+        if let Ok(mut dg) = OVERLAY_DESCS.lock() {
+            if let Some(m) = dg.as_mut() {
+                m.remove(&target_hwnd_raw);
+            }
+        }
+    }
     if pid != 0 {
         if let Ok(mut pguard) = OVERLAY_ICONS_BY_PID.lock() {
             let pmap = pguard.get_or_insert_with(HashMap::new);
@@ -283,16 +398,90 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
                 pmap.insert(pid, new_entry);
             }
         }
+        if raw_hicon == 0 {
+            if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
+                if let Some(m) = dp.as_mut() {
+                    m.remove(&pid);
+                }
+            }
+        }
         if let Some(exe_low) = get_process_exe_path(pid)
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
         {
-            if !exe_low.is_empty() {
+            let fam = canonical_app_family(&exe_low).to_string();
+            if !fam.is_empty() {
                 if let Ok(mut eguard) = OVERLAY_ICONS_BY_EXE.lock() {
                     let emap = eguard.get_or_insert_with(HashMap::new);
                     if raw_hicon == 0 {
-                        emap.remove(&exe_low);
+                        emap.remove(&fam);
                     } else if new_entry.0 != 0 {
-                        emap.insert(exe_low, new_entry);
+                        emap.insert(fam.clone(), new_entry);
+                    }
+                }
+                if raw_hicon == 0 {
+                    if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
+                        if let Some(m) = de.as_mut() {
+                            m.remove(&fam);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    notify_ui_refresh();
+}
+
+fn handle_set_overlay_alt(target_hwnd_raw: isize, atom_lparam: isize) {
+    if target_hwnd_raw == 0 {
+        return;
+    }
+    let atom = (atom_lparam & 0xFFFF) as u16;
+    let desc = if atom != 0 {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GlobalGetAtomNameW(atom, &mut buf) } as usize;
+        if len > 0 && len <= buf.len() {
+            String::from_utf16_lossy(&buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
+    }
+
+    if let Ok(mut dg) = OVERLAY_DESCS.lock() {
+        let m = dg.get_or_insert_with(HashMap::new);
+        if desc.is_empty() {
+            m.remove(&target_hwnd_raw);
+        } else {
+            m.insert(target_hwnd_raw, desc.clone());
+        }
+        m.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() });
+    }
+    if pid != 0 {
+        if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
+            let m = dp.get_or_insert_with(HashMap::new);
+            if desc.is_empty() {
+                m.remove(&pid);
+            } else {
+                m.insert(pid, desc.clone());
+            }
+        }
+        if let Some(exe_low) = get_process_exe_path(pid)
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+        {
+            let fam = canonical_app_family(&exe_low).to_string();
+            if !fam.is_empty() {
+                if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
+                    let m = de.get_or_insert_with(HashMap::new);
+                    if desc.is_empty() {
+                        m.remove(&fam);
+                    } else {
+                        m.insert(fam, desc);
                     }
                 }
             }
@@ -398,12 +587,13 @@ fn notify_ui_refresh() {
     }
 }
 
-/// Initializes a native Windows `Shell_TrayWnd` + `TrayNotifyWnd` host when `explorer.exe`
-/// is not running, allows `WM_COPYDATA` across UIPI (critical for UAC Admin mode), and
-/// broadcasts `TaskbarCreated` so background apps register their tray icons with Rust Shell.
-pub fn init_tray_host(tb_hwnd: HWND, tp_hwnd: HWND) {
+/// Initializes a native Windows `Shell_TrayWnd` + `TrayNotifyWnd` host (even when `explorer.exe`
+/// is hidden in the background for desktop icons), allows `WM_COPYDATA` across UIPI, and notifies
+/// user apps (skipping `explorer.exe`) so tray icons & badges register directly with Rust Shell.
+pub fn init_tray_host(tb_hwnd: HWND, tp_hwnd: HWND, hide_windows_bar: bool) {
     NOTIFY_TB_HWND.store(tb_hwnd.0 as isize, Ordering::Relaxed);
     NOTIFY_TP_HWND.store(tp_hwnd.0 as isize, Ordering::Relaxed);
+    HOST_NATIVE_TRAY_WHEN_HIDDEN.store(hide_windows_bar, Ordering::Relaxed);
     try_create_native_tray_host();
     ensure_taskband_overlay_receiver();
 }
@@ -504,32 +694,33 @@ fn ensure_taskband_overlay_receiver() {
 }
 
 /// Sends `TaskbarCreated` + `TaskbarButtonCreated` strictly to top-level user application windows
-/// (skipping `explorer.exe` and `rust-explorer.exe` so `explorer.exe` is never poked or restarted).
+/// (including hidden tray owner windows of `Bitrix24.exe` / `BDisk.exe` / `Telegram.exe` / `Steam.exe`,
+/// while strictly skipping `explorer.exe` and `rust-explorer.exe` so `explorer.exe` is never poked!).
 fn notify_user_apps_taskbar_ready() {
     struct NotifyCtx {
         self_pid: u32,
         msg_created: u32,
         msg_btn: u32,
+        pid_is_explorer: HashMap<u32, bool>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &*(lparam.0 as *mut NotifyCtx);
-        if !IsWindowVisible(hwnd).as_bool() {
-            return TRUE;
-        }
+        let ctx = &mut *(lparam.0 as *mut NotifyCtx);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == ctx.self_pid {
             return TRUE;
         }
-        if let Some(exe) = get_process_exe_path(pid) {
-            if exe
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| n.eq_ignore_ascii_case("explorer.exe"))
+        let is_exp = *ctx.pid_is_explorer.entry(pid).or_insert_with(|| {
+            get_process_exe_path(pid)
+                .and_then(|exe| {
+                    exe.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.eq_ignore_ascii_case("explorer.exe"))
+                })
                 .unwrap_or(false)
-            {
-                return TRUE;
-            }
+        });
+        if is_exp {
+            return TRUE;
         }
         if ctx.msg_created != 0 {
             let _ = SendNotifyMessageW(hwnd, ctx.msg_created, WPARAM(0), LPARAM(0));
@@ -544,9 +735,49 @@ fn notify_user_apps_taskbar_ready() {
             self_pid: std::process::id(),
             msg_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             msg_btn: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
+            pid_is_explorer: HashMap::with_capacity(64),
         };
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
+}
+
+unsafe fn forward_taskband_wm_user(
+    self_hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    let mut orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
+    if orig == 0 || orig == self_hwnd.0 as isize {
+        for exp_tray in find_foreign_shell_tray_hwnds() {
+            let true_ms = find_true_explorer_taskband(exp_tray);
+            if !true_ms.0.is_null() && true_ms.0 as isize != self_hwnd.0 as isize {
+                orig = true_ms.0 as isize;
+                SAVED_TASKBAND_PROP.store(orig, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    if orig != 0 && orig != self_hwnd.0 as isize {
+        let orig_hwnd = HWND(orig as *mut c_void);
+        if IsWindow(orig_hwnd).as_bool() {
+            let mut res: usize = 0;
+            if SendMessageTimeoutW(
+                orig_hwnd,
+                msg,
+                wparam,
+                lparam,
+                SMTO_NORMAL,
+                180,
+                Some(&mut res),
+            )
+            .0 != 0
+            {
+                return Some(LRESULT(res as isize));
+            }
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn taskband_proc(
@@ -557,26 +788,17 @@ unsafe extern "system" fn taskband_proc(
 ) -> LRESULT {
     if msg == WM_TASKBAR_SET_OVERLAY_ICON {
         handle_set_overlay_icon(wparam.0 as isize, lparam.0);
+    } else if msg == WM_TASKBAR_SET_OVERLAY_ALT {
+        handle_set_overlay_alt(wparam.0 as isize, lparam.0);
     }
     if msg >= WM_USER {
-        let orig = SAVED_TASKBAND_PROP.load(Ordering::Relaxed);
-        if orig != 0 && orig != hwnd.0 as isize {
-            let orig_hwnd = HWND(orig as *mut c_void);
-            if IsWindow(orig_hwnd).as_bool() {
-                let mut res: usize = 0;
-                if SendMessageTimeoutW(
-                    orig_hwnd,
-                    msg,
-                    wparam,
-                    lparam,
-                    SMTO_NORMAL,
-                    180,
-                    Some(&mut res),
-                )
-                .0 != 0
-                {
-                    return LRESULT(res as isize);
-                }
+        if let Some(lr) = forward_taskband_wm_user(hwnd, msg, wparam, lparam) {
+            return lr;
+        }
+        if msg == WM_TASKBAR_SET_OVERLAY_ALT {
+            let atom = (lparam.0 & 0xFFFF) as u16;
+            if atom != 0 {
+                let _ = GlobalDeleteAtom(atom);
             }
         }
         return LRESULT(1);
@@ -590,9 +812,13 @@ fn try_create_native_tray_host() {
     }
 
     unsafe {
-        // Only create our own Shell_TrayWnd if Windows explorer.exe's taskbar is not present
-        if let Ok(existing) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !existing.0.is_null() {
+        // Host our own topmost Shell_TrayWnd whenever explorer.exe's taskbar is absent OR hidden
+        // so Windows 11 apps (Bitrix24, BDisk, Telegram, Steam) deliver live Shell_NotifyIconW
+        // WM_COPYDATA icons/tooltips/toasts directly to Rust Shell!
+        let foreign = find_foreign_shell_tray_hwnds();
+        if !foreign.is_empty() && !HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed) {
+            let any_visible = foreign.iter().any(|&h| IsWindowVisible(h).as_bool());
+            if any_visible {
                 return;
             }
         }
@@ -622,7 +848,7 @@ fn try_create_native_tray_host() {
         }
 
         if let Ok(host) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("Shell_TrayWnd"),
             w!(""),
             WS_POPUP,
@@ -635,10 +861,14 @@ fn try_create_native_tray_host() {
             instance,
             None,
         ) {
-            // Allow Medium-IL apps (Telegram, Steam, Discord, VPNs) to send WM_COPYDATA
-            // even when Rust Explorer is running elevated (UAC Admin mode)!
+            // Allow Medium-IL apps (Bitrix24, Telegram, Steam, Discord, VPNs) to send WM_COPYDATA
+            // and ITaskbarList3 messages even when Rust Explorer is running elevated (UAC Admin mode)!
             let _ = ChangeWindowMessageFilterEx(host, WM_COPYDATA, MSGFLT_ALLOW, None);
             let _ = ChangeWindowMessageFilterEx(host, WM_USER + 1, MSGFLT_ALLOW, None);
+            for m in (WM_USER + 48)..=(WM_USER + 100) {
+                let _ = ChangeWindowMessageFilterEx(host, m, MSGFLT_ALLOW, None);
+            }
+            let _ = SetPropW(host, w!("TaskbandHWND"), HANDLE(host.0));
 
             TRAY_HOST_HWND.store(host.0 as isize, Ordering::Relaxed);
             if let Ok(notify) = CreateWindowExW(
@@ -671,12 +901,12 @@ fn try_create_native_tray_host() {
                 );
             }
 
-            // Broadcast TaskbarCreated immediately and once more after 1.2s for late-starting apps
-            broadcast_taskbar_created_now();
+            // Notify user apps (strictly skipping explorer.exe!) immediately and once more after 1.2s
+            notify_user_apps_taskbar_ready();
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 if TRAY_HOST_HWND.load(Ordering::Relaxed) != 0 {
-                    broadcast_taskbar_created_now();
+                    notify_user_apps_taskbar_ready();
                 }
             });
         }
@@ -733,6 +963,22 @@ pub fn destroy_tray_host() {
         }
     }
 
+    if let Ok(mut dg) = OVERLAY_DESCS.lock() {
+        if let Some(m) = dg.as_mut() {
+            m.clear();
+        }
+    }
+    if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
+        if let Some(m) = dp.as_mut() {
+            m.clear();
+        }
+    }
+    if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
+        if let Some(m) = de.as_mut() {
+            m.clear();
+        }
+    }
+
     let raw = TRAY_HOST_HWND.swap(0, Ordering::Relaxed);
     if raw != 0 {
         unsafe {
@@ -754,12 +1000,14 @@ pub fn is_hosting_tray() -> bool {
     TRAY_HOST_HWND.load(Ordering::Relaxed) != 0
 }
 
-/// Re-broadcasts `TaskbarCreated` so tray apps re-register cleanly.
+/// Re-notifies user apps with `TaskbarCreated` + `TaskbarButtonCreated` (skipping `explorer.exe`).
 pub fn rebroadcast_taskbar_created() {
     if !is_hosting_tray() {
         try_create_native_tray_host();
     }
     if is_hosting_tray() {
+        notify_user_apps_taskbar_ready();
+    } else {
         broadcast_taskbar_created_now();
     }
 }
@@ -1017,6 +1265,7 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     u_id: td.u_id,
                     callback_msg: td.u_callback_message,
                     hicon: td.h_icon as isize,
+                    icon_gen: 0,
                     tooltip,
                     raw_tooltip,
                     hidden: false,
@@ -1405,6 +1654,7 @@ fn collect_win11_notify_icon_settings(
             u_id: 0,
             callback_msg: 0,
             hicon: 0,
+            icon_gen: 0,
             tooltip: c.tooltip,
             raw_tooltip: c.raw_tooltip,
             hidden: false,
@@ -1581,6 +1831,7 @@ fn collect_strict_background_tray_apps(visible_taskbar_pids: &[u32]) -> Vec<Tray
             u_id: 0,
             callback_msg: 0,
             hicon: 0,
+            icon_gen: 0,
             raw_tooltip: title.clone(),
             tooltip: title,
             hidden: false,
@@ -1703,7 +1954,27 @@ unsafe extern "system" fn shell_tray_proc(
 ) -> LRESULT {
     if msg == WM_TASKBAR_SET_OVERLAY_ICON {
         handle_set_overlay_icon(wparam.0 as isize, lparam.0);
-        return LRESULT(0);
+        if let Some(lr) = forward_taskband_wm_user(hwnd, msg, wparam, lparam) {
+            return lr;
+        }
+        return LRESULT(1);
+    }
+    if msg == WM_TASKBAR_SET_OVERLAY_ALT {
+        handle_set_overlay_alt(wparam.0 as isize, lparam.0);
+        if let Some(lr) = forward_taskband_wm_user(hwnd, msg, wparam, lparam) {
+            return lr;
+        }
+        let atom = (lparam.0 & 0xFFFF) as u16;
+        if atom != 0 {
+            let _ = GlobalDeleteAtom(atom);
+        }
+        return LRESULT(1);
+    }
+    if (WM_USER + 48..=WM_USER + 120).contains(&msg) {
+        if let Some(lr) = forward_taskband_wm_user(hwnd, msg, wparam, lparam) {
+            return lr;
+        }
+        return LRESULT(1);
     }
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let cds = &*(lparam.0 as *const COPYDATASTRUCT);
@@ -1818,6 +2089,7 @@ unsafe extern "system" fn shell_tray_proc(
                                         let _ = DestroyIcon(HICON(existing.hicon as *mut c_void));
                                     }
                                     existing.hicon = new_icon;
+                                    existing.icon_gen = OVERLAY_GEN.fetch_add(1, Ordering::Relaxed);
                                 }
                                 if let Some(rt) = raw_tip_opt {
                                     if !rt.is_empty() {
@@ -1861,11 +2133,17 @@ unsafe extern "system" fn shell_tray_proc(
                                     .filter(|t| !t.is_empty())
                                     .unwrap_or_else(|| tooltip.clone());
                                 let app_lbl = tooltip.clone();
+                                let icon_gen = if hicon != 0 {
+                                    OVERLAY_GEN.fetch_add(1, Ordering::Relaxed)
+                                } else {
+                                    0
+                                };
                                 list.push(TrayIconEntry {
                                     hwnd_raw: owner_hwnd.0 as isize,
                                     u_id: uid,
                                     callback_msg: if (flags & NIF_MESSAGE) != 0 { cb_msg } else { 0 },
                                     hicon,
+                                    icon_gen,
                                     tooltip,
                                     raw_tooltip,
                                     hidden,
@@ -1966,5 +2244,14 @@ mod tests {
     fn zero_extends_u32_handles() {
         let h = u32_to_hwnd(0x8001_2345);
         assert_eq!(h.0 as usize, 0x8001_2345usize);
+    }
+
+    #[test]
+    fn normalizes_bitrix24_and_bdisk_to_same_app_family() {
+        assert_eq!(canonical_app_family("bitrix24.exe"), "bitrix24");
+        assert_eq!(canonical_app_family("bdisk.exe"), "bitrix24");
+        assert_eq!(canonical_app_family("BitrixDesktop.exe".to_lowercase().as_str()), "bitrix24");
+        assert_eq!(canonical_app_family("telegram.exe"), "telegram");
+        assert_eq!(canonical_app_family("firefox.exe"), "firefox.exe");
     }
 }

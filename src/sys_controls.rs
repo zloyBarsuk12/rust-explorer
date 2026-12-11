@@ -41,11 +41,11 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, ASFW_ANY, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
+    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindow, SwitchToThisWindow, ASFW_ANY, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -2395,8 +2395,16 @@ fn hide_foreign_windows_taskbar() {
     let self_pid = std::process::id();
     unsafe {
         for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-            if let Ok(h) = FindWindowW(cls, None) {
-                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
+            let mut prev = HWND::default();
+            for _ in 0..8 {
+                let Ok(h) = FindWindowExW(HWND::default(), prev, cls, PCWSTR::null()) else {
+                    break;
+                };
+                if h.0.is_null() {
+                    break;
+                }
+                prev = h;
+                if IsWindowVisible(h).as_bool() {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(h, Some(&mut pid));
                     if pid != 0 && pid != self_pid {

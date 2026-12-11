@@ -26,9 +26,9 @@ use crate::fan_control::{
     create_fan_popover, get_snapshot, toggle_fan_popover, update_fan_popover_settings,
 };
 use crate::icons::{
-    count_hicon_badge_red_pixels, draw_file_icon, draw_folder_icon, draw_gear_icon,
-    draw_search_icon, draw_speaker_icon, draw_wifi_icon, hicon_to_d2d_bitmap,
-    hicon_to_d2d_bitmap_sized,
+    detect_bgra32_badge_vs_bases, draw_file_icon, draw_folder_icon, draw_gear_icon,
+    draw_search_icon, draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_to_d2d_bitmap,
+    hicon_to_d2d_bitmap_sized, render_hicon_bgra32, IconBgra32,
 };
 use crate::renderer::current_private_or_ws_mb;
 use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
@@ -37,10 +37,11 @@ use crate::task_menu::{
     create_task_menu, show_task_menu, update_task_menu_settings, TmAction, TmItem,
 };
 use crate::tray_host::{
-    destroy_tray_host, ensure_taskband_alive, get_overlay_icon, get_overlay_icon_by_exe,
-    get_overlay_icon_by_pid, get_tray_icons, init_tray_host, notify_taskbar_button_created,
-    send_tray_icon_click, take_pending_toast, TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH,
-    WM_APP_TRAY_TOAST,
+    canonical_app_family, destroy_tray_host, ensure_taskband_alive, get_overlay_description,
+    get_overlay_description_by_exe, get_overlay_description_by_pid, get_overlay_icon,
+    get_overlay_icon_by_exe, get_overlay_icon_by_pid, get_tray_icons, init_tray_host,
+    notify_taskbar_button_created, send_tray_icon_click, set_tray_host_hide_windows_bar,
+    take_pending_toast, TrayIconEntry, TrayIconSource, WM_APP_TRAY_REFRESH, WM_APP_TRAY_TOAST,
 };
 use crate::tray_popup::{
     build_background_tray_menu, create_tray_popup, destroy_aux_popups, hide_media_card,
@@ -51,6 +52,7 @@ use crate::window::{
     cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
     trigger_rollback_from_taskbar,
 };
+use crate::wpn_badges::{map_primary_id_to_family, poll_wpn_notifications, WpnBadgeState};
 
 #[derive(Clone)]
 struct TaskGroup {
@@ -62,7 +64,10 @@ struct TaskGroup {
     windows: Vec<(HWND, String)>,
     active: bool,
     hicon: isize,
+    hicon_small: isize,
     hicon_is_dynamic: bool,
+    dynamic_icon_hicon: isize,
+    dynamic_icon_hash: u64,
     unread_count: u32,
     has_tray_alert: bool,
     is_self: bool,
@@ -70,6 +75,7 @@ struct TaskGroup {
 
 fn is_messenger_exe_name(exe_low: &str) -> bool {
     exe_low.contains("bitrix")
+        || exe_low.contains("bdisk")
         || exe_low.contains("telegram")
         || exe_low.contains("discord")
         || exe_low.contains("slack")
@@ -81,6 +87,27 @@ fn is_messenger_exe_name(exe_low: &str) -> bool {
         || exe_low.contains("skype")
         || exe_low.contains("zulip")
         || exe_low.contains("rocket")
+}
+
+/// Parses an `ITaskbarList3::SetOverlayIcon` accessibility description (`WM_USER + 85` Global Atom)
+/// into `(unread_count, has_alert)`. Unlike window titles, an overlay description of `"1"` or `"12"`
+/// is explicitly a numeric unread counter!
+pub(crate) fn parse_overlay_description_badge(desc: &str) -> (u32, bool) {
+    let t = desc.trim();
+    if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("none") {
+        return (0, false);
+    }
+    let bare = t.trim_end_matches('+');
+    if let Ok(n) = bare.parse::<u32>() {
+        if (1..=999).contains(&n) {
+            return (n, true);
+        }
+    }
+    let parsed = parse_unread_badge(t);
+    if parsed > 0 {
+        return (parsed, true);
+    }
+    (0, true)
 }
 
 /// Extracts unread message counter from window titles & multiline tray tooltips such as:
@@ -374,13 +401,16 @@ pub struct TaskbarState {
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
+    dynamic_icon_bitmap_cache: HashMap<u64, ID2D1Bitmap>,
     pid_bitmap_cache: HashMap<u32, ID2D1Bitmap>,
     pid_initial_hicon: HashMap<u32, isize>,
     pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
     tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
     overlay_icon_cache: HashMap<u64, ID2D1Bitmap>,
-    hicon_red_cache: HashMap<isize, usize>,
-    exe_base_red_cache: HashMap<String, usize>,
+    tray_badge_gen_cache: HashMap<(isize, u64), bool>,
+    exe_base_icons_cache: HashMap<String, Vec<Box<IconBgra32>>>,
+    wpn_badges: HashMap<String, WpnBadgeState>,
+    toast_unread_by_family: HashMap<String, u32>,
     taskbar_button_notified: HashSet<isize>,
     flashing_pids: HashSet<u32>,
     shellhook_msg: u32,
@@ -500,14 +530,26 @@ unsafe fn ensure_work_area(sw: i32, target_bottom: i32) {
 unsafe fn restore_default_work_area() {
     let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
     let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+    let self_pid = std::process::id();
     let mut target_bottom = sh;
-    if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-        if !tray.0.is_null() && IsWindowVisible(tray).as_bool() {
+    let mut prev = HWND::default();
+    for _ in 0..8 {
+        let Ok(tray) = FindWindowExW(HWND::default(), prev, w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            break;
+        };
+        if tray.0.is_null() {
+            break;
+        }
+        prev = tray;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(tray, Some(&mut pid));
+        if pid != 0 && pid != self_pid && IsWindowVisible(tray).as_bool() {
             let mut rc = RECT::default();
             if GetWindowRect(tray, &mut rc).is_ok() {
                 let th = rc.bottom - rc.top;
                 if th > 16 && th < 160 && rc.top >= sh - 180 {
                     target_bottom = rc.top;
+                    break;
                 }
             }
         }
@@ -516,16 +558,24 @@ unsafe fn restore_default_work_area() {
 }
 
 pub fn set_windows_taskbar_visible(visible: bool) {
+    let self_pid = std::process::id();
     unsafe {
         let cmd = if visible { SW_SHOW } else { SW_HIDE };
-        if let Ok(hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, cmd);
-            }
-        }
-        if let Ok(hwnd2) = FindWindowW(w!("Shell_SecondaryTrayWnd"), None) {
-            if !hwnd2.0.is_null() {
-                let _ = ShowWindow(hwnd2, cmd);
+        for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut prev = HWND::default();
+            for _ in 0..8 {
+                let Ok(h) = FindWindowExW(HWND::default(), prev, cls, PCWSTR::null()) else {
+                    break;
+                };
+                if h.0.is_null() {
+                    break;
+                }
+                prev = h;
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != 0 && pid != self_pid {
+                    let _ = ShowWindow(h, cmd);
+                }
             }
         }
         if visible {
@@ -856,13 +906,16 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         target: None,
         loaded_theme: None,
         icon_cache: HashMap::with_capacity(32),
+        dynamic_icon_bitmap_cache: HashMap::with_capacity(16),
         pid_bitmap_cache: HashMap::with_capacity(32),
         pid_initial_hicon: HashMap::with_capacity(32),
         pinned_icon_cache: HashMap::with_capacity(16),
         tray_icon_cache: HashMap::with_capacity(32),
         overlay_icon_cache: HashMap::with_capacity(16),
-        hicon_red_cache: HashMap::with_capacity(32),
-        exe_base_red_cache: HashMap::with_capacity(16),
+        tray_badge_gen_cache: HashMap::with_capacity(32),
+        exe_base_icons_cache: HashMap::with_capacity(16),
+        wpn_badges: HashMap::with_capacity(8),
+        toast_unread_by_family: HashMap::with_capacity(8),
         taskbar_button_notified: HashSet::with_capacity(32),
         flashing_pids: HashSet::with_capacity(16),
         shellhook_msg: 0,
@@ -955,7 +1008,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
         (*state_ptr).fp_hwnd = create_fan_popover(main_hwnd, hwnd, settings).unwrap_or_default();
-        init_tray_host(hwnd, (*state_ptr).tp_hwnd);
+        init_tray_host(hwnd, (*state_ptr).tp_hwnd, settings.hide_windows_taskbar);
         set_media_only_patefon(settings.media_only_patefon);
         start_media_info_poller(hwnd);
         let _ = RegisterShellHookWindow(hwnd);
@@ -991,6 +1044,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         }
         let state = &mut *ptr;
         state.settings = settings.clone();
+        set_tray_host_hide_windows_bar(settings.hide_windows_taskbar);
         set_media_only_patefon(settings.media_only_patefon);
         state.loaded_theme = None;
         if settings.widget_weather && state.weather_str.is_empty() {
@@ -1112,24 +1166,65 @@ fn apply_popup_backdrop(hwnd: HWND, settings: &AppSettings, rounded: bool) {
     }
 }
 
-unsafe fn get_window_hicon(hwnd: HWND) -> (isize, bool) {
+unsafe fn get_window_hicons(hwnd: HWND) -> (isize, isize, bool) {
     let cls_icon = GetClassLongPtrW(hwnd, GCLP_HICON) as isize;
-    let mut res: usize = 0;
-    let ok = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 30, Some(&mut res));
-    if ok.0 != 0 && res != 0 {
-        let hi = res as isize;
-        // Apps like Bitrix24 / Telegram / Discord that draw unread badges via WM_SETICON
-        // have a dynamic WM_GETICON handle distinct from the window class icon.
-        return (hi, cls_icon != 0 && hi != cls_icon);
+    let cls_sm = GetClassLongPtrW(hwnd, GCLP_HICONSM) as isize;
+
+    let mut res_big: usize = 0;
+    let ok_big = SendMessageTimeoutW(
+        hwnd,
+        WM_GETICON,
+        WPARAM(ICON_BIG as usize),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        30,
+        Some(&mut res_big),
+    );
+    let wm_big = if ok_big.0 != 0 { res_big as isize } else { 0 };
+
+    let mut res_sm: usize = 0;
+    let ok_sm2 = SendMessageTimeoutW(
+        hwnd,
+        WM_GETICON,
+        WPARAM(ICON_SMALL2 as usize),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        30,
+        Some(&mut res_sm),
+    );
+    let mut wm_sm = if ok_sm2.0 != 0 && res_sm != 0 {
+        res_sm as isize
+    } else {
+        0
+    };
+    if wm_sm == 0 {
+        let ok_sm = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            30,
+            Some(&mut res_sm),
+        );
+        if ok_sm.0 != 0 && res_sm != 0 {
+            wm_sm = res_sm as isize;
+        }
     }
-    if cls_icon != 0 {
-        return (cls_icon, false);
-    }
-    let ok2 = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_SMALL2 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 30, Some(&mut res));
-    if ok2.0 != 0 && res != 0 {
-        return (res as isize, false);
-    }
-    (GetClassLongPtrW(hwnd, GCLP_HICONSM) as isize, false)
+
+    let primary = if wm_big != 0 {
+        wm_big
+    } else if cls_icon != 0 {
+        cls_icon
+    } else if wm_sm != 0 {
+        wm_sm
+    } else {
+        cls_sm
+    };
+    let secondary_sm = if wm_sm != 0 { wm_sm } else { cls_sm };
+    let is_dyn = (cls_icon != 0 && wm_big != 0 && wm_big != cls_icon)
+        || (cls_sm != 0 && wm_sm != 0 && wm_sm != cls_sm);
+    (primary, secondary_sm, is_dyn)
 }
 
 unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
@@ -1328,7 +1423,11 @@ fn refresh_windows(state: &mut TaskbarState) {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let is_self = hwnd == st.main_hwnd;
         let is_active = hwnd == ctx.fg;
-        let (hicon, hicon_is_dynamic) = if is_self { (0, false) } else { get_window_hicon(hwnd) };
+        let (hicon, hicon_small, hicon_is_dynamic) = if is_self {
+            (0, 0, false)
+        } else {
+            get_window_hicons(hwnd)
+        };
         let unread = if is_self { 0 } else { parse_unread_badge(&title) };
 
         if let Some(existing) = ctx.groups.iter_mut().find(|g| g.pid == pid && pid != 0) {
@@ -1345,6 +1444,9 @@ fn refresh_windows(state: &mut TaskbarState) {
                 existing.hicon_is_dynamic = true;
             } else if existing.hicon == 0 && hicon != 0 {
                 existing.hicon = hicon;
+            }
+            if existing.hicon_small == 0 && hicon_small != 0 {
+                existing.hicon_small = hicon_small;
             }
         } else {
             let exe_name_low = if is_self || pid == 0 {
@@ -1363,7 +1465,10 @@ fn refresh_windows(state: &mut TaskbarState) {
                 title,
                 active: is_active,
                 hicon,
+                hicon_small,
                 hicon_is_dynamic,
+                dynamic_icon_hicon: 0,
+                dynamic_icon_hash: 0,
                 unread_count: unread,
                 has_tray_alert: false,
                 is_self,
@@ -1393,7 +1498,10 @@ fn refresh_windows(state: &mut TaskbarState) {
                 windows: vec![(state.main_hwnd, "Rust Explorer".to_string())],
                 active: false,
                 hicon: 0,
+                hicon_small: 0,
                 hicon_is_dynamic: false,
+                dynamic_icon_hicon: 0,
+                dynamic_icon_hash: 0,
                 unread_count: 0,
                 has_tray_alert: false,
                 is_self: true,
@@ -1475,28 +1583,137 @@ fn refresh_windows(state: &mut TaskbarState) {
     sync_group_tray_alerts(state);
 }
 
-fn sync_group_tray_alerts(state: &mut TaskbarState) {
-    if state.hicon_red_cache.len() > 256 {
-        state.hicon_red_cache.clear();
+fn ensure_exe_base_icons<'a>(
+    cache: &'a mut HashMap<String, Vec<Box<IconBgra32>>>,
+    family: &str,
+    pid: u32,
+    fallback_exe: Option<&PathBuf>,
+) -> &'a [Box<IconBgra32>] {
+    if !cache.contains_key(family) {
+        let mut bases = Vec::new();
+        let exe_opt = fallback_exe.cloned().or_else(|| get_process_exe_path(pid));
+        if let Some(ep) = exe_opt {
+            for sz in [32i32, 16i32] {
+                let hi = extract_hires_exe_hicon(&ep, sz);
+                if hi != 0 {
+                    if let Some(px) = unsafe { render_hicon_bgra32(hi) } {
+                        bases.push(px);
+                    }
+                    unsafe {
+                        let _ = DestroyIcon(HICON(hi as *mut c_void));
+                    }
+                }
+            }
+        }
+        cache.insert(family.to_string(), bases);
     }
+    cache.get(family).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+fn sync_group_tray_alerts(state: &mut TaskbarState) {
+    if state.tray_badge_gen_cache.len() > 256 {
+        state.tray_badge_gen_cache.clear();
+    }
+
+    // Channel A: Poll Windows 10/11 WPN Notification & Badge DB (0.002ms stat check when idle!)
+    let wpn_snap = poll_wpn_notifications();
+    state.wpn_badges = wpn_snap.badges;
+    for (fam, cnt) in wpn_snap.new_toasts {
+        let is_fg = state
+            .groups
+            .iter()
+            .any(|g| !g.is_self && g.active && canonical_app_family(&g.exe_name_low) == fam);
+        if !is_fg && cnt > 0 {
+            let entry = state.toast_unread_by_family.entry(fam).or_insert(0);
+            *entry = entry.saturating_add(cnt).min(999);
+        }
+    }
+
     for g in &mut state.groups {
         if g.is_self || g.pid == 0 {
             continue;
         }
         g.has_tray_alert = false;
-        let check_icon_red = is_messenger_exe_name(&g.exe_name_low);
+        let g_family = canonical_app_family(&g.exe_name_low).to_string();
 
+        // Focusing/activating an app clears transient toast-arrival counters
+        if g.active && !g_family.is_empty() {
+            state.toast_unread_by_family.remove(&g_family);
+        }
+
+        // Channel B: ITaskbarList3::SetOverlayIcon description atom (`WM_USER + 85`)
+        let ov_desc = g
+            .windows
+            .iter()
+            .find_map(|&(wh, _)| get_overlay_description(wh))
+            .or_else(|| get_overlay_description_by_pid(g.pid))
+            .or_else(|| get_overlay_description_by_exe(&g.exe_name_low));
+        if let Some(desc) = ov_desc {
+            let (cnt, alert) = parse_overlay_description_badge(&desc);
+            if cnt > 0 {
+                g.unread_count = g.unread_count.max(cnt);
+            }
+            if alert {
+                g.has_tray_alert = true;
+            }
+        }
+
+        // Channel C: Windows WPN `<badge value="..."/>` & background Toast counter
+        if !g_family.is_empty() {
+            if let Some(wb) = state.wpn_badges.get(&g_family) {
+                if wb.count > 0 {
+                    g.unread_count = g.unread_count.max(wb.count);
+                }
+                if wb.has_alert {
+                    g.has_tray_alert = true;
+                }
+            }
+            if let Some(&tc) = state.toast_unread_by_family.get(&g_family) {
+                if tc > 0 {
+                    g.unread_count = g.unread_count.max(tc);
+                }
+            }
+        }
+
+        let is_messenger = is_messenger_exe_name(&g.exe_name_low);
+
+        // Channel D: Live Window `WM_GETICON` (`ICON_BIG` & `ICON_SMALL`) pixel-fingerprint & badge diff
+        // Works on Chromium/CEF/Electron windows (like Bitrix24 `Chrome_WidgetWin_1`) where `GCLP_HICON == 0`
+        // AND detects in-place reused Win32 `HICON` handles!
+        if is_messenger && !g_family.is_empty() {
+            let bases_slice =
+                ensure_exe_base_icons(&mut state.exe_base_icons_cache, &g_family, g.pid, None);
+            let base_refs: Vec<&IconBgra32> = bases_slice.iter().map(|b| b.as_ref()).collect();
+
+            for candidate_hi in [g.hicon, g.hicon_small] {
+                if candidate_hi == 0 {
+                    continue;
+                }
+                if let Some(px) = unsafe { render_hicon_bgra32(candidate_hi) } {
+                    let h = hash_bgra32(&px);
+                    if detect_bgra32_badge_vs_bases(&px, &base_refs) {
+                        g.has_tray_alert = true;
+                        g.hicon_is_dynamic = true;
+                        g.dynamic_icon_hicon = candidate_hi;
+                        g.dynamic_icon_hash = h;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Channel E: System Tray Icons (`Bitrix24.exe` <-> `BDisk.exe` canonical family match!)
         for te in &state.tray_icons {
             let same_pid = te.pid == g.pid;
-            let same_exe = !same_pid
-                && !g.exe_name_low.is_empty()
+            let same_family = !same_pid
+                && !g_family.is_empty()
                 && te
                     .exe_path
                     .as_ref()
                     .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-                    .map(|n| n == g.exe_name_low)
+                    .map(|n| canonical_app_family(&n) == g_family)
                     .unwrap_or(false);
-            if !same_pid && !same_exe {
+            if !same_pid && !same_family {
                 continue;
             }
             if !te.raw_tooltip.is_empty() {
@@ -1505,37 +1722,43 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
                     g.unread_count = g.unread_count.max(u);
                 }
             }
-            if check_icon_red && te.hicon != 0 {
-                let base_red = if let Some(&b) = state.exe_base_red_cache.get(&g.exe_name_low) {
-                    b
+            if is_messenger && te.hicon != 0 && !g_family.is_empty() {
+                let has_tray_badge = if te.icon_gen != 0 {
+                    if let Some(&cached) = state.tray_badge_gen_cache.get(&(te.hicon, te.icon_gen))
+                    {
+                        cached
+                    } else {
+                        let bases_slice = ensure_exe_base_icons(
+                            &mut state.exe_base_icons_cache,
+                            &g_family,
+                            g.pid,
+                            te.exe_path.as_ref(),
+                        );
+                        let base_refs: Vec<&IconBgra32> =
+                            bases_slice.iter().map(|b| b.as_ref()).collect();
+                        let det = unsafe { render_hicon_bgra32(te.hicon) }
+                            .map(|px| detect_bgra32_badge_vs_bases(&px, &base_refs))
+                            .unwrap_or(false);
+                        state
+                            .tray_badge_gen_cache
+                            .insert((te.hicon, te.icon_gen), det);
+                        det
+                    }
                 } else {
-                    let b = te
-                        .exe_path
-                        .as_ref()
-                        .or_else(|| None)
-                        .cloned()
-                        .or_else(|| get_process_exe_path(g.pid))
-                        .map(|ep| {
-                            let hi = extract_hires_exe_hicon(&ep, 32);
-                            if hi != 0 {
-                                let cnt = unsafe { count_hicon_badge_red_pixels(hi) };
-                                unsafe {
-                                    let _ = DestroyIcon(HICON(hi as *mut c_void));
-                                }
-                                cnt
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
-                    state.exe_base_red_cache.insert(g.exe_name_low.clone(), b);
-                    b
+                    // ExplorerToolbar icon with no generation counter: sample live 32x32 pixels (~0.02ms)
+                    let bases_slice = ensure_exe_base_icons(
+                        &mut state.exe_base_icons_cache,
+                        &g_family,
+                        g.pid,
+                        te.exe_path.as_ref(),
+                    );
+                    let base_refs: Vec<&IconBgra32> =
+                        bases_slice.iter().map(|b| b.as_ref()).collect();
+                    unsafe { render_hicon_bgra32(te.hicon) }
+                        .map(|px| detect_bgra32_badge_vs_bases(&px, &base_refs))
+                        .unwrap_or(false)
                 };
-                let tray_red = *state
-                    .hicon_red_cache
-                    .entry(te.hicon)
-                    .or_insert_with(|| unsafe { count_hicon_badge_red_pixels(te.hicon) });
-                if tray_red >= base_red.saturating_add(12) {
+                if has_tray_badge {
                     g.has_tray_alert = true;
                 }
             }
@@ -1562,6 +1785,7 @@ impl TaskbarState {
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
             self.loaded_theme = None;
             self.icon_cache.clear();
+            self.dynamic_icon_bitmap_cache.clear();
             self.pid_bitmap_cache.clear();
             self.pinned_icon_cache.clear();
             self.tray_icon_cache.clear();
@@ -1655,6 +1879,9 @@ impl TaskbarState {
         if self.icon_cache.len() > 64 {
             self.icon_cache.clear();
         }
+        if self.dynamic_icon_bitmap_cache.len() > 64 {
+            self.dynamic_icon_bitmap_cache.clear();
+        }
         if self.pid_bitmap_cache.len() > 64 {
             self.pid_bitmap_cache.clear();
         }
@@ -1697,8 +1924,16 @@ impl TaskbarState {
         let groups = self.groups.clone();
         for g in &groups {
             if !g.is_self && g.pid != 0 {
-                // Track initial WM_GETICON; if an app (Bitrix24, Telegram, Discord) dynamically
-                // changes its HICON to draw an unread badge, cache and prefer that dynamic icon!
+                // Track dynamic WM_GETICON updates by BOTH pixel hash (for reused HICON handles!)
+                // and handle changes so badged window icons always update immediately!
+                if g.dynamic_icon_hash != 0
+                    && g.dynamic_icon_hicon != 0
+                    && !self.dynamic_icon_bitmap_cache.contains_key(&g.dynamic_icon_hash)
+                {
+                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, g.dynamic_icon_hicon, 64) } {
+                        self.dynamic_icon_bitmap_cache.insert(g.dynamic_icon_hash, bmp);
+                    }
+                }
                 if g.hicon != 0 {
                     let init_hi = *self.pid_initial_hicon.entry(g.pid).or_insert(g.hicon);
                     if (g.hicon_is_dynamic || g.hicon != init_hi) && !self.icon_cache.contains_key(&g.hicon) {
@@ -1961,14 +2196,20 @@ impl TaskbarState {
                 let ix = (if self.settings.taskbar_compact { draw_x + (item_w - icon_px) * 0.5 } else { draw_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5 - 1.0).round();
 
-                let is_dynamic_icon = g.hicon != 0
-                    && (g.hicon_is_dynamic
-                        || self
-                            .pid_initial_hicon
-                            .get(&g.pid)
-                            .map(|&init| init != g.hicon)
-                            .unwrap_or(false));
-                let chosen_bmp = if is_dynamic_icon {
+                let is_dynamic_icon = g.dynamic_icon_hash != 0
+                    || (g.hicon != 0
+                        && (g.hicon_is_dynamic
+                            || self
+                                .pid_initial_hicon
+                                .get(&g.pid)
+                                .map(|&init| init != g.hicon)
+                                .unwrap_or(false)));
+                let chosen_bmp = if g.dynamic_icon_hash != 0 {
+                    self.dynamic_icon_bitmap_cache
+                        .get(&g.dynamic_icon_hash)
+                        .or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                        .or_else(|| self.icon_cache.get(&g.hicon))
+                } else if is_dynamic_icon {
                     self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
                 } else {
                     self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
@@ -2004,9 +2245,9 @@ impl TaskbarState {
                 };
                 if ov_hicon != 0 && ov_gen != 0 {
                     if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_gen) {
-                        let ov_sz = (icon_px * 0.62).clamp(14.0, 22.0).round();
-                        let ox = (ix + icon_px - ov_sz + 3.0).round();
-                        let oy = (iy + icon_px - ov_sz + 3.0).round();
+                        let ov_sz = (icon_px * 0.68).clamp(15.0, 23.0).round();
+                        let ox = (ix + icon_px - ov_sz + 3.5).round();
+                        let oy = (iy + icon_px - ov_sz + 3.5).round();
                         target.DrawBitmap(
                             ov_bmp,
                             Some(&D2D_RECT_F { left: ox, top: oy, right: ox + ov_sz, bottom: oy + ov_sz }),
@@ -2091,14 +2332,20 @@ impl TaskbarState {
 
                 let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5 - 3.0).round();
-                let is_dynamic_icon = g.hicon != 0
-                    && (g.hicon_is_dynamic
-                        || self
-                            .pid_initial_hicon
-                            .get(&g.pid)
-                            .map(|&init| init != g.hicon)
-                            .unwrap_or(false));
-                let chosen_bmp = if is_dynamic_icon {
+                let is_dynamic_icon = g.dynamic_icon_hash != 0
+                    || (g.hicon != 0
+                        && (g.hicon_is_dynamic
+                            || self
+                                .pid_initial_hicon
+                                .get(&g.pid)
+                                .map(|&init| init != g.hicon)
+                                .unwrap_or(false)));
+                let chosen_bmp = if g.dynamic_icon_hash != 0 {
+                    self.dynamic_icon_bitmap_cache
+                        .get(&g.dynamic_icon_hash)
+                        .or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                        .or_else(|| self.icon_cache.get(&g.hicon))
+                } else if is_dynamic_icon {
                     self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
                 } else {
                     self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
@@ -3284,8 +3531,10 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     state.target = None;
     state.loaded_theme = None;
     state.icon_cache.clear();
+    state.dynamic_icon_bitmap_cache.clear();
     state.pid_bitmap_cache.clear();
     state.pinned_icon_cache.clear();
+    state.overlay_icon_cache.clear();
 
     let flags = if state.settings.taskbar_enabled {
         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
@@ -3364,6 +3613,27 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_ERASEBKGND => LRESULT(1),
         WM_APP_TRAY_TOAST => {
             if let Some(toast) = take_pending_toast() {
+                if toast.pid != 0 && toast.pid != std::process::id() {
+                    let fam = get_process_exe_path(toast.pid)
+                        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+                        .map(|n| canonical_app_family(&n).to_string())
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or_else(|| map_primary_id_to_family(&toast.app_name));
+                    if !fam.is_empty() {
+                        let is_fg = state.groups.iter().any(|g| {
+                            !g.is_self
+                                && g.active
+                                && (g.pid == toast.pid
+                                    || canonical_app_family(&g.exe_name_low) == fam)
+                        });
+                        if !is_fg {
+                            let c = state.toast_unread_by_family.entry(fam).or_insert(0);
+                            *c = c.saturating_add(1).min(999);
+                            sync_group_tray_alerts(state);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
                 show_tray_toast(toast, hwnd, &state.settings);
             }
             LRESULT(0)
@@ -4521,5 +4791,22 @@ mod tests {
         assert_eq!(parse_unread_badge("Telegram Desktop\n2 непрочитанных сообщения"), 2);
         assert_eq!(parse_unread_badge("Битрикс24 — Непрочитанных: 24"), 24);
         assert_eq!(parse_unread_badge("Slack\n4 new messages"), 4);
+    }
+
+    #[test]
+    fn parses_overlay_description_atoms_for_bitrix_and_messengers() {
+        assert_eq!(parse_overlay_description_badge(""), (0, false));
+        assert_eq!(parse_overlay_description_badge("0"), (0, false));
+        assert_eq!(parse_overlay_description_badge("none"), (0, false));
+        assert_eq!(parse_overlay_description_badge("1"), (1, true));
+        assert_eq!(parse_overlay_description_badge("24"), (24, true));
+        assert_eq!(parse_overlay_description_badge("99+"), (99, true));
+        assert_eq!(
+            parse_overlay_description_badge("Новых сообщений: 3"),
+            (3, true)
+        );
+        assert_eq!(parse_overlay_description_badge("Unread messages"), (0, true));
+        assert!(is_messenger_exe_name("bdisk.exe"));
+        assert!(is_messenger_exe_name("bitrix24.exe"));
     }
 }
