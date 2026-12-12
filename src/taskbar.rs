@@ -8,7 +8,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
@@ -19,6 +22,9 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -514,6 +520,7 @@ pub struct TaskbarState {
     width: u32,
     height: u32,
     last_screen: (i32, i32),
+    hidden_for_fullscreen: bool,
     utf16_buf: Vec<u16>,
 }
 
@@ -1020,6 +1027,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         width: w.max(1) as u32,
         height: h.max(1) as u32,
         last_screen: unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) },
+        hidden_for_fullscreen: false,
         utf16_buf: Vec::with_capacity(128),
     });
     let state_ptr = Box::into_raw(state);
@@ -1144,7 +1152,8 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
             restore_default_work_area();
         }
         apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
-        let _ = ShowWindow(hwnd, if settings.taskbar_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let should_show = settings.taskbar_enabled && !state.hidden_for_fullscreen;
+        let _ = ShowWindow(hwnd, if should_show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -3648,7 +3657,8 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     state.pinned_icon_cache.clear();
     state.overlay_icon_cache.clear();
 
-    let flags = if state.settings.taskbar_enabled {
+    let should_show = state.settings.taskbar_enabled && !state.hidden_for_fullscreen;
+    let flags = if should_show {
         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
     } else {
         SWP_NOACTIVATE | SWP_FRAMECHANGED
@@ -3659,10 +3669,186 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
         ensure_work_area(sw, y);
     }
-    if state.settings.taskbar_enabled {
+    if should_show {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     let _ = InvalidateRect(hwnd, None, false);
+}
+
+fn is_desktop_or_shell_fullscreen_excluded(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "DummyDWMListenerWindow"
+            | "ForegroundStaging"
+            | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
+    )
+}
+
+/// Pure geometry check deciding whether `win_rc` is a fullscreen / borderless-fullscreen window
+/// covering `mon_rc` (such as Halo Campaign borderless, DX12/Vulkan games, or fullscreen video),
+/// while rejecting normal maximized desktop windows that respect `work_rc` or carry a titlebar.
+fn is_rect_fullscreen_on_monitor(
+    win_rc: RECT,
+    mon_rc: RECT,
+    work_rc: RECT,
+    has_caption: bool,
+    is_zoomed: bool,
+) -> bool {
+    let mon_w = mon_rc.right - mon_rc.left;
+    let mon_h = mon_rc.bottom - mon_rc.top;
+    if mon_w < 640 || mon_h < 400 {
+        return false;
+    }
+    let covers_full = win_rc.left <= mon_rc.left + 2
+        && win_rc.top <= mon_rc.top + 2
+        && win_rc.right >= mon_rc.right - 2
+        && win_rc.bottom >= mon_rc.bottom - 2;
+    if !covers_full {
+        return false;
+    }
+    // If WorkArea wasn't reduced at the bottom, never misclassify a normal maximized captioned window.
+    if work_rc.bottom >= mon_rc.bottom - 4 && has_caption && is_zoomed {
+        return false;
+    }
+    true
+}
+
+unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarState) -> bool {
+    if !state.settings.taskbar_enabled {
+        return false;
+    }
+    // Never hide while any Rust Shell flyout/menu is open
+    for h in [
+        state.start_hwnd,
+        state.cc_hwnd,
+        state.cal_hwnd,
+        state.tm_hwnd,
+        state.tp_hwnd,
+        state.fp_hwnd,
+    ] {
+        if !h.0.is_null() && IsWindowVisible(h).as_bool() {
+            return false;
+        }
+    }
+
+    let fg = GetForegroundWindow();
+    if fg.0.is_null()
+        || fg == tb_hwnd
+        || fg == GetDesktopWindow()
+        || fg == GetShellWindow()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        return false;
+    }
+
+    let mut fg_pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    if fg_pid == 0 || fg_pid == std::process::id() {
+        return false;
+    }
+
+    let mut cbuf = [0u16; 128];
+    let clen = GetClassNameW(fg, &mut cbuf) as usize;
+    let cls = String::from_utf16_lossy(&cbuf[..clen]);
+    if is_desktop_or_shell_fullscreen_excluded(&cls) {
+        return false;
+    }
+
+    let tb_mon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if tb_mon.is_invalid() || fg_mon != tb_mon {
+        return false;
+    }
+
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(tb_mon, &mut mi).as_bool() {
+        return false;
+    }
+
+    let mut win_rc = RECT::default();
+    let got_dwm = DwmGetWindowAttribute(
+        fg,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut win_rc as *mut _ as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !got_dwm && GetWindowRect(fg, &mut win_rc).is_err() {
+        return false;
+    }
+
+    let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let zoomed = IsZoomed(fg).as_bool();
+
+    if is_rect_fullscreen_on_monitor(win_rc, mi.rcMonitor, mi.rcWork, has_caption, zoomed) {
+        return true;
+    }
+
+    // Fallback: some borderless games have slightly wider GetWindowRect than DWM extended bounds,
+    // or report exclusive/borderless D3D fullscreen via SHQueryUserNotificationState.
+    let mut raw_rc = RECT::default();
+    if got_dwm && GetWindowRect(fg, &mut raw_rc).is_ok() {
+        if !has_caption
+            && is_rect_fullscreen_on_monitor(raw_rc, mi.rcMonitor, mi.rcWork, false, zoomed)
+        {
+            return true;
+        }
+    }
+    if let Ok(qstate) = SHQueryUserNotificationState() {
+        if qstate == QUNS_RUNNING_D3D_FULL_SCREEN
+            || qstate == QUNS_PRESENTATION_MODE
+            || qstate == QUNS_BUSY
+        {
+            let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
+            let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
+            let ww = win_rc.right - win_rc.left;
+            let wh = win_rc.bottom - win_rc.top;
+            if ww >= (mw * 95) / 100 && wh >= (mh * 95) / 100 && !has_caption {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
+    if !state.settings.taskbar_enabled {
+        state.hidden_for_fullscreen = false;
+        return;
+    }
+    let fs = is_fullscreen_app_on_taskbar_monitor(hwnd, state);
+    if fs {
+        if !state.hidden_for_fullscreen || IsWindowVisible(hwnd).as_bool() {
+            state.hidden_for_fullscreen = true;
+            hide_all_flyouts(state);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else if state.hidden_for_fullscreen {
+        state.hidden_for_fullscreen = false;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(hwnd, None, false);
+    }
 }
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
@@ -3715,8 +3901,13 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     if state.flashing_pids.remove(&pid) {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                    sync_fullscreen_visibility(hwnd, state);
                 }
+            } else if ev == HSHELL_WINDOWACTIVATED || ev == HSHELL_RUDEAPP_ACT {
+                sync_fullscreen_visibility(hwnd, state);
             }
+        } else if ev == HSHELL_WINDOWACTIVATED || ev == HSHELL_RUDEAPP_ACT {
+            sync_fullscreen_visibility(hwnd, state);
         }
         return LRESULT(0);
     }
@@ -3821,15 +4012,19 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     || (cur_rc.top - exp_y).abs() > 2
                     || ((cur_rc.right - cur_rc.left) - exp_w).abs() > 2
                     || ((cur_rc.bottom - cur_rc.top) - exp_h).abs() > 2);
-            let hidden_unexpectedly =
-                state.settings.taskbar_enabled && !IsWindowVisible(hwnd).as_bool();
+            sync_fullscreen_visibility(hwnd, state);
+            let hidden_unexpectedly = state.settings.taskbar_enabled
+                && !state.hidden_for_fullscreen
+                && !IsWindowVisible(hwnd).as_bool();
             let dpi_changed = (eff_dpi - state.dpi).abs() > 1.0;
 
             if (cur_sw, cur_sh) != state.last_screen || dpi_changed || rect_mismatch || hidden_unexpectedly {
                 reposition_taskbar_to_display(hwnd, state);
             }
-            refresh_windows(state);
-            let _ = InvalidateRect(hwnd, None, false);
+            if !state.hidden_for_fullscreen {
+                refresh_windows(state);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_APP_WEATHER => {
@@ -4928,5 +5123,33 @@ mod tests {
         assert_eq!(parse_overlay_description_badge("Unread messages"), (0, true));
         assert!(is_messenger_exe_name("bdisk.exe"));
         assert!(is_messenger_exe_name("bitrix24.exe"));
+    }
+
+    #[test]
+    fn borderless_fullscreen_detection_handles_games_and_ignores_maximized_windows() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1384 };
+
+        // Borderless fullscreen game (e.g. Halo Campaign / DX12 / YouTube F11)
+        assert!(is_rect_fullscreen_on_monitor(mon, mon, work, false, false));
+        // Borderless game even if engine sets WS_CAPTION or 1px inset
+        assert!(is_rect_fullscreen_on_monitor(
+            RECT { left: 1, top: 0, right: 2559, bottom: 1440 },
+            mon,
+            work,
+            true,
+            false
+        ));
+
+        // Normal maximized window respects work area -> must NOT hide taskbar
+        assert!(!is_rect_fullscreen_on_monitor(work, mon, work, true, true));
+
+        // Maximized captioned window when work area wasn't reduced -> must NOT hide taskbar
+        assert!(!is_rect_fullscreen_on_monitor(mon, mon, mon, true, true));
+
+        // Desktop classes excluded, while UWP/Xbox ApplicationFrameWindow is NOT excluded
+        assert!(is_desktop_or_shell_fullscreen_excluded("Progman"));
+        assert!(is_desktop_or_shell_fullscreen_excluded("WorkerW"));
+        assert!(!is_desktop_or_shell_fullscreen_excluded("ApplicationFrameWindow"));
     }
 }
