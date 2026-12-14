@@ -27,7 +27,7 @@ use crate::settings::{
 use crate::sys_controls::is_process_elevated;
 
 const SW_LOG_W: i32 = 716;
-const SW_LOG_H: i32 = 576;
+const SW_LOG_H: i32 = 628;
 const NAV_W: f32 = 178.0;
 const HDR_H: f32 = 52.0;
 
@@ -59,6 +59,9 @@ enum SwAction {
     ToggleDeskDrives,
     ToggleDeskLocked,
     ResetDeskPositions,
+    SaveDesktopIcons,
+    RestoreDesktopIcons,
+    ToggleAutoRestoreDesktopIcons,
     ApplyFanProfile(FanProfile),
     OpenFanControlUi,
     InstallDataServerPlugin,
@@ -774,21 +777,63 @@ impl SettingsWinState {
                 self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w3 * 2.0 + 12.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, self.settings.widget_weather, false, SwAction::ToggleWidgetWeather);
             }
 
-            // 2: Рабочий стол (Виджеты)
+            // 2: Рабочий стол (Значки и Виджеты)
             2 => {
-                self.draw_str(&target, "Стеклянные виджеты на рабочем столе", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, "Расположение значков рабочего стола", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
+                cy += 22.0;
+                let layout_info = crate::desktop_icons::saved_layout_summary();
+                let has_saved = layout_info.starts_with("Сохранено:");
+                self.draw_str(
+                    &target,
+                    &layout_info,
+                    &sub_fmt,
+                    D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 18.0 },
+                    if has_saved { &b_success } else { &b_muted },
+                );
                 cy += 24.0;
-                self.draw_str(&target, "Лежат поверх обоев под окнами приложений · перетаскиваются мышкой", &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 20.0 }, &b_muted);
+
+                let hw = (cw - 8.0) * 0.5;
+                self.draw_pill_btn(
+                    &target,
+                    D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 },
+                    "💾 Сохранить значки",
+                    true,
+                    false,
+                    SwAction::SaveDesktopIcons,
+                );
+                self.draw_pill_btn(
+                    &target,
+                    D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 },
+                    "↺ Восстановить значки",
+                    has_saved,
+                    false,
+                    SwAction::RestoreDesktopIcons,
+                );
+                cy += 42.0;
+
+                self.draw_toggle_row(
+                    &target,
+                    cx,
+                    cy,
+                    cw,
+                    "Авто-восстановление значков (старт / RDP)",
+                    "Возвращает значки на места при загрузке и возврате к разрешению монитора",
+                    self.settings.auto_restore_desktop_icons,
+                    SwAction::ToggleAutoRestoreDesktopIcons,
+                );
+                cy += 62.0;
+
+                self.draw_str(&target, "Стеклянные виджеты на рабочем столе", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 28.0;
 
                 self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Часы, дата и аптайм»", "Крупные часы, текущая дата и время работы ПК", self.settings.desk_widget_clock, SwAction::ToggleDeskClock);
-                cy += 60.0;
+                cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Монитор железа»", "CPU %, GPU °C/%, ОЗУ, обороты вентиляторов и профиль Fan Control", self.settings.desk_widget_hw, SwAction::ToggleDeskHw);
-                cy += 60.0;
+                cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Диски» (C:, D:…)", "Свободное место на накопителях — клик открывает диск в Explorer", self.settings.desk_widget_drives, SwAction::ToggleDeskDrives);
-                cy += 60.0;
+                cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, "Закрепить позиции виджетов", "Блокирует перетаскивание, чтобы случайно не сдвинуть карточки", self.settings.desk_widgets_locked, SwAction::ToggleDeskLocked);
-                cy += 66.0;
+                cy += 60.0;
 
                 self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + 240.0, bottom: cy + 34.0 }, "Сбросить позиции виджетов", false, false, SwAction::ResetDeskPositions);
             }
@@ -1218,6 +1263,16 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         st.settings.desk_clock_pos = (24, 24);
                         st.settings.desk_hw_pos = (24, 168);
                         st.settings.desk_drives_pos = (24, 376);
+                        changed = true;
+                    }
+                    SwAction::SaveDesktopIcons => {
+                        crate::window::trigger_save_desktop_icons(st.main_hwnd);
+                    }
+                    SwAction::RestoreDesktopIcons => {
+                        crate::window::trigger_restore_desktop_icons(st.main_hwnd);
+                    }
+                    SwAction::ToggleAutoRestoreDesktopIcons => {
+                        st.settings.auto_restore_desktop_icons = !st.settings.auto_restore_desktop_icons;
                         changed = true;
                     }
                     SwAction::ApplyFanProfile(prof) => {

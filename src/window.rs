@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
 use crate::listing::{
-    default_favorites, format_date, format_size, load_quick_preview, scan_drives, DirListing,
-    DriveInfo, FavoriteItem, SortColumn,
+    default_favorites, format_date, format_size, load_quick_preview, scan_drives,
+    scan_drives_fast, DirListing, DriveInfo, FavoriteItem, SortColumn,
 };
 use crate::ops::*;
 use crate::punto::{
@@ -256,6 +256,7 @@ struct AppState {
     update_checking: bool,
     update_label: String,
     pending_release: Option<ReleaseInfo>,
+    desktop_restore_retries: u8,
     width: u32,
     height: u32,
     dpi: f32,
@@ -265,6 +266,7 @@ const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
 const TIMER_DIR_RELOAD: usize = 79;
 const TIMER_HOTKEY_WATCHDOG: usize = 80;
+const TIMER_DESKTOP_ICONS_RESTORE: usize = 81;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
@@ -412,6 +414,8 @@ unsafe fn ensure_all_hotkeys(
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
+const WM_APP_DRIVES_READY: u32 = WM_APP + 13;
+const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -1145,7 +1149,7 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         settings: settings.clone(),
         hotkeys: HotkeyRegState::default(),
         favorites: default_favorites(),
-        drives: scan_drives(),
+        drives: scan_drives_fast(),
         tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
         active_tab: 0,
         search_query: String::new(),
@@ -1170,6 +1174,7 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         update_checking: false,
         update_label: format!("Проверить обновления на GitHub (v{})", CURRENT_VERSION),
         pending_release: None,
+        desktop_restore_retries: 0,
         width: 1180,
         height: 720,
         dpi: 96.0,
@@ -1208,6 +1213,11 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        // Refresh full drive capacities (including network SMB volumes) asynchronously off the UI thread!
+        spawn_async_drives_refresh(hwnd);
+        if shell_mode || st.settings.hide_windows_taskbar {
+            crate::sys_controls::ensure_windows_desktop_host_async(st.settings.hide_windows_taskbar);
+        }
         start_telemetry_poller(&st.settings);
         crate::sys_controls::start_explorer_watchdog(
             st.settings.explorer_watchdog,
@@ -1225,6 +1235,9 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         install_punto_hook();
         // Fast 750ms first-tick watchdog reclaims any hotkeys freed by an exiting previous version!
         let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 750, None);
+        if st.settings.auto_restore_desktop_icons {
+            let _ = SetTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE, 2800, None);
+        }
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
@@ -1243,6 +1256,86 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn schedule_auto_restore_desktop_icons(main_hwnd: HWND, delay_ms: u32) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            (*ptr).desktop_restore_retries = 0;
+        }
+        let _ = SetTimer(main_hwnd, TIMER_DESKTOP_ICONS_RESTORE, delay_ms.max(400), None);
+    }
+}
+
+pub fn trigger_save_desktop_icons(main_hwnd: HWND) {
+    let raw = main_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let outcome = match crate::desktop_icons::save_desktop_icon_layout() {
+            Ok((cnt, res)) => (
+                true,
+                format!("Сохранено расположение {} значков ({})", cnt, res),
+            ),
+            Err(e) => (false, e),
+        };
+        if raw != 0 {
+            let boxed = Box::into_raw(Box::new(outcome));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut c_void),
+                    WM_APP_DESKTOP_ICONS_OP,
+                    WPARAM(1),
+                    LPARAM(boxed as isize),
+                );
+            }
+        }
+    });
+}
+
+pub fn trigger_restore_desktop_icons(main_hwnd: HWND) {
+    let raw = main_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let outcome = match crate::desktop_icons::restore_desktop_icon_layout() {
+            Ok((cnt, res)) => (
+                true,
+                format!("Восстановлено значков рабочего стола: {} ({})", cnt, res),
+            ),
+            Err(e) => (false, e),
+        };
+        if raw != 0 {
+            let boxed = Box::into_raw(Box::new(outcome));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut c_void),
+                    WM_APP_DESKTOP_ICONS_OP,
+                    WPARAM(2),
+                    LPARAM(boxed as isize),
+                );
+            }
+        }
+    });
+}
+
+fn spawn_async_drives_refresh(main_hwnd: HWND) {
+    let raw = main_hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let drives = scan_drives();
+        let boxed = Box::into_raw(Box::new(drives));
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut c_void),
+                WM_APP_DRIVES_READY,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            );
+        }
+    });
 }
 
 pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
@@ -1645,6 +1738,45 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     ensure_punto_hook_alive();
                 }
+            } else if wparam.0 == TIMER_DESKTOP_ICONS_RESTORE {
+                let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
+                if state.settings.auto_restore_desktop_icons {
+                    if crate::desktop_icons::desktop_listview_icon_count() == 0
+                        && state.desktop_restore_retries < 3
+                    {
+                        state.desktop_restore_retries += 1;
+                        let _ = SetTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE, 3200, None);
+                    } else {
+                        state.desktop_restore_retries = 0;
+                        std::thread::spawn(|| {
+                            let _ = crate::desktop_icons::auto_restore_for_current_resolution();
+                        });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_DRIVES_READY => {
+            if lparam.0 != 0 {
+                let drives = *Box::from_raw(lparam.0 as *mut Vec<DriveInfo>);
+                state.drives = drives;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DESKTOP_ICONS_OP => {
+            if lparam.0 != 0 {
+                let (_ok, msg_text) = *Box::from_raw(lparam.0 as *mut (bool, String));
+                state.show_toast(hwnd, msg_text.clone());
+                crate::tray_host::notify_shell_toast_app(
+                    "Rust Shell",
+                    "Значки рабочего стола",
+                    &msg_text,
+                );
+                if !state.settings_hwnd.0.is_null() {
+                    let _ = InvalidateRect(state.settings_hwnd, None, false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }

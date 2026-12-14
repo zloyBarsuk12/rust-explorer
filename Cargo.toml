@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -54,6 +54,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

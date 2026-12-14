@@ -21,7 +21,7 @@ use crate::window::{
     navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
     toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
     toggle_taskbar_style_from_taskbar, trigger_relaunch_admin_from_taskbar,
-    trigger_rollback_from_taskbar,
+    trigger_restore_desktop_icons, trigger_rollback_from_taskbar, trigger_save_desktop_icons,
 };
 
 #[derive(Clone)]
@@ -37,6 +37,8 @@ pub enum TmAction {
     LaunchExe(PathBuf),
     OpenTaskManager,
     ShowDesktop,
+    SaveDesktopIcons,
+    RestoreDesktopIcons,
     ToggleDockStyle,
     ToggleCompact,
     OpenSettings,
@@ -77,7 +79,7 @@ struct TaskMenuState {
     utf16_buf: Vec<u16>,
 }
 
-const TM_W: i32 = 248;
+const TM_W: i32 = 272;
 const TM_ROW_H: i32 = 30;
 
 pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
@@ -418,6 +420,14 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::ShowDesktop => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         toggle_show_desktop(st.tb_hwnd);
+                    }
+                    TmAction::SaveDesktopIcons => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        trigger_save_desktop_icons(st.main_hwnd);
+                    }
+                    TmAction::RestoreDesktopIcons => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        trigger_restore_desktop_icons(st.main_hwnd);
                     }
                     TmAction::ToggleDockStyle => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

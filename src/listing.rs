@@ -4,7 +4,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,7 +151,24 @@ impl DirListing {
     }
 }
 
+const DRIVE_REMOVABLE_U32: u32 = 2;
+const DRIVE_FIXED_U32: u32 = 3;
+const DRIVE_REMOTE_U32: u32 = 4;
+const DRIVE_CDROM_U32: u32 = 5;
+const DRIVE_RAMDISK_U32: u32 = 6;
+
+/// Instant (<1ms) startup drive enumeration that NEVER calls blocking `GetDiskFreeSpaceExW`
+/// on offline mapped SMB network shares (`DRIVE_REMOTE`), unspun optical drives (`DRIVE_CDROM`),
+/// or legacy floppy letters (`A:`/`B:`), preventing 30–60s Windows logon hangs!
+pub fn scan_drives_fast() -> Vec<DriveInfo> {
+    scan_drives_impl(false)
+}
+
 pub fn scan_drives() -> Vec<DriveInfo> {
+    scan_drives_impl(true)
+}
+
+fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u32 {
@@ -159,6 +176,23 @@ pub fn scan_drives() -> Vec<DriveInfo> {
             let letter = (b'A' + i as u8) as char;
             let root_str = format!("{}:\\", letter);
             let wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+            if dtype <= 1 {
+                continue;
+            }
+            let is_floppy = matches!(letter, 'A' | 'B') && dtype == DRIVE_REMOVABLE_U32;
+            let is_slow = dtype == DRIVE_REMOTE_U32 || dtype == DRIVE_CDROM_U32 || is_floppy;
+            if is_slow && !include_slow_volumes {
+                if dtype == DRIVE_REMOTE_U32 {
+                    out.push(DriveInfo {
+                        label: format!("{}:", letter),
+                        stats: "Сетевой диск".to_string(),
+                        path: PathBuf::from(root_str),
+                        used_ratio: 0.05,
+                    });
+                }
+                continue;
+            }
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
@@ -180,6 +214,20 @@ pub fn scan_drives() -> Vec<DriveInfo> {
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
                     path: PathBuf::from(root_str),
                     used_ratio: ratio,
+                });
+            } else if dtype == DRIVE_REMOTE_U32
+                || dtype == DRIVE_FIXED_U32
+                || dtype == DRIVE_RAMDISK_U32
+            {
+                out.push(DriveInfo {
+                    label: format!("{}:", letter),
+                    stats: if dtype == DRIVE_REMOTE_U32 {
+                        "Сеть (нет связи)".to_string()
+                    } else {
+                        "—".to_string()
+                    },
+                    path: PathBuf::from(root_str),
+                    used_ratio: 0.05,
                 });
             }
         }

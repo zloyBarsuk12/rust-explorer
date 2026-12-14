@@ -91,20 +91,39 @@ pub fn get_audio_peak_level() -> f32 {
     }
 }
 
-/// Returns `(volume_0_to_1, is_muted)`.
+static CACHED_MASTER_VOL_BITS: AtomicU32 = AtomicU32::new(0x3F00_0000); // 0.5f32
+static CACHED_MASTER_MUTED: AtomicBool = AtomicBool::new(false);
+static DESKTOP_HOST_BOOT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free, zero-COM master audio state `(volume_0_to_1, is_muted)` safe for UI-thread `WM_PAINT` / `WM_TIMER`.
+pub fn get_cached_master_audio() -> (f32, bool) {
+    (
+        f32::from_bits(CACHED_MASTER_VOL_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+        CACHED_MASTER_MUTED.load(Ordering::Relaxed),
+    )
+}
+
+/// Returns `(volume_0_to_1, is_muted)` and refreshes the atomic UI cache.
 pub fn get_master_audio() -> (f32, bool) {
-    unsafe {
+    let res = unsafe {
         with_audio_endpoint(|v| {
             let level = v.GetMasterVolumeLevelScalar()?;
             let muted = v.GetMute()?.as_bool();
             Ok((level.clamp(0.0, 1.0), muted))
         })
-        .unwrap_or((0.5, false))
-    }
+        .unwrap_or_else(|| get_cached_master_audio())
+    };
+    CACHED_MASTER_VOL_BITS.store(res.0.to_bits(), Ordering::Relaxed);
+    CACHED_MASTER_MUTED.store(res.1, Ordering::Relaxed);
+    res
 }
 
 pub fn set_master_volume(level: f32) {
     let clamped = level.clamp(0.0, 1.0);
+    CACHED_MASTER_VOL_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if clamped > 0.01 {
+        CACHED_MASTER_MUTED.store(false, Ordering::Relaxed);
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
@@ -123,16 +142,17 @@ pub fn set_master_volume(level: f32) {
 }
 
 pub fn adjust_master_volume(delta: f32) -> (f32, bool) {
-    let (cur, _) = get_master_audio();
+    let (cur, _) = get_cached_master_audio();
     let next = (cur + delta).clamp(0.0, 1.0);
     set_master_volume(next);
-    get_master_audio()
+    get_cached_master_audio()
 }
 
 pub fn toggle_master_mute() -> bool {
     unsafe {
         let (_, cur_muted) = get_master_audio();
         let next = !cur_muted;
+        CACHED_MASTER_MUTED.store(next, Ordering::Relaxed);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             for role in [eMultimedia, eConsole] {
@@ -1391,12 +1411,17 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
         return;
     }
     let raw_tb = tb_hwnd.0 as isize;
-    // Lightweight background audio peak sampler (0 COM calls on the UI thread!)
+    // Lightweight background audio peak & master volume sampler (0 COM calls on the UI thread!)
     std::thread::spawn(|| {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        let mut vol_tick = 0u32;
         loop {
+            if vol_tick % 4 == 0 {
+                let _ = get_master_audio();
+            }
+            vol_tick = vol_tick.wrapping_add(1);
             let playing = NOW_PLAYING
                 .lock()
                 .ok()
@@ -2377,6 +2402,12 @@ pub(crate) fn explorer_pid_has_visible_user_window(target_pid: u32) -> bool {
 }
 
 pub(crate) fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    if crate::desktop_icons::desktop_owner_pid() == Some(target_pid) {
+        return true;
+    }
     unsafe {
         if let Ok(progman) = FindWindowW(w!("Progman"), None) {
             if !progman.0.is_null() {
@@ -2389,6 +2420,58 @@ pub(crate) fn explorer_pid_owns_desktop(target_pid: u32) -> bool {
         }
     }
     false
+}
+
+/// Ensures Windows `explorer.exe` has initialized the Desktop (`Progman` / `SHELLDLL_DefView` +
+/// `SysListView32` for wallpaper & desktop icons) on a background thread without blocking UI.
+/// Suspends any premature `Shell_TrayWnd` while `explorer.exe` boots so `explorer.exe` never
+/// mistakes us for an already-running desktop shell!
+pub fn ensure_windows_desktop_host_async(hide_windows_bar: bool) {
+    if crate::desktop_icons::is_windows_desktop_alive() {
+        if hide_windows_bar {
+            hide_foreign_windows_taskbar();
+        }
+        return;
+    }
+    if DESKTOP_HOST_BOOT_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        crate::tray_host::set_explorer_desktop_booting(true);
+
+        // If Winlogon already started explorer.exe and it is mid-boot, give it up to 3s first
+        // before spawning a second process (which would open a CabinetWClass folder window).
+        if !find_explorer_pids().is_empty() {
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(200));
+                if crate::desktop_icons::is_windows_desktop_alive() {
+                    break;
+                }
+            }
+        }
+
+        if !crate::desktop_icons::is_windows_desktop_alive() {
+            let _ = std::process::Command::new("C:\\Windows\\explorer.exe").spawn();
+            for _ in 0..45 {
+                std::thread::sleep(Duration::from_millis(200));
+                if crate::desktop_icons::is_windows_desktop_alive() {
+                    break;
+                }
+            }
+        }
+
+        // Hide native Windows taskbar once desktop shell finishes appearing
+        for _ in 0..8 {
+            if hide_windows_bar || EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
+                hide_foreign_windows_taskbar();
+            }
+            std::thread::sleep(Duration::from_millis(180));
+        }
+
+        crate::tray_host::set_explorer_desktop_booting(false);
+        crate::tray_host::ensure_taskband_alive();
+        DESKTOP_HOST_BOOT_ACTIVE.store(false, Ordering::SeqCst);
+    });
 }
 
 pub(crate) fn hide_foreign_windows_taskbar() {
@@ -2438,6 +2521,7 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
         return;
     }
     std::thread::spawn(|| {
+        let watchdog_boot = Instant::now();
         let mut tracked: HashMap<u32, (u64, Instant, u32)> = HashMap::new();
         let mut last_recovery: Option<Instant> = None;
         let mut session_recoveries: u32 = 0;
@@ -2450,8 +2534,18 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
                 tracked.clear();
                 continue;
             }
+            // Self-heal missing Windows Desktop (e.g. if explorer.exe crashed externally)
+            if !crate::desktop_icons::is_windows_desktop_alive() {
+                ensure_windows_desktop_host_async(EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed));
+                tracked.clear();
+                continue;
+            }
             if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
                 hide_foreign_windows_taskbar();
+            }
+            // Never interrupt explorer.exe during the first 60s of startup / Windows logon!
+            if watchdog_boot.elapsed() < Duration::from_secs(60) {
+                continue;
             }
 
             let pids = find_explorer_pids();
@@ -2476,23 +2570,48 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
                             .unwrap_or(true);
                         if cooldown_ok && session_recoveries < 4 {
                             let owns_desktop = explorer_pid_owns_desktop(pid);
+                            let live_icons = if owns_desktop {
+                                crate::desktop_icons::capture_live_desktop_icons().ok()
+                            } else {
+                                None
+                            };
+                            if owns_desktop {
+                                // Release Shell_TrayWnd BEFORE respawning explorer.exe so it boots as Desktop host!
+                                crate::tray_host::set_explorer_desktop_booting(true);
+                            }
                             if terminate_pid_direct(pid) {
                                 tracked.remove(&pid);
                                 last_recovery = Some(now);
                                 session_recoveries += 1;
                                 EXPLORER_WATCHDOG_RESTARTS.fetch_add(1, Ordering::Relaxed);
                                 if owns_desktop {
-                                    // Preserve desktop wallpaper & shortcut icons with a fresh explorer.exe
                                     std::thread::sleep(Duration::from_millis(450));
                                     let _ = std::process::Command::new("C:\\Windows\\explorer.exe")
                                         .spawn();
+                                    for _ in 0..35 {
+                                        std::thread::sleep(Duration::from_millis(200));
+                                        if crate::desktop_icons::is_windows_desktop_alive() {
+                                            break;
+                                        }
+                                    }
                                     for _ in 0..8 {
-                                        std::thread::sleep(Duration::from_millis(350));
                                         if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
                                             hide_foreign_windows_taskbar();
                                         }
+                                        std::thread::sleep(Duration::from_millis(220));
+                                    }
+                                    crate::tray_host::set_explorer_desktop_booting(false);
+                                    crate::tray_host::ensure_taskband_alive();
+                                    // Restore icon layout once desktop SysListView32 populates
+                                    std::thread::sleep(Duration::from_millis(900));
+                                    if crate::desktop_icons::auto_restore_for_current_resolution().is_none() {
+                                        if let Some(ref snap) = live_icons {
+                                            let _ = crate::desktop_icons::apply_live_desktop_icons(snap, None);
+                                        }
                                     }
                                 }
+                            } else if owns_desktop {
+                                crate::tray_host::set_explorer_desktop_booting(false);
                             }
                         } else {
                             tracked.insert(pid, (cpu_now, now, 0));

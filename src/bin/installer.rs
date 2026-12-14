@@ -184,21 +184,40 @@ fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates:
         }
     }
 
-    // Replace Windows Explorer Shell if selected
-    if replace_explorer {
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegCreateKeyW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
-                &mut hkey,
-            )
-            .is_ok()
-            {
-                let shell_cmd = format!("\"{}\" --shell-mode", dest_exe.to_string_lossy());
-                reg_set_sz(hkey, "Shell", &shell_cmd);
-                let _ = RegCloseKey(hkey);
+    // Clean up any legacy Winlogon\Shell override so Windows ALWAYS boots explorer.exe desktop icons & wallpaper natively!
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, w!("Shell"));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    // Register companion Rust Shell autostart via HKCU\...\CurrentVersion\Run (never hijacking Winlogon\Shell)
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            if replace_explorer {
+                let run_cmd = format!("\"{}\" --shell-mode --background", dest_exe.to_string_lossy());
+                reg_set_sz(hkey, "RustExplorerShell", &run_cmd);
+            } else {
+                let _ = RegDeleteValueW(hkey, w!("RustExplorerShell"));
             }
+            let _ = RegCloseKey(hkey);
         }
     }
 
@@ -231,6 +250,19 @@ fn perform_uninstall_and_rollback() {
         {
             let _ = RegDeleteValueW(hkey, w!("Shell"));
             let _ = RegCloseKey(hkey);
+        }
+        let mut run_key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_SET_VALUE,
+            &mut run_key,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(run_key, w!("RustExplorerShell"));
+            let _ = RegCloseKey(run_key);
         }
         let _ = RegDeleteTreeW(
             HKEY_CURRENT_USER,

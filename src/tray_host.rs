@@ -25,10 +25,7 @@ use windows::Win32::UI::Controls::{TBSTATE_HIDDEN, TB_BUTTONCOUNT, TB_GETBUTTON}
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::sys_controls::{
-    explorer_pid_has_visible_user_window, explorer_pid_owns_desktop, extract_hires_exe_hicon,
-    find_explorer_pids, get_process_exe_path, hide_foreign_windows_taskbar, terminate_pid_direct,
-};
+use crate::sys_controls::{extract_hires_exe_hicon, get_process_exe_path};
 
 pub const WM_APP_TRAY_REFRESH: u32 = WM_APP + 21;
 pub const WM_APP_TRAY_TOAST: u32 = WM_APP + 22;
@@ -149,12 +146,27 @@ static OVERLAY_DESCS_BY_PID: Mutex<Option<HashMap<u32, String>>> = Mutex::new(No
 static OVERLAY_DESCS_BY_EXE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static HOST_NATIVE_TRAY_WHEN_HIDDEN: AtomicBool = AtomicBool::new(true);
-static STALE_TASKBAND_REBIND_STARTED: AtomicBool = AtomicBool::new(false);
+static EXPLORER_DESKTOP_BOOTING: AtomicBool = AtomicBool::new(false);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
 static SAVED_TASKBAND_PROP: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TB_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTIFY_TP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Temporarily suspends our `Shell_TrayWnd` host while `C:\Windows\explorer.exe` is initializing
+/// `Progman` / `SHELLDLL_DefView` so `explorer.exe` always boots in full Desktop Shell mode
+/// (rendering desktop wallpaper & icons) instead of opening a File Explorer folder window.
+pub fn set_explorer_desktop_booting(booting: bool) {
+    EXPLORER_DESKTOP_BOOTING.store(booting, Ordering::SeqCst);
+    if booting {
+        let raw = TRAY_HOST_HWND.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(raw as *mut c_void));
+            }
+        }
+    }
+}
 
 pub fn set_tray_host_hide_windows_bar(hide_windows_bar: bool) {
     HOST_NATIVE_TRAY_WHEN_HIDDEN.store(hide_windows_bar, Ordering::Relaxed);
@@ -316,11 +328,15 @@ pub fn notify_taskbar_button_created(hwnd: HWND) {
 }
 
 pub fn notify_shell_toast(title: &str, body: &str) {
+    notify_shell_toast_app("Rust Shot", title, body);
+}
+
+pub fn notify_shell_toast_app(app_name: &str, title: &str, body: &str) {
     if let Ok(mut g) = PENDING_TOAST.lock() {
         *g = Some(TrayToast {
             owner_hwnd: 0,
             pid: std::process::id(),
-            app_name: "Rust Shot".to_string(),
+            app_name: app_name.to_string(),
             title: title.to_string(),
             body: body.to_string(),
         });
@@ -814,6 +830,18 @@ fn try_create_native_tray_host() {
     if TRAY_HOST_HWND.load(Ordering::Relaxed) != 0 {
         return;
     }
+    if EXPLORER_DESKTOP_BOOTING.load(Ordering::Relaxed) {
+        return;
+    }
+    // CRITICAL: Never claim `Shell_TrayWnd` before `explorer.exe` has initialized the Windows
+    // Desktop (`Progman` / `SHELLDLL_DefView` + `SysListView32`), otherwise `explorer.exe` sees
+    // `Shell_TrayWnd` already taken and refuses to create desktop icons & wallpaper!
+    if !crate::desktop_icons::is_windows_desktop_alive() {
+        crate::sys_controls::ensure_windows_desktop_host_async(
+            HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed),
+        );
+        return;
+    }
 
     unsafe {
         // Host our own topmost Shell_TrayWnd whenever explorer.exe's taskbar is absent OR hidden
@@ -908,10 +936,6 @@ fn try_create_native_tray_host() {
 
             // Notify user apps (strictly skipping explorer.exe!) immediately and once more after 1.2s
             notify_user_apps_taskbar_ready();
-            if had_preexisting_foreign_tray && HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed)
-            {
-                schedule_stale_explorer_taskband_rebind();
-            }
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 if TRAY_HOST_HWND.load(Ordering::Relaxed) != 0 {
@@ -920,71 +944,6 @@ fn try_create_native_tray_host() {
             });
         }
     }
-}
-
-/// When `rust-explorer` starts or updates while a hidden `explorer.exe` was already running,
-/// already-open apps like `Bitrix24.exe` hold an `ITaskbarList3` COM cache pointing to the old
-/// `explorer.exe`'s `MSTaskSwWClass` (Windows 11 `explorerframe.dll` only re-reads `TaskbandHWND`
-/// once `IsWindow(old_MSTaskSwWClass)` becomes `FALSE`).
-/// This one-time helper waits until `explorer.exe` has zero open user folder/copy/dialog windows,
-/// cleanly recycles the idle background `explorer.exe` (preserving desktop icons/wallpaper), and
-/// triggers `Bitrix24.exe` / `Telegram.exe` / `Discord.exe` to immediately rebind their numeric
-/// `SetOverlayIcon` badges to our topmost `TRAY_HOST_HWND`!
-fn schedule_stale_explorer_taskband_rebind() {
-    if STALE_TASKBAND_REBIND_STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        for attempt in 0..10 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            if !HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed)
-                || TRAY_HOST_HWND.load(Ordering::Relaxed) == 0
-            {
-                return;
-            }
-            let exp_pids = find_explorer_pids();
-            if exp_pids.is_empty() {
-                notify_user_apps_taskbar_ready();
-                return;
-            }
-            if exp_pids
-                .iter()
-                .any(|&pid| explorer_pid_has_visible_user_window(pid))
-            {
-                // User currently has a Windows File Explorer folder / copy dialog open — wait cleanly
-                continue;
-            }
-            let owns_desktop = exp_pids.iter().any(|&pid| explorer_pid_owns_desktop(pid));
-            let mut terminated_any = false;
-            for pid in exp_pids {
-                if terminate_pid_direct(pid) {
-                    terminated_any = true;
-                }
-            }
-            if terminated_any {
-                std::thread::sleep(std::time::Duration::from_millis(160));
-                ensure_taskband_alive();
-                notify_user_apps_taskbar_ready();
-                if owns_desktop {
-                    std::thread::sleep(std::time::Duration::from_millis(380));
-                    let _ = std::process::Command::new("C:\\Windows\\explorer.exe").spawn();
-                    for _ in 0..10 {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        if HOST_NATIVE_TRAY_WHEN_HIDDEN.load(Ordering::Relaxed) {
-                            hide_foreign_windows_taskbar();
-                        }
-                        ensure_taskband_alive();
-                    }
-                }
-                notify_user_apps_taskbar_ready();
-            }
-            return;
-        }
-    });
 }
 
 fn broadcast_taskbar_created_now() {

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod desktop_icons;
 mod fan_control;
 mod icons;
 mod listing;
@@ -140,6 +141,10 @@ fn main() {
         }
     }
 
+    let migrated_legacy = taskbar::migrate_legacy_winlogon_shell();
+    if migrated_legacy {
+        shell_mode = true;
+    }
     let explicit_silent = start_hidden || shell_mode;
     if !shell_mode && taskbar::is_rust_shell_registered() {
         shell_mode = true;

@@ -14,17 +14,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE,
-    REG_SZ,
+    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
-};
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -632,37 +629,42 @@ pub fn set_windows_taskbar_visible(visible: bool) {
     }
 }
 
-pub fn rollback_shell() {
-    crate::sys_controls::set_explorer_watchdog_enabled(false);
-    destroy_tray_host();
-    set_windows_taskbar_visible(true);
+fn read_hkcu_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut cb = (buf.len() * 2) as u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let ok = RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
         )
-        .is_ok()
-        {
-            let _ = RegDeleteValueW(hkey, w!("Shell"));
-            let _ = RegCloseKey(hkey);
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || cb < 2 {
+            return None;
         }
-        let tray_exists = FindWindowW(w!("Shell_TrayWnd"), None)
-            .map(|h| !h.0.is_null())
-            .unwrap_or(false);
-        if !tray_exists {
-            let _ = std::process::Command::new("explorer.exe").spawn();
-        }
+        let wlen = ((cb as usize) / 2).min(buf.len());
+        let end = buf[..wlen].iter().position(|&c| c == 0).unwrap_or(wlen);
+        Some(String::from_utf16_lossy(&buf[..end]))
     }
 }
 
-pub fn enable_shell_replacement() {
-    if let Ok(exe) = std::env::current_exe() {
-        let cmd_str = format!("\"{}\" --shell-mode", exe.to_string_lossy());
-        let wide: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+fn delete_legacy_winlogon_shell_if_ours() -> bool {
+    let is_ours = read_hkcu_sz(
+        w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+        w!("Shell"),
+    )
+    .map(|v| v.to_lowercase().contains("rust-explorer"))
+    .unwrap_or(false);
+    if is_ours {
         unsafe {
             let mut hkey = windows::Win32::System::Registry::HKEY::default();
             if RegOpenKeyExW(
@@ -674,51 +676,109 @@ pub fn enable_shell_replacement() {
             )
             .is_ok()
             {
+                let _ = RegDeleteValueW(hkey, w!("Shell"));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+    is_ours
+}
+
+/// Self-heals legacy `HKCU\...\Winlogon\Shell` overrides from older versions by migrating them
+/// to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\RustExplorerShell` so Windows ALWAYS
+/// boots `explorer.exe` natively (desktop wallpaper, icons, `ShellReadyEvent`, and Startup apps).
+pub fn migrate_legacy_winlogon_shell() -> bool {
+    if delete_legacy_winlogon_shell_if_ours() {
+        enable_shell_replacement();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn rollback_shell() {
+    crate::sys_controls::set_explorer_watchdog_enabled(false);
+    destroy_tray_host();
+    set_windows_taskbar_visible(true);
+    let _ = delete_legacy_winlogon_shell_if_ours();
+    unsafe {
+        let mut run_key = windows::Win32::System::Registry::HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            KEY_SET_VALUE,
+            &mut run_key,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(run_key, w!("RustExplorerShell"));
+            let _ = RegCloseKey(run_key);
+        }
+        let self_pid = std::process::id();
+        let mut has_foreign_tray = false;
+        let mut prev = HWND::default();
+        for _ in 0..8 {
+            let Ok(h) = FindWindowExW(HWND::default(), prev, w!("Shell_TrayWnd"), PCWSTR::null())
+            else {
+                break;
+            };
+            if h.0.is_null() {
+                break;
+            }
+            prev = h;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && pid != self_pid {
+                has_foreign_tray = true;
+                break;
+            }
+        }
+        if !has_foreign_tray || !crate::desktop_icons::is_windows_desktop_alive() {
+            let _ = std::process::Command::new("C:\\Windows\\explorer.exe").spawn();
+        }
+    }
+}
+
+pub fn enable_shell_replacement() {
+    let _ = delete_legacy_winlogon_shell_if_ours();
+    if let Ok(exe) = std::env::current_exe() {
+        let cmd_str = format!("\"{}\" --shell-mode --background", exe.to_string_lossy());
+        let wide: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = windows::Win32::System::Registry::HKEY::default();
+            if RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                &mut hkey,
+            )
+            .is_ok()
+            {
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let _ = RegSetValueExW(hkey, w!("Shell"), 0, REG_SZ, Some(bytes));
+                let _ = RegSetValueExW(hkey, w!("RustExplorerShell"), 0, REG_SZ, Some(bytes));
                 let _ = RegCloseKey(hkey);
             }
         }
     }
 }
 
-/// Returns `true` when `HKCU\...\Winlogon\Shell` is currently registered to `rust-explorer`.
+/// Returns `true` when Rust Shell autostart is registered in `HKCU\...\CurrentVersion\Run\RustExplorerShell`
+/// (or legacy `Winlogon\Shell`).
 pub fn is_rust_shell_registered() -> bool {
-    use windows::Win32::System::Registry::{RegQueryValueExW, KEY_READ, REG_VALUE_TYPE};
-    unsafe {
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return false;
+    if let Some(val) = read_hkcu_sz(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+        w!("RustExplorerShell"),
+    ) {
+        if val.to_lowercase().contains("rust-explorer") {
+            return true;
         }
-        let mut buf = [0u16; 512];
-        let mut cb = (buf.len() * 2) as u32;
-        let mut reg_type = REG_VALUE_TYPE::default();
-        let ok = RegQueryValueExW(
-            hkey,
-            w!("Shell"),
-            None,
-            Some(&mut reg_type),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut cb),
-        )
-        .is_ok();
-        let _ = RegCloseKey(hkey);
-        if !ok || cb < 2 {
-            return false;
-        }
-        let wlen = ((cb as usize) / 2).min(buf.len());
-        let end = buf[..wlen].iter().position(|&c| c == 0).unwrap_or(wlen);
-        let val = String::from_utf16_lossy(&buf[..end]).to_lowercase();
-        val.contains("rust-explorer")
     }
+    read_hkcu_sz(
+        w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"),
+        w!("Shell"),
+    )
+    .map(|v| v.to_lowercase().contains("rust-explorer"))
+    .unwrap_or(false)
 }
 
 const START_W: i32 = 548;
@@ -847,7 +907,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     apply_popup_backdrop(start_hwnd, settings, true);
 
     // 2. Control Center Flyout Window
-    let (vol, muted) = get_master_audio();
+    let (vol, muted) = get_cached_master_audio();
     let cc_state = Box::new(ControlCenterState {
         hwnd: HWND::default(),
         main_hwnd,
@@ -1415,7 +1475,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         state.lang_code = if lang_id == 0x0419 { "RU" } else { "EN" };
     }
 
-    let (vol, muted) = get_master_audio();
+    let (vol, muted) = get_cached_master_audio();
     state.vol_pct = (vol * 100.0).round() as u32;
     state.vol_muted = muted;
     if state.settings.widget_media {
@@ -3680,14 +3740,34 @@ fn is_desktop_or_shell_fullscreen_excluded(cls: &str) -> bool {
         cls,
         "Progman"
             | "WorkerW"
+            | "SHELLDLL_DefView"
+            | "SysListView32"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "NotifyIconOverflowWindow"
             | "TaskListThumbnailWnd"
+            | "XamlExplorerHostIslandWindow"
+            | "Xaml_WindowedPopupClass"
             | "DummyDWMListenerWindow"
             | "ForegroundStaging"
             | "EdgeUiInputTopWndClass"
             | "EdgeUiInputWndClass"
+    )
+}
+
+fn is_shell_system_host_exe(exe_low: &str) -> bool {
+    matches!(
+        exe_low,
+        "explorer.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "sihost.exe"
+            | "LockApp.exe"
+            | "lockapp.exe"
+            | "logonui.exe"
+            | "dwm.exe"
     )
 }
 
@@ -3762,6 +3842,24 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
         return false;
     }
 
+    // Ignore click-through OSD overlays (NVIDIA Share, Discord/Steam overlay) & non-app toolwindows
+    let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return false;
+    }
+
+    // Ignore Windows shell/input experience hosts (e.g. explorer.exe, TextInputHost.exe at boot)
+    if let Some(exe_low) = get_process_exe_path(fg_pid)
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+    {
+        if is_shell_system_host_exe(&exe_low) {
+            return false;
+        }
+    }
+
     let tb_mon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTOPRIMARY);
     let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
     if tb_mon.is_invalid() || fg_mon != tb_mon {
@@ -3796,28 +3894,14 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
         return true;
     }
 
-    // Fallback: some borderless games have slightly wider GetWindowRect than DWM extended bounds,
-    // or report exclusive/borderless D3D fullscreen via SHQueryUserNotificationState.
+    // Fallback: some borderless games have slightly wider GetWindowRect than DWM extended bounds.
+    // Avoid synchronous SHQueryUserNotificationState() on the UI thread (can block on shell IPC at boot).
     let mut raw_rc = RECT::default();
     if got_dwm && GetWindowRect(fg, &mut raw_rc).is_ok() {
         if !has_caption
             && is_rect_fullscreen_on_monitor(raw_rc, mi.rcMonitor, mi.rcWork, false, zoomed)
         {
             return true;
-        }
-    }
-    if let Ok(qstate) = SHQueryUserNotificationState() {
-        if qstate == QUNS_RUNNING_D3D_FULL_SCREEN
-            || qstate == QUNS_PRESENTATION_MODE
-            || qstate == QUNS_BUSY
-        {
-            let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(1);
-            let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1);
-            let ww = win_rc.right - win_rc.left;
-            let wh = win_rc.bottom - win_rc.top;
-            if ww >= (mw * 95) / 100 && wh >= (mh * 95) / 100 && !has_caption {
-                return true;
-            }
         }
     }
 
@@ -3960,6 +4044,9 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             reposition_taskbar_to_display(hwnd, state);
+            if msg == WM_DISPLAYCHANGE && state.settings.auto_restore_desktop_icons {
+                crate::window::schedule_auto_restore_desktop_icons(state.main_hwnd, 1800);
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -4406,6 +4493,16 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             label: "Свернуть все окна (Win+D)".to_string(),
                             danger: false,
                             action: TmAction::ShowDesktop,
+                        },
+                        TmItem {
+                            label: "💾 Сохранить значки рабочего стола".to_string(),
+                            danger: false,
+                            action: TmAction::SaveDesktopIcons,
+                        },
+                        TmItem {
+                            label: "↺ Восстановить значки рабочего стола".to_string(),
+                            danger: false,
+                            action: TmAction::RestoreDesktopIcons,
                         },
                         TmItem {
                             label: if state.settings.taskbar_style == TaskbarStyle::FullWidth {
