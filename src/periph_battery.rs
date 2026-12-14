@@ -3,9 +3,13 @@ use std::time::{Duration, Instant};
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_STRING,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
@@ -219,7 +223,9 @@ fn poll_all_devices(
         true,
     );
 
-    // 2. Ajazz AK832 Pro (2.4 GHz dongle 05AC:024F, FF60:0061, 33-byte report)
+    // 2. Ajazz AK832 Pro: prefer live Bluetooth battery (DEVPKEY_Bluetooth_Battery), fallback to 2.4G dongle
+    let bt_devices = query_bluetooth_batteries();
+    let bt_kbd = bt_devices.iter().find(|d| d.kind == PeriphKind::Keyboard);
     let ajazz_if = hid_list.iter().find(|d| {
         d.vid == 0x05AC
             && d.pid == 0x024F
@@ -228,16 +234,28 @@ fn poll_all_devices(
             && d.in_len == 33
             && d.out_len == 33
     });
-    let ajazz_live = ajazz_if.and_then(|d| query_ajazz_dongle(&d.path));
-    update_cache_and_push(
-        &mut devices,
-        cache,
-        PeriphKind::Keyboard,
-        "Ajazz AK832",
-        ajazz_if.is_some(),
-        ajazz_live,
-        false, // Hide if 2.4G dongle firmware does not report battery
-    );
+    if let Some(bt) = bt_kbd {
+        update_cache_and_push(
+            &mut devices,
+            cache,
+            PeriphKind::Keyboard,
+            "Ajazz AK832",
+            true,
+            Some((bt.percent, false)),
+            false,
+        );
+    } else {
+        let ajazz_live = ajazz_if.and_then(|d| query_ajazz_dongle(&d.path));
+        update_cache_and_push(
+            &mut devices,
+            cache,
+            PeriphKind::Keyboard,
+            "Ajazz AK832",
+            ajazz_if.is_some(),
+            ajazz_live,
+            false, // Hide if 2.4G dongle firmware does not report battery
+        );
+    }
 
     // 3. Flydigi Apex 5 (2.4 GHz dongle 37D7:2501, FFA0:0001, 32-byte report)
     let fly_if = hid_list.iter().find(|d| {
@@ -692,6 +710,167 @@ fn query_razer_blackshark(path_w: &[u16], domain: u8, seq_counter: &mut u8) -> O
     }
     let charging = razer_cmd(&h, domain, 0x2A, seq_counter).is_some_and(|v| v > 0);
     Some((pct, charging))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Standard Windows Bluetooth Battery (DEVPKEY_Bluetooth_Battery)
+// ---------------------------------------------------------------------------
+
+struct BtBatteryEntry {
+    kind: PeriphKind,
+    percent: u8,
+}
+
+const GUID_DEVCLASS_BLUETOOTH: GUID = GUID::from_u128(0xE0CBF06C_CD8B_4647_BB8A_263B43F0F974);
+
+const DEVPKEY_BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
+    pid: 2,
+};
+
+const DEVPKEY_DEVICE_FRIENDLY_NAME: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0xA45C254E_DF1C_4EFD_8020_67D146A850E0),
+    pid: 14,
+};
+
+const DEVPKEY_DEVICE_IS_CONNECTED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID::from_u128(0x83DA6326_97A6_4088_9453_A1923F573B29),
+    pid: 15,
+};
+
+fn classify_bt_name(name_low: &str) -> Option<PeriphKind> {
+    if name_low.contains("ak832")
+        || name_low.contains("ajazz")
+        || name_low.contains("keyboard")
+        || name_low.contains("kbd")
+    {
+        Some(PeriphKind::Keyboard)
+    } else if name_low.contains("mouse") || name_low.contains("superlight") {
+        Some(PeriphKind::Mouse)
+    } else if name_low.contains("gamepad")
+        || name_low.contains("controller")
+        || name_low.contains("apex")
+        || name_low.contains("xbox")
+        || name_low.contains("dualsense")
+    {
+        Some(PeriphKind::Gamepad)
+    } else if name_low.contains("blackshark")
+        || name_low.contains("headset")
+        || name_low.contains("headphone")
+        || name_low.contains("airpods")
+        || name_low.contains("buds")
+    {
+        Some(PeriphKind::Headset)
+    } else {
+        None
+    }
+}
+
+fn query_bluetooth_batteries() -> Vec<BtBatteryEntry> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(dev_info) = SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_BLUETOOTH),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT,
+        ) else {
+            return out;
+        };
+
+        let mut idx = 0u32;
+        loop {
+            let mut info = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(dev_info, idx, &mut info).is_err() {
+                break;
+            }
+            idx += 1;
+
+            // Read DEVPKEY_Bluetooth_Battery (1 byte, 0..=100)
+            let mut prop_type = DEVPROPTYPE::default();
+            let mut bat_buf = [0u8; 4];
+            let mut req = 0u32;
+            if SetupDiGetDevicePropertyW(
+                dev_info,
+                &info,
+                &DEVPKEY_BLUETOOTH_BATTERY,
+                &mut prop_type,
+                Some(&mut bat_buf),
+                Some(&mut req),
+                0,
+            )
+            .is_err()
+                || prop_type != DEVPROP_TYPE_BYTE
+                || req < 1
+            {
+                continue;
+            }
+            let pct = bat_buf[0];
+            if pct > 100 {
+                continue;
+            }
+
+            // Check DEVPKEY_Device_IsConnected if available (skip disconnected paired devices)
+            let mut conn_type = DEVPROPTYPE::default();
+            let mut conn_buf = [0u8; 4];
+            let mut conn_req = 0u32;
+            if SetupDiGetDevicePropertyW(
+                dev_info,
+                &info,
+                &DEVPKEY_DEVICE_IS_CONNECTED,
+                &mut conn_type,
+                Some(&mut conn_buf),
+                Some(&mut conn_req),
+                0,
+            )
+            .is_ok()
+                && conn_type == DEVPROP_TYPE_BOOLEAN
+                && conn_req >= 1
+                && conn_buf[0] == 0
+            {
+                continue;
+            }
+
+            // Read FriendlyName
+            let mut name_type = DEVPROPTYPE::default();
+            let mut name_buf = [0u8; 256];
+            let mut name_req = 0u32;
+            if SetupDiGetDevicePropertyW(
+                dev_info,
+                &info,
+                &DEVPKEY_DEVICE_FRIENDLY_NAME,
+                &mut name_type,
+                Some(&mut name_buf),
+                Some(&mut name_req),
+                0,
+            )
+            .is_err()
+                || name_type != DEVPROP_TYPE_STRING
+                || name_req < 2
+            {
+                continue;
+            }
+            let u16_len = (name_req as usize / 2).min(name_buf.len() / 2);
+            let mut wide = Vec::with_capacity(u16_len);
+            for chunk in name_buf[..u16_len * 2].chunks_exact(2) {
+                let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if v == 0 {
+                    break;
+                }
+                wide.push(v);
+            }
+            let name = String::from_utf16_lossy(&wide);
+            if let Some(kind) = classify_bt_name(&name.to_lowercase()) {
+                out.push(BtBatteryEntry { kind, percent: pct });
+            }
+        }
+
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+    }
+    out
 }
 
 #[cfg(test)]

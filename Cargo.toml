@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "0.6.6"
+version = "0.6.7"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -27,6 +27,7 @@ windows = { version = "0.58", features = [
     "Media_Control",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
