@@ -29,10 +29,12 @@ use crate::fan_control::{
     create_fan_popover, get_snapshot, toggle_fan_popover, update_fan_popover_settings,
 };
 use crate::icons::{
-    detect_bgra32_badge_vs_bases, draw_file_icon, draw_folder_icon, draw_gear_icon,
-    draw_search_icon, draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_overlay_to_d2d_bitmap,
+    detect_bgra32_badge_vs_bases, draw_file_icon, draw_folder_icon, draw_gamepad_icon,
+    draw_gear_icon, draw_headset_icon, draw_keyboard_icon, draw_mouse_icon, draw_search_icon,
+    draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_overlay_to_d2d_bitmap,
     hicon_to_d2d_bitmap, hicon_to_d2d_bitmap_sized, render_hicon_bgra32, IconBgra32,
 };
+use crate::periph_battery::{get_periph_snapshot, trigger_periph_refresh, PeriphKind};
 use crate::renderer::current_private_or_ws_mb;
 use crate::settings::{AppSettings, TaskbarStyle, ThemeId};
 use crate::sys_controls::*;
@@ -236,6 +238,7 @@ enum TaskAction {
     MediaKey(u8),
     ToggleMediaCard,
     RefreshWeather,
+    RefreshPeriphBattery,
     ToggleFanPopover,
     TrayIconClick(TrayIconEntry),
     ToggleTrayPopup,
@@ -2758,8 +2761,87 @@ impl TaskbarState {
         self.draw_str(&target, lang, &small_fmt, lang_r, &b_text);
         self.hits.push(TaskHit { left: lang_r.left, right: lang_r.right, action: TaskAction::SwitchLanguage });
 
-        // Widgets Area (left of RU/EN): Thermal/Fan Control, CPU% + Free RAM, Media Controls, Weather
+        // Widgets Area (left of RU/EN): Peripheral Batteries, Thermal/Fan Control, CPU% + Free RAM, Media Controls, Weather
         let mut rx = lang_r.left - 6.0;
+
+        if self.settings.widget_periph_battery {
+            let pb_snap = get_periph_snapshot();
+            if !pb_snap.devices.is_empty() {
+                let mut item_widths: Vec<(f32, String)> = Vec::with_capacity(pb_snap.devices.len());
+                let mut total_w = 10.0f32;
+                for (idx, dev) in pb_snap.devices.iter().enumerate() {
+                    let lbl = match dev.percent {
+                        Some(p) if dev.charging => format!("{}%⚡", p),
+                        Some(p) => format!("{}%", p),
+                        None => "—".to_string(),
+                    };
+                    let txt_w = (lbl.chars().count() as f32 * 6.4 + 4.0).max(16.0);
+                    let iw = 16.0 + txt_w;
+                    item_widths.push((iw, lbl));
+                    total_w += iw;
+                    if idx + 1 < pb_snap.devices.len() {
+                        total_w += 7.0;
+                    }
+                }
+                let pb_r = D2D_RECT_F {
+                    left: rx - total_w,
+                    top: 7.0,
+                    right: rx,
+                    bottom: h - 7.0,
+                };
+                if pb_r.left > x + 6.0 {
+                    let hit_i = self.hits.len();
+                    unsafe {
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: pb_r, radiusX: 8.0, radiusY: 8.0 },
+                            if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
+                        );
+                    }
+                    let mut ix = pb_r.left + 6.0;
+                    for (idx, (dev, (iw, lbl))) in pb_snap.devices.iter().zip(item_widths.iter()).enumerate() {
+                        let low = dev.percent.map(|p| p <= 15 && !dev.charging).unwrap_or(false);
+                        let brush = if low {
+                            &b_danger
+                        } else if dev.charging {
+                            &b_accent
+                        } else if dev.sleeping || dev.percent.is_none() {
+                            &b_muted
+                        } else {
+                            &b_text
+                        };
+                        let icx = ix + 7.0;
+                        match dev.kind {
+                            PeriphKind::Mouse => draw_mouse_icon(&target, icx, cy, brush),
+                            PeriphKind::Keyboard => draw_keyboard_icon(&target, icx, cy, brush),
+                            PeriphKind::Gamepad => draw_gamepad_icon(&target, icx, cy, brush),
+                            PeriphKind::Headset => draw_headset_icon(&target, icx, cy, brush),
+                        }
+                        self.draw_str(
+                            &target,
+                            lbl,
+                            &small_fmt,
+                            D2D_RECT_F {
+                                left: ix + 15.0,
+                                top: pb_r.top,
+                                right: ix + *iw,
+                                bottom: pb_r.bottom,
+                            },
+                            brush,
+                        );
+                        ix += *iw;
+                        if idx + 1 < pb_snap.devices.len() {
+                            ix += 7.0;
+                        }
+                    }
+                    self.hits.push(TaskHit {
+                        left: pb_r.left,
+                        right: pb_r.right,
+                        action: TaskAction::RefreshPeriphBattery,
+                    });
+                    rx = pb_r.left - 6.0;
+                }
+            }
+        }
 
         if self.settings.widget_thermal {
             let snap = get_snapshot();
@@ -4886,6 +4968,10 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     TaskAction::RefreshWeather => {
                         state.weather_str.clear();
                         trigger_weather_fetch(hwnd, &state.settings.weather_city);
+                    }
+                    TaskAction::RefreshPeriphBattery => {
+                        trigger_periph_refresh();
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                     TaskAction::ToggleFanPopover => {
                         let was_vis = IsWindowVisible(state.fp_hwnd).as_bool();

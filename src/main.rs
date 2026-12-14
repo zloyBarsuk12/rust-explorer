@@ -5,6 +5,7 @@ mod fan_control;
 mod icons;
 mod listing;
 mod ops;
+mod periph_battery;
 mod punto;
 mod renderer;
 mod settings;

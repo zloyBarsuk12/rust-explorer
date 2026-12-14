@@ -54,6 +54,7 @@ enum SwAction {
     ToggleWidgetCpuRam,
     ToggleWidgetMedia,
     ToggleWidgetWeather,
+    ToggleWidgetPeriphBattery,
     ToggleDeskClock,
     ToggleDeskHw,
     ToggleDeskDrives,
@@ -770,11 +771,12 @@ impl SettingsWinState {
                 self.draw_toggle_row(&target, cx, cy, cw, "Виджет температур и Fan Control на панели", "Показывает °C / RPM и открывает пульт охлаждения", self.settings.widget_thermal, SwAction::ToggleWidgetThermal);
                 cy += 60.0;
 
-                // Compact row of 3 additional taskbar widgets
-                let w3 = (cw - 12.0) / 3.0;
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + w3, bottom: cy + 34.0 }, if self.settings.widget_cpu_ram { "✓ CPU % + ОЗУ" } else { "CPU % + ОЗУ" }, self.settings.widget_cpu_ram, false, SwAction::ToggleWidgetCpuRam);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w3 + 6.0, top: cy, right: cx + w3 * 2.0 + 6.0, bottom: cy + 34.0 }, if self.settings.widget_media { "✓ Медиа « ▶ »" } else { "Медиа « ▶ »" }, self.settings.widget_media, false, SwAction::ToggleWidgetMedia);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w3 * 2.0 + 12.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, self.settings.widget_weather, false, SwAction::ToggleWidgetWeather);
+                // Compact row of 4 additional taskbar widgets
+                let w4 = (cw - 18.0) / 4.0;
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + w4, bottom: cy + 34.0 }, if self.settings.widget_cpu_ram { "✓ CPU + ОЗУ" } else { "CPU + ОЗУ" }, self.settings.widget_cpu_ram, false, SwAction::ToggleWidgetCpuRam);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 + 6.0, top: cy, right: cx + w4 * 2.0 + 6.0, bottom: cy + 34.0 }, if self.settings.widget_media { "✓ Медиа" } else { "Медиа" }, self.settings.widget_media, false, SwAction::ToggleWidgetMedia);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 2.0 + 12.0, top: cy, right: cx + w4 * 3.0 + 12.0, bottom: cy + 34.0 }, if self.settings.widget_weather { "✓ Погода" } else { "Погода" }, self.settings.widget_weather, false, SwAction::ToggleWidgetWeather);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 3.0 + 18.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_periph_battery { "✓ Батареи" } else { "Батареи" }, self.settings.widget_periph_battery, false, SwAction::ToggleWidgetPeriphBattery);
             }
 
             // 2: Рабочий стол (Значки и Виджеты)
@@ -1255,6 +1257,7 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SwAction::ToggleWidgetCpuRam => { st.settings.widget_cpu_ram = !st.settings.widget_cpu_ram; changed = true; }
                     SwAction::ToggleWidgetMedia => { st.settings.widget_media = !st.settings.widget_media; changed = true; }
                     SwAction::ToggleWidgetWeather => { st.settings.widget_weather = !st.settings.widget_weather; changed = true; }
+                    SwAction::ToggleWidgetPeriphBattery => { st.settings.widget_periph_battery = !st.settings.widget_periph_battery; changed = true; }
                     SwAction::ToggleDeskClock => { st.settings.desk_widget_clock = !st.settings.desk_widget_clock; changed = true; }
                     SwAction::ToggleDeskHw => { st.settings.desk_widget_hw = !st.settings.desk_widget_hw; changed = true; }
                     SwAction::ToggleDeskDrives => { st.settings.desk_widget_drives = !st.settings.desk_widget_drives; changed = true; }

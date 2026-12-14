@@ -548,6 +548,116 @@ pub fn draw_speaker_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush
     }
 }
 
+/// Compact 12×12 vector mouse icon for peripheral battery badge.
+pub fn draw_mouse_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        target.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx - 3.8, top: cy - 5.6, right: cx + 3.8, bottom: cy + 5.6 },
+                radiusX: 3.6,
+                radiusY: 3.6,
+            },
+            brush,
+            1.25,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F { x: cx, y: cy - 3.6 },
+            D2D_POINT_2F { x: cx, y: cy - 1.2 },
+            brush,
+            1.4,
+            None,
+        );
+    }
+}
+
+/// Compact 14×10 vector keyboard icon for peripheral battery badge.
+pub fn draw_keyboard_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        target.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx - 6.2, top: cy - 4.0, right: cx + 6.2, bottom: cy + 4.0 },
+                radiusX: 1.6,
+                radiusY: 1.6,
+            },
+            brush,
+            1.2,
+            None,
+        );
+        // Top key dots
+        for dx in [-3.4f32, -1.1, 1.2, 3.5] {
+            target.FillRectangle(
+                &D2D_RECT_F { left: cx + dx - 0.7, top: cy - 1.8, right: cx + dx + 0.7, bottom: cy - 0.4 },
+                brush,
+            );
+        }
+        // Spacebar line
+        target.DrawLine(
+            D2D_POINT_2F { x: cx - 3.0, y: cy + 1.8 },
+            D2D_POINT_2F { x: cx + 3.0, y: cy + 1.8 },
+            brush,
+            1.25,
+            None,
+        );
+    }
+}
+
+/// Compact 14×10 vector gamepad icon for peripheral battery badge.
+pub fn draw_gamepad_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        target.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx - 6.0, top: cy - 3.8, right: cx + 6.0, bottom: cy + 3.8 },
+                radiusX: 3.4,
+                radiusY: 3.4,
+            },
+            brush,
+            1.2,
+            None,
+        );
+        // D-pad on left
+        target.DrawLine(D2D_POINT_2F { x: cx - 4.1, y: cy }, D2D_POINT_2F { x: cx - 1.7, y: cy }, brush, 1.15, None);
+        target.DrawLine(D2D_POINT_2F { x: cx - 2.9, y: cy - 1.2 }, D2D_POINT_2F { x: cx - 2.9, y: cy + 1.2 }, brush, 1.15, None);
+        // ABXY dots on right
+        target.FillEllipse(
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 2.2, y: cy - 0.9 }, radiusX: 0.9, radiusY: 0.9 },
+            brush,
+        );
+        target.FillEllipse(
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 3.8, y: cy + 0.9 }, radiusX: 0.9, radiusY: 0.9 },
+            brush,
+        );
+    }
+}
+
+/// Compact 13×12 vector headset icon for peripheral battery badge.
+pub fn draw_headset_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        // Headband arch
+        target.DrawLine(D2D_POINT_2F { x: cx - 5.2, y: cy + 0.5 }, D2D_POINT_2F { x: cx - 4.5, y: cy - 3.6 }, brush, 1.3, None);
+        target.DrawLine(D2D_POINT_2F { x: cx - 4.5, y: cy - 3.6 }, D2D_POINT_2F { x: cx, y: cy - 5.2 }, brush, 1.3, None);
+        target.DrawLine(D2D_POINT_2F { x: cx, y: cy - 5.2 }, D2D_POINT_2F { x: cx + 4.5, y: cy - 3.6 }, brush, 1.3, None);
+        target.DrawLine(D2D_POINT_2F { x: cx + 4.5, y: cy - 3.6 }, D2D_POINT_2F { x: cx + 5.2, y: cy + 0.5 }, brush, 1.3, None);
+        // Left & right earcups
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx - 6.0, top: cy - 0.6, right: cx - 3.3, bottom: cy + 4.6 },
+                radiusX: 1.2,
+                radiusY: 1.2,
+            },
+            brush,
+        );
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: cx + 3.3, top: cy - 0.6, right: cx + 6.0, bottom: cy + 4.6 },
+                radiusX: 1.2,
+                radiusY: 1.2,
+            },
+            brush,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
