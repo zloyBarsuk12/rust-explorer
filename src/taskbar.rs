@@ -2768,19 +2768,31 @@ impl TaskbarState {
             let pb_snap = get_periph_snapshot();
             if !pb_snap.devices.is_empty() {
                 let mut item_widths: Vec<(f32, String)> = Vec::with_capacity(pb_snap.devices.len());
-                let mut total_w = 10.0f32;
+                let pad_x = 10.0f32;
+                let gap_x = 10.0f32;
+                let icon_w = 18.0f32;
+                let mut total_w = pad_x * 2.0;
                 for (idx, dev) in pb_snap.devices.iter().enumerate() {
                     let lbl = match dev.percent {
                         Some(p) if dev.charging => format!("{}%⚡", p),
                         Some(p) => format!("{}%", p),
                         None => "—".to_string(),
                     };
-                    let txt_w = (lbl.chars().count() as f32 * 6.4 + 4.0).max(16.0);
-                    let iw = 16.0 + txt_w;
+                    let txt_w: f32 = lbl
+                        .chars()
+                        .map(|ch| match ch {
+                            '⚡' => 13.5,
+                            '%' => 10.0,
+                            '—' => 11.0,
+                            _ => 7.8,
+                        })
+                        .sum::<f32>()
+                        + 6.0;
+                    let iw = icon_w + txt_w.max(18.0);
                     item_widths.push((iw, lbl));
                     total_w += iw;
                     if idx + 1 < pb_snap.devices.len() {
-                        total_w += 7.0;
+                        total_w += gap_x;
                     }
                 }
                 let pb_r = D2D_RECT_F {
@@ -2797,7 +2809,7 @@ impl TaskbarState {
                             if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
                         );
                     }
-                    let mut ix = pb_r.left + 6.0;
+                    let mut ix = pb_r.left + pad_x;
                     for (idx, (dev, (iw, lbl))) in pb_snap.devices.iter().zip(item_widths.iter()).enumerate() {
                         let low = dev.percent.map(|p| p <= 15 && !dev.charging).unwrap_or(false);
                         let brush = if low {
@@ -2809,7 +2821,7 @@ impl TaskbarState {
                         } else {
                             &b_text
                         };
-                        let icx = ix + 7.0;
+                        let icx = ix + 7.5;
                         match dev.kind {
                             PeriphKind::Mouse => draw_mouse_icon(&target, icx, cy, brush),
                             PeriphKind::Keyboard => draw_keyboard_icon(&target, icx, cy, brush),
@@ -2821,7 +2833,7 @@ impl TaskbarState {
                             lbl,
                             &small_fmt,
                             D2D_RECT_F {
-                                left: ix + 15.0,
+                                left: ix + icon_w,
                                 top: pb_r.top,
                                 right: ix + *iw,
                                 bottom: pb_r.bottom,
@@ -2830,7 +2842,7 @@ impl TaskbarState {
                         );
                         ix += *iw;
                         if idx + 1 < pb_snap.devices.len() {
-                            ix += 7.0;
+                            ix += gap_x;
                         }
                     }
                     self.hits.push(TaskHit {

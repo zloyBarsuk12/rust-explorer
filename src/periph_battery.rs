@@ -236,7 +236,7 @@ fn poll_all_devices(
         "Ajazz AK832",
         ajazz_if.is_some(),
         ajazz_live,
-        true,
+        false, // Hide if 2.4G dongle firmware does not report battery
     );
 
     // 3. Flydigi Apex 5 (2.4 GHz dongle 37D7:2501, FFA0:0001, 32-byte report)
