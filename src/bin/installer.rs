@@ -127,17 +127,28 @@ fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates:
         }
     }
 
-    // Write config_v2.ini defaults for auto-updates & shell replacement
+    // Write or sync config_v2.ini defaults so native Windows taskbar is hidden when Rust Taskbar is active
     if let Some(ad) = std::env::var_os("APPDATA") {
         let cfg_dir = PathBuf::from(ad).join("rust-explorer");
         let _ = std::fs::create_dir_all(&cfg_dir);
         let cfg_path = cfg_dir.join("config_v2.ini");
         if !cfg_path.exists() {
             let init_cfg = format!(
-                "theme=cosmic_glass\nbackdrop=acrylic\nview_mode=list\nshow_inspector=true\ntaskbar_style=full\ntaskbar_compact=true\ntaskbar_enabled=true\nhide_windows_taskbar={}\nauto_check_updates={}\n",
-                replace_explorer, auto_updates
+                "theme=cosmic_glass\nbackdrop=acrylic\nview_mode=list\nshow_inspector=true\ntaskbar_style=full\ntaskbar_compact=true\ntaskbar_enabled=true\nhide_native_taskbar=true\nsilent_shell_start=true\nauto_check_updates={}\n",
+                auto_updates
             );
             let _ = std::fs::write(&cfg_path, init_cfg);
+        } else if let Ok(existing) = std::fs::read_to_string(&cfg_path) {
+            let mut lines: Vec<String> = existing
+                .lines()
+                .filter(|l| {
+                    let k = l.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+                    k != "hide_windows_taskbar" && k != "hide_native_taskbar"
+                })
+                .map(|s| s.to_string())
+                .collect();
+            lines.push("hide_native_taskbar=true".to_string());
+            let _ = std::fs::write(&cfg_path, lines.join("\n") + "\n");
         }
     }
 

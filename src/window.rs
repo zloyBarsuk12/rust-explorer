@@ -1049,10 +1049,11 @@ impl AppState {
         self.settings.save();
         apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
         update_taskbar_settings(self.taskbar_hwnd, &self.settings);
-        set_windows_taskbar_visible(!self.settings.hide_windows_taskbar);
+        let hide_native = self.settings.taskbar_enabled && self.settings.hide_windows_taskbar;
+        set_windows_taskbar_visible(!hide_native);
         crate::sys_controls::set_explorer_watchdog_config(
             self.settings.explorer_watchdog,
-            self.settings.hide_windows_taskbar,
+            hide_native,
         );
         set_punto_auto_enabled(self.settings.punto_auto);
         unsafe {
@@ -1113,15 +1114,24 @@ impl AppState {
     }
 }
 
-pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
+pub fn run(
+    shell_mode: bool,
+    start_hidden: bool,
+    explicit_open_window: bool,
+    initial_dir: Option<PathBuf>,
+) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
     let mut settings = AppSettings::load();
     if shell_mode {
+        let dirty = !settings.taskbar_enabled || !settings.hide_windows_taskbar;
         settings.taskbar_enabled = true;
         settings.hide_windows_taskbar = true;
+        if dirty {
+            settings.save();
+        }
     }
     let instance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("RustExplorerV2WindowClass");
@@ -1140,9 +1150,11 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         RegisterClassExW(&wc);
     }
 
-    let start_dir = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\"));
+    let start_dir = initial_dir.unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\"))
+    });
 
     let mut state = Box::new(AppState {
         renderer: Renderer::new()?,
@@ -1182,16 +1194,26 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
     state.refresh_inspector();
     let state_ptr = Box::into_raw(state);
 
+    let (init_x, init_y, init_w, init_h) = unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1024);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
+        let ww = 1160.min(sw - 64);
+        let wh = 710.min(sh - 96);
+        let wx = ((sw - ww) / 2).max(24);
+        let wy = (((sh - 56) - wh) / 2).max(24);
+        (wx, wy, ww, wh)
+    };
+
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_name,
             w!("Rust Explorer"),
             WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_SYSMENU.0),
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1140,
-            700,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             None,
             None,
             instance,
@@ -1213,21 +1235,22 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        let hide_native = st.settings.taskbar_enabled && st.settings.hide_windows_taskbar;
         // Refresh full drive capacities (including network SMB volumes) asynchronously off the UI thread!
         spawn_async_drives_refresh(hwnd);
-        if shell_mode || st.settings.hide_windows_taskbar {
-            crate::sys_controls::ensure_windows_desktop_host_async(st.settings.hide_windows_taskbar);
+        if shell_mode || hide_native {
+            crate::sys_controls::ensure_windows_desktop_host_async(hide_native);
         }
         start_telemetry_poller(&st.settings);
         crate::sys_controls::start_explorer_watchdog(
             st.settings.explorer_watchdog,
-            st.settings.hide_windows_taskbar,
+            hide_native,
         );
         st.start_dir_watcher(start_dir);
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();
         st.desktop_widgets = create_desktop_widgets(hwnd, &st.settings);
-        if st.settings.hide_windows_taskbar {
+        if hide_native {
             set_windows_taskbar_visible(false);
         }
         set_punto_auto_enabled(st.settings.punto_auto);
@@ -1241,7 +1264,11 @@ pub fn run(shell_mode: bool, start_hidden: bool) -> Result<()> {
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
-        let hide_on_start = start_hidden || (shell_mode && st.settings.silent_shell_start);
+        // Start silently as taskbar/shell without popping the file-manager window unless explicitly requested!
+        let hide_on_start = !explicit_open_window
+            && (start_hidden
+                || shell_mode
+                || (st.settings.taskbar_enabled && st.settings.silent_shell_start));
         if !hide_on_start {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
@@ -1459,16 +1486,11 @@ pub fn trigger_rollback_from_taskbar(main_hwnd: HWND) {
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
             let st = &mut *ptr;
-            st.settings.hide_windows_taskbar = false;
-            st.settings.save();
+            // Restore Windows Explorer taskbar & remove autostart WITHOUT poisoning config_v2.ini's
+            // hide_native_taskbar=true, and exit cleanly so re-launching Rust Explorer never stacks 2 taskbars!
             rollback_shell();
-            if st.shell_mode {
-                st.force_exit = true;
-                let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            } else {
-                st.settings_open = false;
-                let _ = InvalidateRect(main_hwnd, None, false);
-            }
+            st.force_exit = true;
+            let _ = PostMessageW(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         } else {
             rollback_shell();
         }

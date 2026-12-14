@@ -117,6 +117,8 @@ fn main() {
 
     let mut shell_mode = false;
     let mut start_hidden = false;
+    let mut explicit_open_window = false;
+    let mut open_dir: Option<PathBuf> = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--rollback-shell" | "--rollback" => {
@@ -136,6 +138,20 @@ fn main() {
             }
             "--background" | "--silent" => {
                 start_hidden = true;
+            }
+            "--open" | "--window" | "--explorer" => {
+                explicit_open_window = true;
+            }
+            other if !other.starts_with("--") => {
+                let p = PathBuf::from(other);
+                if p.exists() {
+                    explicit_open_window = true;
+                    open_dir = Some(if p.is_dir() {
+                        p
+                    } else {
+                        p.parent().map(|pp| pp.to_path_buf()).unwrap_or(p)
+                    });
+                }
             }
             _ => {}
         }
@@ -197,7 +213,7 @@ fn main() {
         SINGLE_INSTANCE_MUTEX.store(hm.0 as isize, Ordering::SeqCst);
     }
 
-    if let Err(err) = window::run(shell_mode, start_hidden) {
+    if let Err(err) = window::run(shell_mode, start_hidden, explicit_open_window, open_dir) {
         eprintln!("Fatal error: {err}");
     }
 

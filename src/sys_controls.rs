@@ -2528,6 +2528,9 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
 
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
+                hide_foreign_windows_taskbar();
+            }
             if !EXPLORER_WATCHDOG_ENABLED.load(Ordering::Relaxed)
                 || !crate::taskbar::is_rust_shell_registered()
             {
@@ -2539,9 +2542,6 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
                 ensure_windows_desktop_host_async(EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed));
                 tracked.clear();
                 continue;
-            }
-            if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
-                hide_foreign_windows_taskbar();
             }
             // Never interrupt explorer.exe during the first 60s of startup / Windows logon!
             if watchdog_boot.elapsed() < Duration::from_secs(60) {

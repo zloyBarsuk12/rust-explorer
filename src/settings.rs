@@ -354,7 +354,7 @@ impl Default for AppSettings {
             taskbar_style: TaskbarStyle::FullWidth,
             taskbar_compact: true,
             taskbar_enabled: true,
-            hide_windows_taskbar: false,
+            hide_windows_taskbar: true,
             auto_check_updates: true,
             font_scale: 1.15,
             icon_scale: 1.25,
@@ -422,8 +422,10 @@ impl AppSettings {
                         };
                     }
                     "taskbar_compact" => s.taskbar_compact = v == "true",
-                    "taskbar_enabled" => s.taskbar_enabled = v == "true",
-                    "hide_windows_taskbar" => s.hide_windows_taskbar = v == "true",
+                    "taskbar_enabled" => s.taskbar_enabled = v != "false",
+                    // Use `hide_native_taskbar` (default true) so legacy rollback-poisoned `hide_windows_taskbar=false`
+                    // never causes two stacked taskbars on startup!
+                    "hide_native_taskbar" => s.hide_windows_taskbar = v != "false",
                     "auto_check_updates" => s.auto_check_updates = v != "false",
                     "font_scale" => {
                         if let Ok(val) = v.parse::<f32>() {
@@ -533,7 +535,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_windows_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),

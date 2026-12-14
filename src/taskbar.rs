@@ -4108,6 +4108,9 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if (cur_sw, cur_sh) != state.last_screen || dpi_changed || rect_mismatch || hidden_unexpectedly {
                 reposition_taskbar_to_display(hwnd, state);
             }
+            if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
+                hide_foreign_windows_taskbar();
+            }
             if !state.hidden_for_fullscreen {
                 refresh_windows(state);
                 let _ = InvalidateRect(hwnd, None, false);
