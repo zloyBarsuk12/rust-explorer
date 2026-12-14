@@ -52,8 +52,8 @@ use crate::tray_popup::{
     update_tray_popup_settings,
 };
 use crate::window::{
-    cycle_theme_from_taskbar, navigate_from_taskbar, toggle_settings_from_taskbar,
-    trigger_rollback_from_taskbar,
+    cycle_theme_from_taskbar, navigate_from_taskbar, save_pinned_order_from_taskbar,
+    toggle_settings_from_taskbar, trigger_rollback_from_taskbar,
 };
 use crate::wpn_badges::{map_primary_id_to_family, poll_wpn_notifications, WpnBadgeState};
 
@@ -491,11 +491,16 @@ pub struct TaskbarState {
     hits: Vec<TaskHit>,
     hover_hit: Option<usize>,
     drag_pid: Option<u32>,
+    drag_pinned: Option<PathBuf>,
+    drag_self: bool,
     drag_hwnd: HWND,
     drag_start_x: f32,
     drag_grab_offset_x: f32,
     drag_cur_x: f32,
     drag_strip_x: f32,
+    drag_pinned_strip_x: f32,
+    drag_pinned_count: usize,
+    pinned_order_dirty: bool,
     drag_item_stride: f32,
     dragging: bool,
     pid_anim_x: HashMap<u32, f32>,
@@ -1061,11 +1066,16 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         hits: Vec::new(),
         hover_hit: None,
         drag_pid: None,
+        drag_pinned: None,
+        drag_self: false,
         drag_hwnd: HWND::default(),
         drag_start_x: 0.0,
         drag_grab_offset_x: 0.0,
         drag_cur_x: 0.0,
         drag_strip_x: 0.0,
+        drag_pinned_strip_x: 0.0,
+        drag_pinned_count: 0,
+        pinned_order_dirty: false,
         drag_item_stride: 48.0,
         dragging: false,
         pid_anim_x: HashMap::with_capacity(32),
@@ -2268,15 +2278,38 @@ impl TaskbarState {
             target.DrawLine(D2D_POINT_2F { x: x - 5.0, y: 12.0 }, D2D_POINT_2F { x: x - 5.0, y: h - 12.0 }, &b_border, 1.0, None);
         }
 
-        // 2a. Pinned (not currently running) App Icons
+        // 2a. Pinned (not currently running) App Icons (draggable to reorder without launching!)
+        let stride = item_w + 6.0;
+        self.drag_item_stride = stride;
+        self.drag_pinned_strip_x = x;
+        self.drag_pinned_count = vis_pinned;
+        let mut deferred_pinned_drag: Option<String> = None;
+
         for p in unrunning_pinned.iter().take(vis_pinned) {
             let hit_i = self.hits.len();
-            let r = D2D_RECT_F { left: x, top: 5.0, right: x + item_w, bottom: h - 5.0 };
+            let slot_x = x;
+            let is_dragged_pin = self.dragging
+                && self
+                    .drag_pinned
+                    .as_ref()
+                    .map(|dp| dp.to_string_lossy().eq_ignore_ascii_case(p))
+                    .unwrap_or(false);
+            self.hits.push(TaskHit {
+                left: slot_x,
+                right: slot_x + item_w,
+                action: TaskAction::LaunchPinned(PathBuf::from(p)),
+            });
+            if is_dragged_pin {
+                deferred_pinned_drag = Some(p.clone());
+                x += stride;
+                continue;
+            }
+            let r = D2D_RECT_F { left: slot_x, top: 5.0, right: slot_x + item_w, bottom: h - 5.0 };
             unsafe {
-                if self.hover_hit == Some(hit_i) {
+                if self.hover_hit == Some(hit_i) && !self.dragging {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
                 }
-                let ix = (if self.settings.taskbar_compact { x + (item_w - icon_px) * 0.5 } else { x + 10.0 }).round();
+                let ix = (if self.settings.taskbar_compact { slot_x + (item_w - icon_px) * 0.5 } else { slot_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5).round();
                 if let Some(bmp) = self.pinned_icon_cache.get(p) {
                     target.DrawBitmap(
@@ -2295,15 +2328,12 @@ impl TaskbarState {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("App");
-                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: x + icon_px + 16.0, top: 5.0, right: x + item_w - 8.0, bottom: h - 7.0 }, &b_muted);
+                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: slot_x + icon_px + 16.0, top: 5.0, right: slot_x + item_w - 8.0, bottom: h - 7.0 }, &b_muted);
             }
-            self.hits.push(TaskHit { left: r.left, right: r.right, action: TaskAction::LaunchPinned(PathBuf::from(p)) });
-            x += item_w + 6.0;
+            x += stride;
         }
 
         // 2b. Running App Icons (with smooth 60 FPS slide lerp & lifted cursor-following drag!)
-        let stride = item_w + 6.0;
-        self.drag_item_stride = stride;
         let mut first_draggable_x: Option<f32> = None;
         let mut draggable_count: usize = 0;
         let mut needs_anim = false;
@@ -2545,6 +2575,37 @@ impl TaskbarState {
             }
             if !self.settings.taskbar_compact {
                 self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
+            }
+        }
+
+        if let Some(p) = deferred_pinned_drag {
+            let min_x = self.drag_pinned_strip_x;
+            let max_x = min_x + (self.drag_pinned_count.saturating_sub(1) as f32) * stride;
+            let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x.max(min_x));
+            let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
+                let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
+                let iy = ((h - icon_px) * 0.5 - 3.0).round();
+                if let Some(bmp) = self.pinned_icon_cache.get(&p) {
+                    target.DrawBitmap(
+                        bmp,
+                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
+                }
+            }
+            if !self.settings.taskbar_compact {
+                let stem = std::path::Path::new(&p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App");
+                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
             }
         }
 
@@ -4153,9 +4214,65 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            if state.drag_self {
+                state.drag_cur_x = x;
+                if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
+                    state.dragging = true;
+                }
+                return LRESULT(0);
+            }
+            if let Some(ref dpath) = state.drag_pinned.clone() {
+                state.drag_cur_x = x;
+                if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
+                    state.dragging = true;
+                }
+                if state.dragging {
+                    let stride = state.drag_item_stride.max(40.0);
+                    let drag_left = state.drag_cur_x - state.drag_grab_offset_x;
+                    let running_exes: Vec<String> = state
+                        .groups
+                        .iter()
+                        .filter(|g| !g.is_self && g.pid != 0)
+                        .filter_map(|g| get_process_exe_path(g.pid))
+                        .map(|p| p.to_string_lossy().to_lowercase())
+                        .collect();
+                    let unrunning_indices: Vec<usize> = state
+                        .settings
+                        .pinned_apps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            let low = p.to_lowercase();
+                            !running_exes.iter().any(|r| r == &low)
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if unrunning_indices.len() > 1 {
+                        let max_slot = unrunning_indices.len() - 1;
+                        let target_slot = (((drag_left - state.drag_pinned_strip_x) / stride).round()
+                            as isize)
+                            .clamp(0, max_slot as isize)
+                            as usize;
+                        let dpath_s = dpath.to_string_lossy();
+                        if let Some(cur_slot) = unrunning_indices.iter().position(|&pi| {
+                            state.settings.pinned_apps[pi].eq_ignore_ascii_case(&dpath_s)
+                        }) {
+                            if cur_slot != target_slot {
+                                let from_pi = unrunning_indices[cur_slot];
+                                let to_pi = unrunning_indices[target_slot];
+                                let moved = state.settings.pinned_apps.remove(from_pi);
+                                state.settings.pinned_apps.insert(to_pi, moved);
+                                state.pinned_order_dirty = true;
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             if let Some(dpid) = state.drag_pid {
                 state.drag_cur_x = x;
-                if !state.dragging && (x - state.drag_start_x).abs() > 5.0 {
+                if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
                     state.dragging = true;
                 }
                 if state.dragging {
@@ -4205,20 +4322,73 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_CAPTURECHANGED => {
             state.drag_pid = None;
+            state.drag_pinned = None;
+            state.drag_self = false;
+            state.drag_hwnd = HWND::default();
             state.dragging = false;
+            state.pinned_order_dirty = false;
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(dpid) = state.drag_pid.take() {
+            if state.drag_self {
+                // Snapshot drag state BEFORE ReleaseCapture() (which synchronously fires WM_CAPTURECHANGED!)
+                state.drag_self = false;
+                let click_target = finish_taskbar_button_gesture(&mut state.dragging, &mut state.drag_hwnd);
                 let _ = ReleaseCapture();
+                if let Some(target) = click_target {
+                    hide_all_flyouts(state);
+                    let fg = GetForegroundWindow();
+                    if !IsWindowVisible(target).as_bool() {
+                        let _ = ShowWindow(target, SW_SHOW);
+                        let _ = SetForegroundWindow(target);
+                    } else if target == fg && !IsIconic(target).as_bool() {
+                        if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                            let _ = ShowWindow(target, SW_HIDE);
+                        } else {
+                            let _ = ShowWindow(target, SW_MINIMIZE);
+                        }
+                    } else {
+                        if IsIconic(target).as_bool() {
+                            let _ = ShowWindow(target, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(target);
+                    }
+                    refresh_windows(state);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if let Some(ppath) = state.drag_pinned.take() {
+                // Snapshot drag state BEFORE ReleaseCapture()!
+                let was_dragging = std::mem::replace(&mut state.dragging, false);
+                let order_dirty = std::mem::replace(&mut state.pinned_order_dirty, false);
+                let _ = ReleaseCapture();
+                if was_dragging {
+                    if order_dirty {
+                        save_pinned_order_from_taskbar(
+                            state.main_hwnd,
+                            state.settings.pinned_apps.clone(),
+                        );
+                    }
+                } else {
+                    hide_all_flyouts(state);
+                    open_shell_target(&ppath.to_string_lossy());
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if let Some(dpid) = state.drag_pid.take() {
+                // CRITICAL: Snapshot `state.dragging` & `state.drag_hwnd` BEFORE `ReleaseCapture()`!
+                // Win32 `ReleaseCapture()` synchronously sends `WM_CAPTURECHANGED`, which clears `state.dragging = false`!
                 let was_dragging = state.dragging;
-                state.dragging = false;
+                let click_target = finish_taskbar_button_gesture(&mut state.dragging, &mut state.drag_hwnd);
+                let _ = ReleaseCapture();
                 if was_dragging && !state.anim_active {
                     state.anim_active = true;
                     let _ = SetTimer(hwnd, 6, 16, None);
                 }
-                if !was_dragging && !state.drag_hwnd.0.is_null() {
+                if let Some(target) = click_target {
                     // If this app has 2+ open windows, show a glass window-switcher list on click!
                     let multi_wins: Option<Vec<(HWND, String)>> = state
                         .groups
@@ -4253,7 +4423,6 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             show_task_menu(state.tm_hwnd, tb_rect.left + click_x, tb_rect.top, items);
                         }
                     } else {
-                        let target = state.drag_hwnd;
                         hide_all_flyouts(state);
                         let fg = GetForegroundWindow();
                         if !IsWindowVisible(target).as_bool() {
@@ -4638,11 +4807,21 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         toggle_show_desktop_state(state);
                     }
                     TaskAction::LaunchPinned(path) => {
-                        hide_all_flyouts(state);
-                        open_shell_target(&path.to_string_lossy());
+                        state.drag_pid = None;
+                        state.drag_self = false;
+                        state.drag_pinned = Some(path);
+                        state.drag_start_x = x;
+                        state.drag_cur_x = x;
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.dragging = false;
+                        state.pinned_order_dirty = false;
+                        SetCapture(hwnd);
                     }
                     TaskAction::ActivateWindow { hwnd: target, pid, is_self } => {
+                        state.drag_pinned = None;
+                        state.pinned_order_dirty = false;
                         if !is_self && pid != 0 {
+                            state.drag_self = false;
                             state.drag_pid = Some(pid);
                             state.drag_hwnd = target;
                             state.drag_start_x = x;
@@ -4651,24 +4830,14 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             state.dragging = false;
                             SetCapture(hwnd);
                         } else {
-                            hide_all_flyouts(state);
-                            let fg = GetForegroundWindow();
-                            if !IsWindowVisible(target).as_bool() {
-                                let _ = ShowWindow(target, SW_SHOW);
-                                let _ = SetForegroundWindow(target);
-                            } else if target == fg && !IsIconic(target).as_bool() {
-                                if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                                    let _ = ShowWindow(target, SW_HIDE);
-                                } else {
-                                    let _ = ShowWindow(target, SW_MINIMIZE);
-                                }
-                            } else {
-                                if IsIconic(target).as_bool() {
-                                    let _ = ShowWindow(target, SW_RESTORE);
-                                }
-                                let _ = SetForegroundWindow(target);
-                            }
-                            refresh_windows(state);
+                            state.drag_pid = None;
+                            state.drag_self = true;
+                            state.drag_hwnd = target;
+                            state.drag_start_x = x;
+                            state.drag_cur_x = x;
+                            state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                            state.dragging = false;
+                            SetCapture(hwnd);
                         }
                     }
                     TaskAction::OpenSettings => {
@@ -5185,6 +5354,19 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+/// Snapshots & clears `(dragging, drag_hwnd)` BEFORE calling Win32 `ReleaseCapture()` (which
+/// synchronously dispatches `WM_CAPTURECHANGED` and zeroes `dragging = false`).
+/// Returns `Some(hwnd)` strictly on a stationary click (`!was_dragging`), and `None` after any drag!
+fn finish_taskbar_button_gesture(dragging: &mut bool, drag_hwnd: &mut HWND) -> Option<HWND> {
+    let was_dragging = std::mem::replace(dragging, false);
+    let target = std::mem::take(drag_hwnd);
+    if !was_dragging && !target.0.is_null() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5251,5 +5433,27 @@ mod tests {
         assert!(is_desktop_or_shell_fullscreen_excluded("Progman"));
         assert!(is_desktop_or_shell_fullscreen_excluded("WorkerW"));
         assert!(!is_desktop_or_shell_fullscreen_excluded("ApplicationFrameWindow"));
+    }
+
+    #[test]
+    fn dragging_taskbar_icon_never_activates_window_even_across_capturechanged() {
+        let dummy_hwnd = HWND(0x1234_5678usize as *mut c_void);
+
+        // Case 1: Dragged icon -> finish_taskbar_button_gesture runs BEFORE ReleaseCapture/WM_CAPTURECHANGED
+        let mut dragging = true;
+        let mut drag_hwnd = dummy_hwnd;
+        let click_target = finish_taskbar_button_gesture(&mut dragging, &mut drag_hwnd);
+        // Simulate synchronous WM_CAPTURECHANGED clearing state inside ReleaseCapture()
+        dragging = false;
+        drag_hwnd = HWND::default();
+        assert_eq!(click_target, None);
+        assert!(!dragging);
+        assert!(drag_hwnd.0.is_null());
+
+        // Case 2: Stationary click (not dragged) -> activates target window cleanly
+        let mut dragging_click = false;
+        let mut click_hwnd = dummy_hwnd;
+        let target = finish_taskbar_button_gesture(&mut dragging_click, &mut click_hwnd);
+        assert_eq!(target, Some(dummy_hwnd));
     }
 }

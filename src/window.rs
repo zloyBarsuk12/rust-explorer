@@ -1444,6 +1444,20 @@ pub fn toggle_pin_app_from_taskbar(main_hwnd: HWND, exe_path: String) {
     }
 }
 
+pub fn save_pinned_order_from_taskbar(main_hwnd: HWND, pinned_apps: Vec<String>) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings.pinned_apps = pinned_apps;
+            st.settings.save();
+        }
+    }
+}
+
 pub fn toggle_taskbar_style_from_taskbar(main_hwnd: HWND) {
     if main_hwnd.0.is_null() {
         return;
