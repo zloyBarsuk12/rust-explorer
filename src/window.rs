@@ -38,8 +38,9 @@ use crate::listing::{
 use crate::ops::*;
 use crate::punto::{
     ensure_punto_hook_alive, install_punto_hook, refresh_punto_hook, set_custom_hotkeys,
-    set_hotkey_recording, set_punto_auto_enabled, trigger_convert_selection_or_word,
-    uninstall_punto_hook, WM_APP_TRIGGER_SHOT,
+    set_hotkey_recording, set_punto_auto_enabled, shot_hook_fired_recently,
+    trigger_convert_selection_or_word, uninstall_punto_hook, WM_APP_TRIGGER_FULL_SHOT,
+    WM_APP_TRIGGER_SHOT,
 };
 use crate::renderer::*;
 use crate::settings::{
@@ -1365,6 +1366,16 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
     });
 }
 
+pub fn trigger_region_shot_from_taskbar(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        start_region_shot(HWND::default());
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(main_hwnd, WM_APP_TRIGGER_SHOT, WPARAM(0), LPARAM(0));
+    }
+}
+
 pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
     if main_hwnd.0.is_null() {
         return;
@@ -1768,8 +1779,17 @@ unsafe extern "system" fn wnd_proc(
                 if state.hotkeys.watchdog_ticks == 1 {
                     let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 5000, None);
                 }
+                // Every 30s re-assert screenshot RegisterHotKey bindings in case Win11/OneDrive/RDP invalidated them
+                if state.hotkeys.watchdog_ticks % 6 == 0 {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_REGION);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_FULL);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
+                    state.hotkeys.shot_prt_sc = false;
+                    state.hotkeys.shot_full = false;
+                    state.hotkeys.shot_custom = false;
+                }
                 ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, false);
-                if state.hotkeys.watchdog_ticks % 4 == 0 {
+                if state.hotkeys.watchdog_ticks % 2 == 0 {
                     refresh_punto_hook();
                 } else {
                     ensure_punto_hook_alive();
@@ -1824,6 +1844,10 @@ unsafe extern "system" fn wnd_proc(
             start_region_shot(hwnd);
             LRESULT(0)
         }
+        WM_APP_TRIGGER_FULL_SHOT => {
+            start_fullscreen_shot(hwnd);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_WIN_E {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1838,9 +1862,16 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 as i32 == HOTKEY_PUNTO_PAUSE || wparam.0 as i32 == HOTKEY_PUNTO_ALT {
                 trigger_convert_selection_or_word();
             } else if wparam.0 as i32 == HOTKEY_SHOT_REGION || wparam.0 as i32 == HOTKEY_SHOT_CUSTOM {
-                start_region_shot(hwnd);
+                if !shot_hook_fired_recently() {
+                    // WH_KEYBOARD_LL didn't catch this (e.g. UIPI elevated focus or silent Windows unhook) — fire & self-heal hook!
+                    refresh_punto_hook();
+                    start_region_shot(hwnd);
+                }
             } else if wparam.0 as i32 == HOTKEY_SHOT_FULL {
-                start_fullscreen_shot(hwnd);
+                if !shot_hook_fired_recently() {
+                    refresh_punto_hook();
+                    start_fullscreen_shot(hwnd);
+                }
             } else if wparam.0 as i32 == HOTKEY_SHOT_RECORD {
                 start_record_overlay(hwnd);
             }
@@ -2010,6 +2041,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            // Re-install low-level keyboard hook & re-assert hotkeys after RDP connect/disconnect or monitor change
+            refresh_punto_hook();
+            ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, true);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }

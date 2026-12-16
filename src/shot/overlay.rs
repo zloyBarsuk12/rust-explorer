@@ -5,6 +5,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
@@ -122,6 +123,47 @@ static OVERLAY_OPENING: AtomicBool = AtomicBool::new(false);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_OVERLAY_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
+struct OverlayOpeningGuard;
+impl Drop for OverlayOpeningGuard {
+    fn drop(&mut self) {
+        OVERLAY_OPENING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn finish_copy_or_backup_save(out: &CapturedImage, has_alpha: bool) {
+    if out.copy_to_clipboard_with_alpha(has_alpha) {
+        notify_shell_toast(
+            "Rust Shot",
+            &format!("Скопировано в буфер ({} × {})", out.width, out.height),
+        );
+    } else {
+        let path = next_shot_path("shot", "png");
+        if out.save_png(&path).is_ok() {
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "shot.png".to_string());
+            notify_shell_toast("Rust Shot", &format!("Буфер занят — сохранено в {}", fname));
+        } else {
+            notify_shell_toast("Rust Shot", "Не удалось получить доступ к буферу обмена");
+        }
+    }
+}
+
+fn finish_save_and_copy(out: &CapturedImage, has_alpha: bool) {
+    let _ = out.copy_to_clipboard_with_alpha(has_alpha);
+    let path = next_shot_path("shot", "png");
+    if out.save_png(&path).is_ok() {
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "shot.png".to_string());
+        notify_shell_toast("Rust Shot", &format!("Сохранено: {}", fname));
+    } else {
+        notify_shell_toast("Rust Shot", "Ошибка сохранения PNG файла");
+    }
+}
+
 /// Reliably brings a screenshot/editor/pin window to the foreground with active keyboard focus,
 /// bypassing `ForegroundLockTimeout` even when triggered asynchronously from `WH_KEYBOARD_LL`.
 pub fn force_foreground_window(hwnd: HWND, topmost: bool) {
@@ -178,10 +220,25 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
             // Stale or buried overlay from an earlier press: close it cleanly before fresh capture!
             unsafe {
                 let _ = ShowWindow(existing_hwnd, SW_HIDE);
-                let _ = DestroyWindow(existing_hwnd);
+                let cur_tid = GetCurrentThreadId();
+                let win_tid = GetWindowThreadProcessId(existing_hwnd, None);
+                if win_tid == cur_tid {
+                    let _ = DestroyWindow(existing_hwnd);
+                } else {
+                    let mut dummy: usize = 0;
+                    let _ = SendMessageTimeoutW(
+                        existing_hwnd,
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        200,
+                        Some(&mut dummy),
+                    );
+                }
+                let _ = DwmFlush();
             }
             OVERLAY_HWND.store(0, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(25));
         } else {
             OVERLAY_HWND.store(0, Ordering::SeqCst);
         }
@@ -189,10 +246,10 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
     if OVERLAY_OPENING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _opening_guard = OverlayOpeningGuard;
     LAST_OVERLAY_OPEN_MS.store(now_ms, Ordering::Relaxed);
 
     let Some((vx, vy, img)) = capture_virtual_screen() else {
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let window_rects = collect_visible_window_rects();
@@ -206,7 +263,6 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
     };
 
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let cls = w!("RustShotOverlayClass");
@@ -224,11 +280,9 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
     }
 
     let Ok(factory) = (unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }) else {
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let Ok(dwrite) = (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }) else {
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
     let mk_fmt = |sz: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Option<IDWriteTextFormat> {
@@ -256,7 +310,6 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         mk_fmt(14.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER),
         mk_fmt(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING),
     ) else {
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
         return;
     };
 
@@ -328,13 +381,16 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         )
     } {
         OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
+        drop(_opening_guard);
+        unsafe {
+            // Explicitly enforce full virtual-screen physical bounds across mixed-DPI multi-monitor & RDP!
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, w, h, SWP_SHOWWINDOW);
+        }
         force_foreground_window(hwnd, true);
     } else {
         unsafe {
             let _ = Box::from_raw(ptr);
         }
-        OVERLAY_OPENING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1004,17 +1060,16 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             } else if ctrl && vk == VK_C.0 && st.has_sel {
                 let (out, has_alpha) = st.exported_selection();
                 let _ = DestroyWindow(hwnd);
-                let _ = out.copy_to_clipboard_with_alpha(has_alpha);
+                finish_copy_or_backup_save(&out, has_alpha);
             } else if ctrl && vk == VK_S.0 && st.has_sel {
-                let (out, _) = st.exported_selection();
+                let (out, has_alpha) = st.exported_selection();
                 let _ = DestroyWindow(hwnd);
-                let path = next_shot_path("shot", "png");
-                let _ = out.save_png(&path);
+                finish_save_and_copy(&out, has_alpha);
             } else if vk == VK_RETURN.0 {
                 if st.has_sel {
                     let (out, has_alpha) = st.exported_selection();
                     let _ = DestroyWindow(hwnd);
-                    let _ = out.copy_to_clipboard_with_alpha(has_alpha);
+                    finish_copy_or_backup_save(&out, has_alpha);
                 } else {
                     let img = st.img.clone();
                     let main = st.main_hwnd;
@@ -1116,14 +1171,13 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         OvAction::Copy => {
                             let (out, has_alpha) = st.exported_selection();
                             let _ = DestroyWindow(hwnd);
-                            let _ = out.copy_to_clipboard_with_alpha(has_alpha);
+                            finish_copy_or_backup_save(&out, has_alpha);
                             return LRESULT(0);
                         }
                         OvAction::Save => {
-                            let (out, _) = st.exported_selection();
+                            let (out, has_alpha) = st.exported_selection();
                             let _ = DestroyWindow(hwnd);
-                            let path = next_shot_path("shot", "png");
-                            let _ = out.save_png(&path);
+                            finish_save_and_copy(&out, has_alpha);
                             return LRESULT(0);
                         }
                         OvAction::Pin => {
@@ -1330,6 +1384,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_PAINT => {
             let _ = st.render();
             let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

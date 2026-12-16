@@ -30,9 +30,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic,
-    IsWindowVisible, SetCursorPos, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    IsWindowVisible, SetCursorPos, GWL_EXSTYLE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CF_DIB: u32 = 8;
@@ -399,12 +399,12 @@ impl CapturedImage {
             let png_hglobal = self.encode_png_hglobal();
 
             let mut opened = false;
-            for _ in 0..15 {
+            for attempt in 0..28u64 {
                 if OpenClipboard(None).is_ok() {
                     opened = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(12 + (attempt / 4) * 5));
             }
             if !opened {
                 if let Some(hg) = png_hglobal {
@@ -646,12 +646,24 @@ pub fn collect_visible_window_rects() -> Vec<RECT> {
 /// Captures the entire virtual desktop across all monitors. Returns `(virt_x, virt_y, image)`.
 pub fn capture_virtual_screen() -> Option<(i32, i32, CapturedImage)> {
     unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        let img = capture_rect(vx, vy, vw, vh)?;
-        Some((vx, vy, img))
+        let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let mut vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let mut vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            vx = 0;
+            vy = 0;
+            vw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            vh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        }
+        if let Some(img) = capture_rect(vx, vy, vw, vh) {
+            return Some((vx, vy, img));
+        }
+        // Fallback to primary monitor if multi-monitor virtual canvas failed mid-display-switch
+        let pw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let ph = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let img = capture_rect(0, 0, pw, ph)?;
+        Some((0, 0, img))
     }
 }
 

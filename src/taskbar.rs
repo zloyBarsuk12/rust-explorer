@@ -4751,6 +4751,11 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 _ => {
                     vec![
                         TmItem {
+                            label: "✂ Скриншот области (Rust Shot)".to_string(),
+                            danger: false,
+                            action: TmAction::LaunchShot,
+                        },
+                        TmItem {
                             label: "Диспетчер задач".to_string(),
                             danger: false,
                             action: TmAction::OpenTaskManager,
@@ -5166,10 +5171,12 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     CcAction::LaunchShot => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = DwmFlush();
                         crate::shot::start_region_shot(state.main_hwnd);
                     }
                     CcAction::LaunchRecord => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = DwmFlush();
                         crate::shot::start_record_overlay(state.main_hwnd);
                     }
                     CcAction::CycleTheme => {

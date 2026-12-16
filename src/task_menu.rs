@@ -20,8 +20,9 @@ use crate::taskbar::{set_weather_city_from_menu, toggle_show_desktop};
 use crate::window::{
     navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
     toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
-    toggle_taskbar_style_from_taskbar, trigger_relaunch_admin_from_taskbar,
-    trigger_restore_desktop_icons, trigger_rollback_from_taskbar, trigger_save_desktop_icons,
+    toggle_taskbar_style_from_taskbar, trigger_region_shot_from_taskbar,
+    trigger_relaunch_admin_from_taskbar, trigger_restore_desktop_icons,
+    trigger_rollback_from_taskbar, trigger_save_desktop_icons,
 };
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ pub enum TmAction {
     CloseAll(Vec<HWND>),
     KillProcess(u32),
     LaunchExe(PathBuf),
+    LaunchShot,
     OpenTaskManager,
     ShowDesktop,
     SaveDesktopIcons,
@@ -412,6 +414,11 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::LaunchExe(p) => {
                         open_shell_target(&p.to_string_lossy());
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    TmAction::LaunchShot => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = DwmFlush();
+                        trigger_region_shot_from_taskbar(st.main_hwnd);
                     }
                     TmAction::OpenTaskManager => {
                         open_shell_target("taskmgr.exe");

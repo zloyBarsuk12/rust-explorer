@@ -7,12 +7,14 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, SendInput, ToUnicodeEx, INPUT, INPUT_0,
     INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -24,17 +26,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::sys_controls::send_win_space;
 
 pub const WM_APP_TRIGGER_SHOT: u32 = WM_APP + 15;
+pub const WM_APP_TRIGGER_FULL_SHOT: u32 = WM_APP + 16;
 
 const CF_UNICODETEXT: u32 = 13;
+const HOOK_BURST_GRACE_MS: u64 = 90;
+const RECORDING_AUTO_EXPIRE_MS: u64 = 15_000;
 
 static PUNTO_AUTO_ENABLED: AtomicBool = AtomicBool::new(true);
 static PUNTO_BUSY: AtomicBool = AtomicBool::new(false);
 static PUNTO_RECORDING: AtomicBool = AtomicBool::new(false);
+static PUNTO_RECORDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static PUNTO_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
-static HOOK_MOD_TIME: AtomicU64 = AtomicU64::new(0);
+static HOOK_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_PING_SENT_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_LAST_FG: AtomicIsize = AtomicIsize::new(0);
+static HOOK_CTRL_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_ALT_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_SHIFT_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SHOT_HOOK_MS: AtomicU64 = AtomicU64::new(0);
 static SWALLOW_UP_VK: AtomicU32 = AtomicU32::new(0);
+const WM_HOOK_PING: u32 = WM_APP + 98;
 const WM_HOOK_REFRESH: u32 = WM_APP + 99;
 static LAYOUT_HK_MODS: AtomicU32 = AtomicU32::new(0);
 static LAYOUT_HK_VK: AtomicU32 = AtomicU32::new(0);
@@ -69,7 +81,26 @@ pub fn set_custom_hotkeys(
 }
 
 pub fn set_hotkey_recording(recording: bool) {
-    PUNTO_RECORDING.store(recording, Ordering::Relaxed);
+    if recording {
+        let now = unsafe { GetTickCount64() };
+        PUNTO_RECORDING_SINCE_MS.store(now.max(1), Ordering::Relaxed);
+        PUNTO_RECORDING.store(true, Ordering::Relaxed);
+    } else {
+        PUNTO_RECORDING.store(false, Ordering::Relaxed);
+        PUNTO_RECORDING_SINCE_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Returns `true` if `WH_KEYBOARD_LL` already intercepted and dispatched a screenshot hotkey
+/// within the last `280ms`, allowing `WM_HOTKEY` to stay active as a UIPI/unhook fallback
+/// without ever double-triggering on the same keypress.
+pub fn shot_hook_fired_recently() -> bool {
+    let last = LAST_SHOT_HOOK_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = unsafe { GetTickCount64() };
+    now.saturating_sub(last) < 280
 }
 
 struct HookWordBuf {
@@ -102,12 +133,25 @@ pub fn install_punto_hook() {
         .spawn(|| unsafe {
             let tid = GetCurrentThreadId();
             HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+            let now = GetTickCount64();
+            HOOK_HEARTBEAT_MS.store(now, Ordering::Relaxed);
+            HOOK_PING_SENT_MS.store(0, Ordering::Relaxed);
             let mut hhook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(punto_ll_proc), None, 0)
                 .unwrap_or_default();
             PUNTO_HOOK.store(hhook.0 as isize, Ordering::SeqCst);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
+                HOOK_HEARTBEAT_MS.store(GetTickCount64(), Ordering::Relaxed);
+                HOOK_PING_SENT_MS.store(0, Ordering::Relaxed);
+                if msg.message == WM_HOOK_PING {
+                    if hhook.0.is_null() {
+                        hhook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(punto_ll_proc), None, 0)
+                            .unwrap_or_default();
+                        PUNTO_HOOK.store(hhook.0 as isize, Ordering::SeqCst);
+                    }
+                    continue;
+                }
                 if msg.message == WM_HOOK_REFRESH {
                     if !hhook.0.is_null() {
                         let _ = UnhookWindowsHookEx(hhook);
@@ -135,9 +179,31 @@ pub fn ensure_punto_hook_alive() {
     let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
     if tid == 0 {
         install_punto_hook();
-    } else if PUNTO_HOOK.load(Ordering::SeqCst) == 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_HOOK_REFRESH, WPARAM(0), LPARAM(0));
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    let ping_sent = HOOK_PING_SENT_MS.load(Ordering::Relaxed);
+    let last_hb = HOOK_HEARTBEAT_MS.load(Ordering::Relaxed);
+    // If a previous ping went unanswered for > 4s, the hook thread died or stalled — respawn cleanly!
+    if ping_sent != 0 && last_hb < ping_sent && now.saturating_sub(ping_sent) > 4000 {
+        HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+        PUNTO_HOOK.store(0, Ordering::SeqCst);
+        HOOK_PING_SENT_MS.store(0, Ordering::Relaxed);
+        install_punto_hook();
+        return;
+    }
+    unsafe {
+        let msg = if PUNTO_HOOK.load(Ordering::SeqCst) == 0 {
+            WM_HOOK_REFRESH
+        } else {
+            WM_HOOK_PING
+        };
+        HOOK_PING_SENT_MS.store(now, Ordering::Relaxed);
+        if PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)).is_err() {
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            PUNTO_HOOK.store(0, Ordering::SeqCst);
+            HOOK_PING_SENT_MS.store(0, Ordering::Relaxed);
+            install_punto_hook();
         }
     }
 }
@@ -598,16 +664,64 @@ pub fn trigger_convert_selection_or_word() {
 
 // ---------------- LOW-LEVEL KEYBOARD HOOK ----------------
 
-fn modifier_bit_for_vk(vk: u32) -> u32 {
-    match vk {
-        0x11 | 0xA2 => 1 << 0, // VK_CONTROL / VK_LCONTROL
-        0xA3 => 1 << 1,        // VK_RCONTROL
-        0x12 | 0xA4 => 1 << 2, // VK_MENU / VK_LMENU
-        0xA5 => 1 << 3,        // VK_RMENU
-        0x10 | 0xA0 => 1 << 4, // VK_SHIFT / VK_LSHIFT
-        0xA1 => 1 << 5,        // VK_RSHIFT
-        _ => 0,
+fn clear_all_hook_mod_timestamps() {
+    HOOK_CTRL_DOWN_MS.store(0, Ordering::Relaxed);
+    HOOK_ALT_DOWN_MS.store(0, Ordering::Relaxed);
+    HOOK_SHIFT_DOWN_MS.store(0, Ordering::Relaxed);
+}
+
+fn update_hook_modifier_timestamp(vk: u32, is_down: bool, is_up: bool, ev_ms: u64) {
+    let ts = if is_down { ev_ms.max(1) } else { 0 };
+    if !is_down && !is_up {
+        return;
     }
+    match vk {
+        0x11 | 0xA2 | 0xA3 => HOOK_CTRL_DOWN_MS.store(ts, Ordering::Relaxed),
+        0x12 | 0xA4 | 0xA5 => HOOK_ALT_DOWN_MS.store(ts, Ordering::Relaxed),
+        0x10 | 0xA0 | 0xA1 => HOOK_SHIFT_DOWN_MS.store(ts, Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+/// Resolves live `(mods_bitmask, ctrl, alt, shift)` by combining physical `GetAsyncKeyState`
+/// with independent per-modifier micro-burst timestamps (`<= 90ms`).
+/// Prevents lost `WM_KEYUP`s (from `Alt+Tab`, `Alt+Shift`, UAC, or Admin/RDP windows) from ever
+/// poisoning subsequent `Ctrl+Q` / `PrtSc` screenshot hotkeys!
+fn resolve_live_modifiers(
+    async_ctrl: bool,
+    async_alt: bool,
+    async_shift: bool,
+    ev_ms: u64,
+    ctrl_down_ms: u64,
+    alt_down_ms: u64,
+    shift_down_ms: u64,
+) -> (u32, bool, bool, bool) {
+    let burst_ok = |down_ms: u64| -> bool {
+        down_ms != 0 && ev_ms.wrapping_sub(down_ms) <= HOOK_BURST_GRACE_MS
+    };
+    let ctrl = async_ctrl || burst_ok(ctrl_down_ms);
+    let alt = async_alt || burst_ok(alt_down_ms);
+    let shift = async_shift || burst_ok(shift_down_ms);
+    let mods = (if ctrl { 1 } else { 0 })
+        | (if alt { 2 } else { 0 })
+        | (if shift { 4 } else { 0 });
+    (mods, ctrl, alt, shift)
+}
+
+fn is_recording_active() -> bool {
+    if !PUNTO_RECORDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let since = PUNTO_RECORDING_SINCE_MS.load(Ordering::Relaxed);
+    if since != 0 {
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(since) > RECORDING_AUTO_EXPIRE_MS {
+            PUNTO_RECORDING.store(false, Ordering::Relaxed);
+            PUNTO_RECORDING_SINCE_MS.store(0, Ordering::Relaxed);
+            return false;
+        }
+    }
+    true
 }
 
 /// Taps unassigned virtual key `0xE8` so Windows sees a non-menu key between Alt/Win down and up,
@@ -622,17 +736,19 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let msg = wparam.0 as u32;
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
-            let mod_bit = modifier_bit_for_vk(kb.vkCode);
-            if mod_bit != 0 {
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    HOOK_MOD_BITS.fetch_or(mod_bit, Ordering::Relaxed);
-                    HOOK_MOD_TIME.store(kb.time as u64, Ordering::Relaxed);
-                } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                    HOOK_MOD_BITS.fetch_and(!mod_bit, Ordering::Relaxed);
-                }
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            let ev_ms = (kb.time as u64).max(1);
+
+            let fg_now = GetForegroundWindow().0 as isize;
+            let prev_fg = HOOK_LAST_FG.swap(fg_now, Ordering::Relaxed);
+            if prev_fg != 0 && prev_fg != fg_now {
+                // Foreground window changed (Alt+Tab, UAC, RDP switch) -> drop any cached hook down-times!
+                clear_all_hook_mod_timestamps();
             }
 
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            update_hook_modifier_timestamp(kb.vkCode, is_down, is_up, ev_ms);
+
             if is_up && kb.vkCode != 0 {
                 // Swallow matching key-up of a captured hotkey so Windows Snipping Tool (PrintScreen up)
                 // or app accelerators never fire on release!
@@ -644,51 +760,70 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 }
             }
 
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            if is_down && !PUNTO_RECORDING.load(Ordering::Relaxed) {
+            if is_down && !is_recording_active() {
                 let vk = VIRTUAL_KEY(kb.vkCode as u16);
-                let async_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let async_alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let async_shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                let key_down = |k: VIRTUAL_KEY| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0;
+                let async_ctrl =
+                    key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
+                let async_alt = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
+                let async_shift =
+                    key_down(VK_SHIFT) || key_down(VK_LSHIFT) || key_down(VK_RSHIFT);
+                let win = key_down(VK_LWIN) || key_down(VK_RWIN);
 
-                // Combine GetAsyncKeyState with recent hook-stream modifier tracking (< 2.5s)
-                // so fast Ctrl+Q taps and RDP input bursts never miss modifier state!
-                let recent_hook =
-                    (kb.time as u64).wrapping_sub(HOOK_MOD_TIME.load(Ordering::Relaxed)) < 2500;
-                let hbits = if recent_hook {
-                    HOOK_MOD_BITS.load(Ordering::Relaxed)
-                } else {
-                    HOOK_MOD_BITS.store(0, Ordering::Relaxed);
-                    0
-                };
-                let ctrl = async_ctrl || (hbits & 0b00_0011) != 0;
-                let alt = async_alt || (hbits & 0b00_1100) != 0;
-                let shift = async_shift || (hbits & 0b11_0000) != 0;
+                let c_ms = HOOK_CTRL_DOWN_MS.load(Ordering::Relaxed);
+                let a_ms = HOOK_ALT_DOWN_MS.load(Ordering::Relaxed);
+                let s_ms = HOOK_SHIFT_DOWN_MS.load(Ordering::Relaxed);
+                if !async_ctrl && c_ms != 0 && ev_ms.wrapping_sub(c_ms) > HOOK_BURST_GRACE_MS {
+                    HOOK_CTRL_DOWN_MS.store(0, Ordering::Relaxed);
+                }
+                if !async_alt && a_ms != 0 && ev_ms.wrapping_sub(a_ms) > HOOK_BURST_GRACE_MS {
+                    HOOK_ALT_DOWN_MS.store(0, Ordering::Relaxed);
+                }
+                if !async_shift && s_ms != 0 && ev_ms.wrapping_sub(s_ms) > HOOK_BURST_GRACE_MS {
+                    HOOK_SHIFT_DOWN_MS.store(0, Ordering::Relaxed);
+                }
 
-                let cur_mods: u32 = (if ctrl { 1 } else { 0 })
-                    | (if alt { 2 } else { 0 })
-                    | (if shift { 4 } else { 0 });
+                let (cur_mods, ctrl, alt, shift) = resolve_live_modifiers(
+                    async_ctrl,
+                    async_alt,
+                    async_shift,
+                    ev_ms,
+                    HOOK_CTRL_DOWN_MS.load(Ordering::Relaxed),
+                    HOOK_ALT_DOWN_MS.load(Ordering::Relaxed),
+                    HOOK_SHIFT_DOWN_MS.load(Ordering::Relaxed),
+                );
 
-                // 1. Screenshot region hotkey runs FIRST (never blocked by PUNTO_BUSY!)
-                if !SHOT_HK_NATIVE.load(Ordering::Relaxed) {
+                // 1. Screenshot hotkeys ALWAYS run in WH_KEYBOARD_LL (even if RegisterHotKey also succeeded!)
+                //    so Windows 11 Snipping Tool / OneDrive / Yandex Disk / games / browser grabs can NEVER
+                //    steal PrintScreen or custom chords like Ctrl+Q!
+                if !win {
                     let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
-                    if s_vk != 0 && !win && kb.vkCode == s_vk && cur_mods == SHOT_HK_MODS.load(Ordering::Relaxed) {
-                        SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
-                        if alt {
-                            tap_mask_menu();
-                        }
+                    let s_mods = SHOT_HK_MODS.load(Ordering::Relaxed);
+                    let custom_match = s_vk != 0 && kb.vkCode == s_vk && cur_mods == s_mods;
+                    let prtsc_region = kb.vkCode == VK_SNAPSHOT.0 as u32 && cur_mods == 0;
+                    let prtsc_full = kb.vkCode == VK_SNAPSHOT.0 as u32 && cur_mods == 1 && !custom_match;
+
+                    if custom_match || prtsc_region || prtsc_full {
                         let target = SHOT_TARGET_HWND.load(Ordering::Relaxed);
                         if target != 0 {
+                            SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
+                            if alt {
+                                tap_mask_menu();
+                            }
+                            LAST_SHOT_HOOK_MS.store(GetTickCount64().max(1), Ordering::Relaxed);
+                            let trigger_msg = if prtsc_full {
+                                WM_APP_TRIGGER_FULL_SHOT
+                            } else {
+                                WM_APP_TRIGGER_SHOT
+                            };
                             let _ = PostMessageW(
                                 HWND(target as *mut c_void),
-                                WM_APP_TRIGGER_SHOT,
+                                trigger_msg,
                                 WPARAM(0),
                                 LPARAM(0),
                             );
+                            return LRESULT(1);
                         }
-                        return LRESULT(1);
                     }
                 }
 
@@ -813,5 +948,25 @@ mod tests {
         assert_eq!(ru_to_en("привет"), "ghbdtn");
         assert_eq!(en_to_ru("Ghbdtn"), "Привет");
         assert_eq!(ru_to_en("руддщ"), "hello");
+    }
+
+    #[test]
+    fn stale_alt_tab_or_shift_never_poisons_ctrl_q_or_prtsc_hotkeys() {
+        // User pressed Alt+Tab at t=1000ms (Alt key-up eaten by Windows switcher),
+        // then pressed Ctrl+Q at t=1400ms: stale Alt (>90ms) MUST be ignored -> mods == 1 (Ctrl only)!
+        let (mods_ctrl_q, ctrl, alt, shift) =
+            resolve_live_modifiers(true, false, false, 1400, 1390, 1000, 950);
+        assert_eq!(mods_ctrl_q, 1);
+        assert!(ctrl && !alt && !shift);
+
+        // User pressed Alt+Shift layout switch at t=2000ms, then bare PrtSc at t=2200ms -> mods == 0!
+        let (mods_prtsc, _, _, _) =
+            resolve_live_modifiers(false, false, false, 2200, 0, 2000, 2005);
+        assert_eq!(mods_prtsc, 0);
+
+        // Ultra-fast 35ms synthetic RDP burst (Ctrl down at t=3000ms, Q down at t=3035ms before GetAsyncKeyState latches) -> mods == 1!
+        let (mods_rdp_burst, _, _, _) =
+            resolve_live_modifiers(false, false, false, 3035, 3000, 0, 0);
+        assert_eq!(mods_rdp_burst, 1);
     }
 }

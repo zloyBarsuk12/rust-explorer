@@ -37,6 +37,7 @@ pub enum PeriphKind {
 #[derive(Clone, Debug)]
 pub struct PeriphBattery {
     pub kind: PeriphKind,
+    #[allow(dead_code)]
     pub name: &'static str,
     /// `Some(0..=100)` when a live or recently cached reading is available; `None` if dongle is plugged in but device is sleeping/off.
     pub percent: Option<u8>,
@@ -190,6 +191,7 @@ fn update_cache_and_push(
     }
 }
 
+#[cfg(test)]
 pub fn poll_all_devices_once() -> PeriphBatterySnapshot {
     let mut cache: [Option<CachedReading>; 4] = [None, None, None, None];
     let mut seq = 0u8;
