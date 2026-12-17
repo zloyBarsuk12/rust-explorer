@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortColumn {
@@ -140,7 +140,7 @@ impl DirListing {
                     SortColumn::Name => {
                         let na = &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
                         let nb = &arena[b.name_offset as usize..(b.name_offset + b.name_len) as usize];
-                        na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+                        cmp_name_case_insensitive(na, nb)
                     }
                     SortColumn::Date => a.modified_secs.cmp(&b.modified_secs),
                     SortColumn::Size => a.size.cmp(&b.size),
@@ -149,6 +149,23 @@ impl DirListing {
             })
         });
     }
+}
+
+/// Zero-allocation Unicode case-insensitive comparator with Russian Cyrillic `Е`/`Ё` collation.
+pub(crate) fn cmp_name_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    #[inline]
+    fn char_rank(c: char) -> (u32, u8) {
+        let low = c.to_lowercase().next().unwrap_or(c);
+        if low == 'ё' {
+            ('е' as u32, 1)
+        } else {
+            (low as u32, 0)
+        }
+    }
+    a.chars()
+        .map(char_rank)
+        .cmp(b.chars().map(char_rank))
+        .then_with(|| a.cmp(b))
 }
 
 const DRIVE_REMOVABLE_U32: u32 = 2;
@@ -377,14 +394,43 @@ pub fn classify_entry(name: &str, is_dir: bool, is_hidden: bool) -> (&'static st
     }
 }
 
+fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn local_utc_offset_secs(now: &windows::Win32::Foundation::SYSTEMTIME) -> i64 {
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    let ft_ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let utc_secs = (ft_ticks / 10_000_000).saturating_sub(11_644_473_600) as i64;
+    let local_days = days_from_civil(now.wYear as i64, now.wMonth as u64, now.wDay as u64);
+    let local_secs = local_days * 86400
+        + (now.wHour as i64) * 3600
+        + (now.wMinute as i64) * 60
+        + (now.wSecond as i64);
+    let raw_diff = (local_secs - utc_secs).clamp(-50_400, 50_400);
+    // Snap to nearest minute so sub-second boundary drift never shifts minute display
+    if raw_diff >= 0 {
+        ((raw_diff + 30) / 60) * 60
+    } else {
+        ((raw_diff - 30) / 60) * 60
+    }
+}
+
 pub fn format_date(unix_secs: u64, buf: &mut String) {
     buf.clear();
     if unix_secs == 0 {
         buf.push_str("—");
         return;
     }
-    // Simple civil date conversion from Unix timestamp (UTC+3 / local approx)
-    let secs = unix_secs + 3 * 3600;
+    let now = unsafe { GetLocalTime() };
+    let offset = local_utc_offset_secs(&now);
+    let secs = (unix_secs as i64 + offset).max(0) as u64;
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     let hour = rem / 3600;
@@ -402,7 +448,6 @@ pub fn format_date(unix_secs: u64, buf: &mut String) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
 
-    let now = unsafe { GetLocalTime() };
     if year == now.wYear as i64 && m == now.wMonth as u64 && d == now.wDay as u64 {
         let _ = write!(buf, "Сегодня, {:02}:{:02}", hour, min);
     } else {
@@ -421,5 +466,12 @@ mod tests {
         assert_eq!(classify_entry("Desktop", true, false), ("Стол", "Системная папка", false, true));
         assert_eq!(classify_entry("main.rs", false, false), ("RS", "Исходный код Rust", false, true));
         assert_eq!(classify_entry("Cert_Info.bin", false, false), ("BIN", "Бинарные данные / Ключ", false, false));
+    }
+
+    #[test]
+    fn sorts_unicode_and_russian_yo_case_insensitively() {
+        let mut names = vec!["Яблоко", "абрикос", "Жук", "ёжик", "Ель", "белка"];
+        names.sort_by(|a, b| cmp_name_case_insensitive(a, b));
+        assert_eq!(names, vec!["абрикос", "белка", "Ель", "ёжик", "Жук", "Яблоко"]);
     }
 }

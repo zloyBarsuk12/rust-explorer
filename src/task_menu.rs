@@ -7,7 +7,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -118,16 +121,21 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
         f
     };
 
+    let init_dpi = unsafe {
+        let d = GetDpiForWindow(tb_hwnd);
+        if d > 0 { d as f32 } else { 96.0 }
+    };
+    let scale = (init_dpi / 96.0).max(1.0);
+    let init_w = ((TM_W as f32) * scale).round().max(1.0) as i32;
+    let init_h = (180.0 * scale).round().max(1.0) as i32;
+
     let state = Box::new(TaskMenuState {
         hwnd: HWND::default(),
         main_hwnd,
         tb_hwnd,
         factory,
         target: None,
-        dpi: unsafe {
-            let d = GetDpiForWindow(tb_hwnd);
-            if d > 0 { d as f32 } else { 96.0 }
-        },
+        dpi: init_dpi,
         loaded_theme: None,
         small_fmt,
         b_card: None,
@@ -138,13 +146,13 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
         settings: settings.clone(),
         items: Vec::new(),
         hover_idx: None,
-        width: TM_W as u32,
-        height: 180,
+        width: init_w as u32,
+        height: init_h as u32,
         utf16_buf: Vec::with_capacity(128),
     });
     let ptr = Box::into_raw(state);
 
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls,
@@ -152,13 +160,27 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
             WS_POPUP,
             0,
             0,
-            TM_W,
-            180,
+            init_w,
+            init_h,
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
-        )?
+            None,
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(e) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return Err(e);
+        }
     };
     apply_tm_backdrop(hwnd, settings);
     Ok(hwnd)
@@ -205,9 +227,33 @@ pub fn show_task_menu(tm_hwnd: HWND, screen_x: i32, tb_top: i32, items: Vec<TmIt
             let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
         }
 
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (screen_x - phys_w / 2).clamp(8, sw - phys_w - 8);
-        let y = (tb_top - phys_h - 8).max(8);
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: screen_x,
+                y: tb_top,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(800),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+            }
+        };
+        let min_x = work.left + 8;
+        let max_x = (work.right - phys_w - 8).max(min_x);
+        let x = (screen_x - phys_w / 2).clamp(min_x, max_x);
+        let min_y = work.top + 8;
+        let max_y = (work.bottom - phys_h - 8).max(min_y);
+        let y = (tb_top - phys_h - 8).clamp(min_y, max_y);
         let _ = SetWindowPos(tm_hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(tm_hwnd);
         let _ = InvalidateRect(tm_hwnd, None, false);
@@ -305,20 +351,15 @@ impl TaskMenuState {
             }
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
 
 unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut TaskMenuState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TaskMenuState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -335,9 +376,11 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let w = st.width as f32 / scale;
             let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
-            let h = if idx >= 0 && (idx as usize) < st.items.len() {
+            let h = if x >= 0.0 && x <= w && idx >= 0 && (idx as usize) < st.items.len() {
                 Some(idx as usize)
             } else {
                 None
@@ -349,9 +392,11 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let w = st.width as f32 / scale;
             let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
-            if idx >= 0 && (idx as usize) < st.items.len() {
+            if x >= 0.0 && x <= w && idx >= 0 && (idx as usize) < st.items.len() {
                 let act = st.items[idx as usize].action.clone();
                 match act {
                     TmAction::Restore(t) => {

@@ -585,7 +585,11 @@ fn set_clipboard_text(text: &str) {
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+                if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_err() {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
             }
         }
         let _ = CloseClipboard();

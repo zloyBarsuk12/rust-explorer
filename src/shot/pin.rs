@@ -5,7 +5,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_C, VK_CONTROL, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -46,8 +49,11 @@ pub fn open_pinned_screenshot(img: CapturedImage, screen_x: i32, screen_y: i32) 
         return;
     };
 
-    let w = img.width.clamp(60, 1400);
-    let h = img.height.clamp(40, 900);
+    let iw = img.width.max(1) as f32;
+    let ih = img.height.max(1) as f32;
+    let fit_scale = (1400.0 / iw).min(900.0 / ih).min(1.0);
+    let w = ((iw * fit_scale).round() as u32).max(60);
+    let h = ((ih * fit_scale).round() as u32).max(40);
     let state = Box::new(PinState {
         hwnd: HWND::default(),
         img,
@@ -55,23 +61,48 @@ pub fn open_pinned_screenshot(img: CapturedImage, screen_x: i32, screen_y: i32) 
         target: None,
         bitmap: None,
         border_brush: None,
-        zoom: 1.0,
+        zoom: fit_scale,
         width: w,
         height: h,
     });
     let ptr = Box::into_raw(state);
 
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
-    let px = screen_x.clamp(20, (sw - w as i32 - 20).max(20));
-    let py = screen_y.clamp(20, (sh - h as i32 - 20).max(20));
+    let work = unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: screen_x,
+                y: screen_y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(800),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+            }
+        }
+    };
+    let min_x = work.left + 12;
+    let max_x = (work.right - w as i32 - 12).max(min_x);
+    let min_y = work.top + 12;
+    let max_y = (work.bottom - h as i32 - 12).max(min_y);
+    let px = screen_x.clamp(min_x, max_x);
+    let py = screen_y.clamp(min_y, max_y);
 
     if let Ok(hwnd) = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls,
             w!("Rust Shot — Закреплённый снимок"),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             px,
             py,
             w as i32,
@@ -79,10 +110,12 @@ pub fn open_pinned_screenshot(img: CapturedImage, screen_x: i32, screen_y: i32) 
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
+            None,
         )
     } {
         unsafe {
+            (*ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let corner: u32 = 2; // DWMWCP_ROUND
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -90,6 +123,7 @@ pub fn open_pinned_screenshot(img: CapturedImage, screen_x: i32, screen_y: i32) 
                 &corner as *const _ as *const c_void,
                 4,
             );
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         crate::shot::overlay::force_foreground_window(hwnd, true);
     } else {
@@ -171,6 +205,7 @@ impl PinState {
             if rt.EndDraw(None, None).is_err() {
                 self.target = None;
                 self.bitmap = None;
+                self.border_brush = None;
             }
         }
         Ok(())
@@ -178,14 +213,6 @@ impl PinState {
 }
 
 unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut PinState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -196,14 +223,19 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => LRESULT(HTCAPTION as isize), // Drag anywhere to move!
         WM_NCLBUTTONDBLCLK | WM_LBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_RBUTTONDOWN => {
+            let _ = (st,);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
-            st.zoom = (st.zoom + if delta > 0.0 { 0.1 } else { -0.1 }).clamp(0.3, 3.0);
-            let nw = ((st.img.width as f32) * st.zoom).round().clamp(60.0, 2200.0) as u32;
-            let nh = ((st.img.height as f32) * st.zoom).round().clamp(40.0, 1400.0) as u32;
+            let iw = st.img.width.max(1) as f32;
+            let ih = st.img.height.max(1) as f32;
+            let max_z = (2200.0 / iw).min(1400.0 / ih).clamp(0.3, 3.0);
+            let min_z = (60.0 / iw).max(40.0 / ih).min(max_z);
+            st.zoom = (st.zoom + if delta > 0.0 { 0.1 } else { -0.1 }).clamp(min_z, max_z);
+            let nw = ((iw * st.zoom).round() as u32).max(40);
+            let nh = ((ih * st.zoom).round() as u32).max(30);
             st.width = nw;
             st.height = nh;
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, nw as i32, nh as i32, SWP_NOMOVE | SWP_NOACTIVATE);
@@ -217,6 +249,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             if vk == VK_ESCAPE.0 {
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
             } else if ctrl && vk == VK_C.0 {
                 let _ = st.img.copy_to_clipboard();
@@ -229,8 +262,8 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

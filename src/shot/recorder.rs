@@ -13,7 +13,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -21,6 +24,14 @@ use crate::shot::capture::{capture_rect, next_shot_path, CapturedImage};
 use crate::window::navigate_from_taskbar;
 
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct RecordingActiveGuard;
+
+impl Drop for RecordingActiveGuard {
+    fn drop(&mut self) {
+        RECORDING_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 struct RecPillState {
     hwnd: HWND,
@@ -49,13 +60,41 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
     let stop_worker = stop_flag.clone();
     let main_raw = main_hwnd.0 as isize;
 
-    // Position the floating REC pill cleanly above (or below) the recorded region
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let px = ((rect.left + rect.right) / 2 - REC_W / 2).clamp(10, sw - REC_W - 10);
-    let py = if rect.top > REC_H + 16 {
+    // Position the floating REC pill inside the target monitor work area (above, below, or top-right)
+    let work = unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: (rect.left + rect.right) / 2,
+                y: (rect.top + rect.bottom) / 2,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(800),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+            }
+        }
+    };
+    let min_x = work.left + 10;
+    let max_x = (work.right - REC_W - 10).max(min_x);
+    let px = ((rect.left + rect.right) / 2 - REC_W / 2).clamp(min_x, max_x);
+    let py = if rect.top - REC_H - 10 >= work.top + 6 {
         rect.top - REC_H - 10
-    } else {
+    } else if rect.bottom + REC_H + 10 <= work.bottom - 6 {
         rect.bottom + 10
+    } else {
+        // Fullscreen region: keep Stop pill clearly visible at top of monitor work area
+        // (DWM WDA_EXCLUDEFROMCAPTURE hides it from BitBlt frames!)
+        work.top + 14
     };
 
     let pill_raw = create_rec_pill(px, py, stop_flag)
@@ -63,10 +102,11 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
         .unwrap_or(0);
 
     std::thread::spawn(move || {
+        let _active_guard = RecordingActiveGuard;
         let rw = (rect.right - rect.left).max(16);
         let rh = (rect.bottom - rect.top).max(16);
-        // Scale down very large captures to max 960px wide so GIF stays fast & lightweight
-        let scale_div = if rw > 960 { 2 } else { 1 };
+        // Scale down large horizontal or tall vertical captures so GIF stays fast & bounded in RAM
+        let scale_div = if rw > 960 || rh > 720 { 2 } else { 1 };
         let mut frames: Vec<CapturedImage> = Vec::with_capacity(120);
         let start = Instant::now();
 
@@ -104,8 +144,6 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
                 }
             }
         }
-
-        RECORDING_ACTIVE.store(false, Ordering::SeqCst);
     });
 }
 
@@ -344,12 +382,12 @@ fn create_rec_pill(x: i32, y: i32, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
         utf16_buf: Vec::with_capacity(64),
     });
     let ptr = Box::into_raw(st);
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             cls,
             w!("Rust Shot REC"),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             x,
             y,
             REC_W,
@@ -357,9 +395,22 @@ fn create_rec_pill(x: i32, y: i32, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
+            None,
         )
-        .ok()?
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(_) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return None;
+        }
     };
     unsafe {
         let corner: u32 = 2;
@@ -369,6 +420,9 @@ fn create_rec_pill(x: i32, y: i32, stop_flag: Arc<AtomicBool>) -> Option<HWND> {
             &corner as *const _ as *const c_void,
             4,
         );
+        // Exclude the floating Stop pill from screen capture on Win10 2004+ / Win11!
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetTimer(hwnd, 1, 500, None);
     }
     Some(hwnd)
@@ -380,14 +434,6 @@ unsafe extern "system" fn rec_pill_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut RecPillState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RecPillState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -402,6 +448,7 @@ unsafe extern "system" fn rec_pill_proc(
         }
         WM_LBUTTONDOWN => {
             st.stop_flag.store(true, Ordering::SeqCst);
+            let _ = (st,);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -443,7 +490,12 @@ unsafe extern "system" fn rec_pill_proc(
                 rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: REC_W as f32, bottom: REC_H as f32 }, bg);
                 rt.DrawRectangle(&D2D_RECT_F { left: 1.0, top: 1.0, right: REC_W as f32 - 1.0, bottom: REC_H as f32 - 1.0 }, red, 1.5, None);
                 rt.DrawText(&st.utf16_buf, &st.fmt, &D2D_RECT_F { left: 0.0, top: 0.0, right: REC_W as f32, bottom: REC_H as f32 }, txt, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                let _ = rt.EndDraw(None, None);
+                if rt.EndDraw(None, None).is_err() {
+                    st.target = None;
+                    st.b_bg = None;
+                    st.b_red = None;
+                    st.b_text = None;
+                }
             }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
@@ -451,8 +503,8 @@ unsafe extern "system" fn rec_pill_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, 1);
             st.stop_flag.store(true, Ordering::SeqCst);
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

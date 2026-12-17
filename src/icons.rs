@@ -85,8 +85,17 @@ pub unsafe fn hicon_to_d2d_bitmap_sized(
 
     let mut bits_ptr: *mut c_void = std::ptr::null_mut();
     let hdc = CreateCompatibleDC(None);
-    let hbmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+    if hdc.is_invalid() {
+        return None;
+    }
+    let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return None;
+    };
     if hbmp.is_invalid() || bits_ptr.is_null() {
+        if !hbmp.is_invalid() {
+            let _ = DeleteObject(hbmp);
+        }
         let _ = DeleteDC(hdc);
         return None;
     }
@@ -136,15 +145,18 @@ pub unsafe fn hicon_to_d2d_bitmap_sized(
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    let rt: ID2D1RenderTarget = target.cast().ok()?;
-    let bmp = rt
-        .CreateBitmap(
-            D2D_SIZE_U { width: size as u32, height: size as u32 },
+    let bmp = target.cast::<ID2D1RenderTarget>().ok().and_then(|rt| {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: size as u32,
+                height: size as u32,
+            },
             Some(slice.as_ptr() as *const c_void),
             (size * 4) as u32,
             &props,
         )
-        .ok();
+        .ok()
+    });
 
     let _ = DeleteObject(hbmp);
     let _ = DeleteDC(hdc);
@@ -172,11 +184,17 @@ pub unsafe fn render_hicon_bgra32(hicon_val: isize) -> Option<Box<IconBgra32>> {
 
     let mut bits_ptr: *mut c_void = std::ptr::null_mut();
     let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
     let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
         let _ = DeleteDC(hdc);
         return None;
     };
     if hbmp.is_invalid() || bits_ptr.is_null() {
+        if !hbmp.is_invalid() {
+            let _ = DeleteObject(hbmp);
+        }
         let _ = DeleteDC(hdc);
         return None;
     }

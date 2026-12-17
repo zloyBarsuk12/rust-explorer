@@ -32,13 +32,21 @@ pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
             return false;
         };
         let ptr = GlobalLock(hmem);
-        if !ptr.is_null() {
+        let ok = if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0));
-        }
+            if SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(hmem);
+                false
+            }
+        } else {
+            let _ = GlobalFree(hmem);
+            false
+        };
         let _ = CloseClipboard();
-        true
+        ok
     }
 }
 
@@ -69,7 +77,7 @@ pub fn clipboard_copy_files(hwnd: HWND, paths: &[PathBuf], is_cut: bool) -> bool
             return false;
         };
         let ptr = GlobalLock(hmem) as *mut u8;
-        if !ptr.is_null() {
+        let hdrop_ok = if !ptr.is_null() {
             let df = ptr as *mut DROPFILES;
             (*df).pFiles = dropfiles_size as u32;
             (*df).fWide = TRUE;
@@ -79,24 +87,38 @@ pub fn clipboard_copy_files(hwnd: HWND, paths: &[PathBuf], is_cut: bool) -> bool
                 wide.len() * 2,
             );
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0));
-        }
+            if SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(hmem);
+                false
+            }
+        } else {
+            let _ = GlobalFree(hmem);
+            false
+        };
 
         // Preferred DropEffect: 1 = DROPEFFECT_COPY, 2 = DROPEFFECT_MOVE
-        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        if fmt != 0 {
-            if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
-                let eptr = GlobalLock(heff) as *mut u32;
-                if !eptr.is_null() {
-                    *eptr = if is_cut { 2 } else { 1 };
-                    let _ = GlobalUnlock(heff);
-                    let _ = SetClipboardData(fmt, HANDLE(heff.0));
+        if hdrop_ok {
+            let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if fmt != 0 {
+                if let Ok(heff) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) {
+                    let eptr = GlobalLock(heff) as *mut u32;
+                    if !eptr.is_null() {
+                        *eptr = if is_cut { 2 } else { 1 };
+                        let _ = GlobalUnlock(heff);
+                        if SetClipboardData(fmt, HANDLE(heff.0)).is_err() {
+                            let _ = GlobalFree(heff);
+                        }
+                    } else {
+                        let _ = GlobalFree(heff);
+                    }
                 }
             }
         }
 
         let _ = CloseClipboard();
-        true
+        hdrop_ok
     }
 }
 
@@ -142,9 +164,6 @@ pub fn clipboard_paste_files(hwnd: HWND, dest_dir: &Path) -> Result<usize> {
             }
         }
 
-        if is_move {
-            let _ = EmptyClipboard();
-        }
         let _ = CloseClipboard();
     }
 
@@ -152,6 +171,12 @@ pub fn clipboard_paste_files(hwnd: HWND, dest_dir: &Path) -> Result<usize> {
     for src in paths {
         let Some(fname) = src.file_name() else { continue };
         let mut dst = dest_dir.join(fname);
+        if is_move && dst == src {
+            continue;
+        }
+        if src.is_dir() && is_same_or_descendant_dir(&src, dest_dir) {
+            continue;
+        }
         if dst == src || dst.exists() {
             dst = unique_dest_path(dest_dir, &src);
         }
@@ -170,6 +195,14 @@ pub fn clipboard_paste_files(hwnd: HWND, dest_dir: &Path) -> Result<usize> {
                 };
             }
             done += 1;
+        }
+    }
+    if is_move && done > 0 {
+        unsafe {
+            if OpenClipboard(hwnd).is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
         }
     }
     Ok(done)
@@ -205,8 +238,68 @@ fn unique_dest_path(dest_dir: &Path, src: &Path) -> PathBuf {
     dest_dir.join(format!("{}_copy{}", stem, ext))
 }
 
+/// Returns `true` if `target` is the same directory as `src_dir` or lies inside `src_dir`,
+/// preventing infinite recursive directory copy/move into itself or a child subfolder.
+pub fn is_same_or_descendant_dir(src_dir: &Path, target: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        std::fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let s = norm(src_dir);
+    let mut t = norm(target);
+    // Walk up if `target` does not exist yet so canonicalize resolves existing ancestor
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            if let Ok(cp) = std::fs::canonicalize(parent) {
+                if let Some(name) = target.file_name() {
+                    t = cp.join(name);
+                } else {
+                    t = cp;
+                }
+            }
+        }
+    }
+    let s_low = s
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    let t_low = t
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if s_low.is_empty() || t_low.is_empty() {
+        return false;
+    }
+    if t_low == s_low {
+        return true;
+    }
+    t_low
+        .strip_prefix(&s_low)
+        .is_some_and(|rem| rem.starts_with('\\') || rem.starts_with('/'))
+}
+
 fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
+    let sym_meta = std::fs::symlink_metadata(src)?;
+    if sym_meta.file_type().is_symlink() {
+        if src.is_dir() {
+            // Never recurse into NTFS directory junctions / symlinks to avoid infinite cycles
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Directory symlink/junction skipped",
+            ));
+        }
+        return std::fs::copy(src, dst).map(|_| ());
+    }
+    if sym_meta.is_dir() {
+        if is_same_or_descendant_dir(src, dst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Cannot copy a directory into itself or its subdirectory",
+            ));
+        }
         std::fs::create_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
@@ -221,7 +314,10 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Sends file/folder to Windows Recycle Bin (or deletes permanently if `permanent == true`).
 pub fn trash_or_delete(hwnd: HWND, path: &Path, permanent: bool) -> bool {
-    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = abs.to_string_lossy();
+    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+    let mut wide: Vec<u16> = clean_str.encode_utf16().collect();
     wide.push(0);
     wide.push(0); // double-null required by SHFileOperationW
 
@@ -485,6 +581,36 @@ mod tests {
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
+
+    #[test]
+    fn prevents_self_descendant_copy_and_silent_overwrite() {
+        let root = std::env::temp_dir().join(format!("rust_exp_ops_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("alpha");
+        let sub_dir = src_dir.join("child");
+        let peer_dir = root.join("beta");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&peer_dir).unwrap();
+
+        assert!(is_same_or_descendant_dir(&src_dir, &src_dir));
+        assert!(is_same_or_descendant_dir(&src_dir, &sub_dir));
+        assert!(is_same_or_descendant_dir(&src_dir, &sub_dir.join("new_grandchild")));
+        assert!(!is_same_or_descendant_dir(&src_dir, &peer_dir));
+
+        // Reject copying a directory into its own child directory
+        assert_eq!(copy_or_move_paths(std::slice::from_ref(&src_dir), &sub_dir, false), 0);
+
+        // Copying a file twice into `peer_dir` must create `- копия` instead of silently overwriting
+        let f1 = src_dir.join("note.txt");
+        std::fs::write(&f1, b"first").unwrap();
+        assert_eq!(copy_or_move_paths(std::slice::from_ref(&f1), &peer_dir, false), 1);
+        std::fs::write(&f1, b"second").unwrap();
+        assert_eq!(copy_or_move_paths(std::slice::from_ref(&f1), &peer_dir, false), 1);
+        assert_eq!(std::fs::read(peer_dir.join("note.txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(peer_dir.join("note - копия.txt")).unwrap(), b"second");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Compresses one or more files/folders into a `.zip` archive in `dest_dir` using native Windows `tar.exe` (libarchive).
@@ -559,11 +685,16 @@ pub fn copy_or_move_paths(paths: &[PathBuf], dest_dir: &Path, is_move: bool) -> 
     let mut count = 0usize;
     for src in paths {
         if let Some(name) = src.file_name() {
+            if src.is_dir() && is_same_or_descendant_dir(src, dest_dir) {
+                continue;
+            }
             let mut dst = dest_dir.join(name);
             if dst == *src {
                 if is_move {
                     continue;
                 }
+                dst = unique_dest_path(dest_dir, src);
+            } else if dst.exists() {
                 dst = unique_dest_path(dest_dir, src);
             }
             if is_move {

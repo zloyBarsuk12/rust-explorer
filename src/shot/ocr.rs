@@ -44,7 +44,8 @@ pub fn recognize_text_windows_ocr(img: &CapturedImage) -> Result<OcrResult, Stri
 fn run_winrt_ocr_ps(png_path: &Path) -> Result<String, String> {
     let escaped = png_path.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        "$ErrorActionPreference = 'Stop'; \
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
         function Await($op, $t) {{ $m = $asTaskGeneric.MakeGenericMethod($t); $task = $m.Invoke($null, @($op)); $task.Wait(); $task.Result }}; \
@@ -53,9 +54,18 @@ fn run_winrt_ocr_ps(png_path: &Path) -> Result<String, String> {
         [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime] | Out-Null; \
         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{}')) ([Windows.Storage.StorageFile]); \
         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
-        $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
-        $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+        try {{ \
+            $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
+            $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+        }} finally {{ \
+            if ($null -ne $stream) {{ $stream.Dispose() }} \
+        }}; \
         $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
+        if ($null -eq $ocr) {{ \
+            $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1; \
+            if ($null -ne $lang) {{ $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }} \
+        }}; \
+        if ($null -eq $ocr) {{ throw 'В системе не установлен языковой пакет Windows OCR' }}; \
         $res = Await ($ocr.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
         Write-Output $res.Text",
         escaped
@@ -109,7 +119,11 @@ fn copy_text_to_clipboard(text: &str) {
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+                if SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_err() {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
             }
         }
         let _ = CloseClipboard();

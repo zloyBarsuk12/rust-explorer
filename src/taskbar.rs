@@ -2230,10 +2230,19 @@ impl TaskbarState {
         let inline_tray_cnt = tray_icons.len().min(inline_tray_max);
         let inline_tray_reserve = (inline_tray_cnt as f32) * 30.0;
         let has_media_meta = !self.now_playing.title.is_empty() || !self.now_playing.artist.is_empty();
+        let periph_reserve = if self.settings.widget_periph_battery {
+            let n = get_periph_snapshot().devices.len();
+            if n > 0 { 26.0 + (n as f32) * 58.0 } else { 0.0 }
+        } else {
+            0.0
+        };
         let widgets_reserve = (if self.settings.widget_cpu_ram { 138.0 } else { 0.0 })
             + (if self.settings.widget_media { if has_media_meta { 206.0 } else { 90.0 } } else { 0.0 })
-            + (if self.settings.widget_weather { 74.0 } else { 0.0 });
-        let max_apps_space = (w - 295.0 - inline_tray_reserve - widgets_reserve - start_w).max(80.0);
+            + (if self.settings.widget_weather { 74.0 } else { 0.0 })
+            + (if self.settings.widget_thermal { 118.0 } else { 0.0 })
+            + periph_reserve;
+        let right_cluster_reserve = 295.0 + inline_tray_reserve + widgets_reserve;
+        let max_apps_space = (w - right_cluster_reserve - start_w).max(80.0);
         let max_slots = (max_apps_space / (item_w + 6.0)).floor() as usize;
         let vis_pinned = unrunning_pinned.len().min(max_slots);
         let vis_running = groups.len().min(max_slots.saturating_sub(vis_pinned));
@@ -2241,7 +2250,8 @@ impl TaskbarState {
         let total_strip_w = start_w + 10.0 + (total_items as f32) * (item_w + 6.0);
 
         let mut x = if self.settings.taskbar_style == TaskbarStyle::FullWidth {
-            ((w - total_strip_w) * 0.5).max(14.0)
+            let max_strip_left = (w - right_cluster_reserve - total_strip_w - 12.0).max(14.0);
+            ((w - total_strip_w) * 0.5).clamp(14.0, max_strip_left)
         } else {
             12.0
         };
@@ -3146,8 +3156,12 @@ impl TaskbarState {
         let hr = unsafe { target.EndDraw(None, None) };
         if hr.is_err() {
             self.target = None;
+            self.loaded_theme = None;
             self.icon_cache.clear();
+            self.dynamic_icon_bitmap_cache.clear();
+            self.pid_bitmap_cache.clear();
             self.pinned_icon_cache.clear();
+            self.overlay_icon_cache.clear();
         }
         Ok(())
     }
@@ -3332,7 +3346,10 @@ impl ControlCenterState {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: bar_l, top: mem_y + 30.0, right: fill_r, bottom: mem_y + 36.0 }, radiusX: 3.0, radiusY: 3.0 }, &b_accent);
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
@@ -3467,7 +3484,10 @@ impl CalendarState {
             self.draw_str(&target, &d_str, &center_fmt, r, if is_today { &b_accent } else { &b_text });
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
@@ -3773,6 +3793,7 @@ impl StartMenuState {
         let hr = unsafe { target.EndDraw(None, None) };
         if hr.is_err() {
             self.target = None;
+            self.loaded_theme = None;
             self.icon_cache.clear();
         }
         Ok(())
@@ -4154,7 +4175,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_APP_TRAY_TOAST => {
-            if let Some(toast) = take_pending_toast() {
+            while let Some(toast) = take_pending_toast() {
                 if toast.pid != 0 && toast.pid != std::process::id() {
                     let fam = get_process_exe_path(toast.pid)
                         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))

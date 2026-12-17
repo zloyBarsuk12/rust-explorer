@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::{
@@ -115,15 +116,21 @@ impl TrayIconEntry {
     }
 
     pub fn icon_cache_key(&self) -> isize {
-        if self.hicon != 0 && self.icon_gen != 0 {
-            ((self.icon_gen & 0x3FFF_FFFF) as isize) | 0x4000_0000
-        } else if self.hicon != 0 {
-            self.hicon
-        } else if self.pid != 0 {
-            -(self.pid as isize)
-        } else {
-            self.hwnd_raw
-        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(self.source as u8 as u64);
+        mix(self.hwnd_raw as u64);
+        mix(self.u_id as u64);
+        mix(self.hicon as u64);
+        mix(self.icon_gen);
+        mix(self.pid as u64);
+        let k = h as isize;
+        if k == 0 { 1 } else { k }
     }
 }
 
@@ -136,15 +143,21 @@ pub struct TrayToast {
     pub body: String,
 }
 
+struct OverlayRecord {
+    pid: u32,
+    family: String,
+    hicon: isize,
+    icon_gen: u64,
+    desc: String,
+}
+
 static TRAY_ICONS: Mutex<Vec<TrayIconEntry>> = Mutex::new(Vec::new());
-static PENDING_TOAST: Mutex<Option<TrayToast>> = Mutex::new(None);
-static OVERLAY_ICONS: Mutex<Option<HashMap<isize, (isize, u64)>>> = Mutex::new(None);
-static OVERLAY_ICONS_BY_PID: Mutex<Option<HashMap<u32, (isize, u64)>>> = Mutex::new(None);
-static OVERLAY_ICONS_BY_EXE: Mutex<Option<HashMap<String, (isize, u64)>>> = Mutex::new(None);
-static OVERLAY_DESCS: Mutex<Option<HashMap<isize, String>>> = Mutex::new(None);
-static OVERLAY_DESCS_BY_PID: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
-static OVERLAY_DESCS_BY_EXE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static PENDING_TOAST: Mutex<VecDeque<TrayToast>> = Mutex::new(VecDeque::new());
+static OVERLAY_RECORDS: Mutex<Option<HashMap<isize, OverlayRecord>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
+static TRAY_HOST_CREATE_LOCK: Mutex<()> = Mutex::new(());
+static SUPPLEMENTAL_TRAY_CACHE: Mutex<Option<(Instant, Vec<TrayIconEntry>)>> = Mutex::new(None);
+static SUPPLEMENTAL_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static HOST_NATIVE_TRAY_WHEN_HIDDEN: AtomicBool = AtomicBool::new(true);
 static EXPLORER_DESKTOP_BOOTING: AtomicBool = AtomicBool::new(false);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -175,14 +188,33 @@ pub fn set_tray_host_hide_windows_bar(hide_windows_bar: bool) {
     }
 }
 
+fn prune_dead_overlays(map: &mut HashMap<isize, OverlayRecord>) {
+    map.retain(|&h, rec| {
+        let alive = unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() };
+        if !alive && rec.hicon != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(rec.hicon as *mut c_void));
+            }
+            rec.hicon = 0;
+        }
+        alive
+    });
+}
+
 pub fn get_overlay_icon(hwnd: HWND) -> (isize, u64) {
     if hwnd.0.is_null() {
         return (0, 0);
     }
-    OVERLAY_ICONS
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).copied()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return (0, 0);
+    };
+    let Some(map) = guard.as_mut() else {
+        return (0, 0);
+    };
+    prune_dead_overlays(map);
+    map.get(&(hwnd.0 as isize))
+        .filter(|r| r.hicon != 0)
+        .map(|r| (r.hicon, r.icon_gen))
         .unwrap_or((0, 0))
 }
 
@@ -190,10 +222,17 @@ pub fn get_overlay_icon_by_pid(pid: u32) -> (isize, u64) {
     if pid == 0 {
         return (0, 0);
     }
-    OVERLAY_ICONS_BY_PID
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).copied()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return (0, 0);
+    };
+    let Some(map) = guard.as_mut() else {
+        return (0, 0);
+    };
+    prune_dead_overlays(map);
+    map.values()
+        .filter(|r| r.pid == pid && r.hicon != 0)
+        .max_by_key(|r| r.icon_gen)
+        .map(|r| (r.hicon, r.icon_gen))
         .unwrap_or((0, 0))
 }
 
@@ -202,10 +241,17 @@ pub fn get_overlay_icon_by_exe(exe_name_low: &str) -> (isize, u64) {
     if fam.is_empty() {
         return (0, 0);
     }
-    OVERLAY_ICONS_BY_EXE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(fam).copied()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return (0, 0);
+    };
+    let Some(map) = guard.as_mut() else {
+        return (0, 0);
+    };
+    prune_dead_overlays(map);
+    map.values()
+        .filter(|r| r.family == fam && r.hicon != 0)
+        .max_by_key(|r| r.icon_gen)
+        .map(|r| (r.hicon, r.icon_gen))
         .unwrap_or((0, 0))
 }
 
@@ -213,20 +259,33 @@ pub fn get_overlay_description(hwnd: HWND) -> Option<String> {
     if hwnd.0.is_null() {
         return None;
     }
-    OVERLAY_DESCS
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&(hwnd.0 as isize)).cloned()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return None;
+    };
+    let Some(map) = guard.as_mut() else {
+        return None;
+    };
+    prune_dead_overlays(map);
+    map.get(&(hwnd.0 as isize))
+        .filter(|r| !r.desc.is_empty())
+        .map(|r| r.desc.clone())
 }
 
 pub fn get_overlay_description_by_pid(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    OVERLAY_DESCS_BY_PID
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).cloned()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return None;
+    };
+    let Some(map) = guard.as_mut() else {
+        return None;
+    };
+    prune_dead_overlays(map);
+    map.values()
+        .filter(|r| r.pid == pid && !r.desc.is_empty())
+        .max_by_key(|r| r.icon_gen)
+        .map(|r| r.desc.clone())
 }
 
 pub fn get_overlay_description_by_exe(exe_name_low: &str) -> Option<String> {
@@ -234,10 +293,17 @@ pub fn get_overlay_description_by_exe(exe_name_low: &str) -> Option<String> {
     if fam.is_empty() {
         return None;
     }
-    OVERLAY_DESCS_BY_EXE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|m| m.get(fam).cloned()))
+    let Ok(mut guard) = OVERLAY_RECORDS.lock() else {
+        return None;
+    };
+    let Some(map) = guard.as_mut() else {
+        return None;
+    };
+    prune_dead_overlays(map);
+    map.values()
+        .filter(|r| r.family == fam && !r.desc.is_empty())
+        .max_by_key(|r| r.icon_gen)
+        .map(|r| r.desc.clone())
 }
 
 unsafe fn find_foreign_shell_tray_hwnds() -> Vec<HWND> {
@@ -332,44 +398,44 @@ pub fn notify_shell_toast(title: &str, body: &str) {
 }
 
 pub fn notify_shell_toast_app(app_name: &str, title: &str, body: &str) {
-    if let Ok(mut g) = PENDING_TOAST.lock() {
-        *g = Some(TrayToast {
-            owner_hwnd: 0,
-            pid: std::process::id(),
-            app_name: app_name.to_string(),
-            title: title.to_string(),
-            body: body.to_string(),
-        });
+    push_tray_toast(TrayToast {
+        owner_hwnd: 0,
+        pid: std::process::id(),
+        app_name: app_name.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+    });
+}
+
+fn resolve_pid_and_family_for_hwnd(target_hwnd_raw: isize) -> (u32, String) {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
     }
-    let tb = NOTIFY_TB_HWND.load(Ordering::Relaxed);
-    if tb != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                HWND(tb as *mut c_void),
-                WM_APP_TRAY_TOAST,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
-    }
+    let family = if pid != 0 {
+        get_process_exe_path(pid)
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+            .map(|exe_low| canonical_app_family(&exe_low).to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (pid, family)
 }
 
 fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
     if target_hwnd_raw == 0 {
         return;
     }
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
-    }
-    let mut new_entry: (isize, u64) = (0, 0);
-    if let Ok(mut guard) = OVERLAY_ICONS.lock() {
+    let (pid, family) = resolve_pid_and_family_for_hwnd(target_hwnd_raw);
+    if let Ok(mut guard) = OVERLAY_RECORDS.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
+        prune_dead_overlays(map);
         if raw_hicon == 0 {
-            if let Some((old, _)) = map.remove(&target_hwnd_raw) {
-                if old != 0 {
+            if let Some(old_rec) = map.remove(&target_hwnd_raw) {
+                if old_rec.hicon != 0 {
                     unsafe {
-                        let _ = DestroyIcon(HICON(old as *mut c_void));
+                        let _ = DestroyIcon(HICON(old_rec.hicon as *mut c_void));
                     }
                 }
             }
@@ -381,69 +447,29 @@ fn handle_set_overlay_icon(target_hwnd_raw: isize, raw_hicon: isize) {
             };
             if copied != 0 {
                 let gen_id = OVERLAY_GEN.fetch_add(1, Ordering::Relaxed);
-                new_entry = (copied, gen_id);
-                if let Some((old, _)) = map.insert(target_hwnd_raw, new_entry) {
-                    if old != 0 {
+                if let Some(rec) = map.get_mut(&target_hwnd_raw) {
+                    if rec.hicon != 0 {
                         unsafe {
-                            let _ = DestroyIcon(HICON(old as *mut c_void));
+                            let _ = DestroyIcon(HICON(rec.hicon as *mut c_void));
                         }
                     }
-                }
-            }
-        }
-        // Prune dead windows so the map never grows
-        map.retain(|&h, &mut (ic, _)| {
-            let alive = unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() };
-            if !alive && ic != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(ic as *mut c_void));
-                }
-            }
-            alive
-        });
-    }
-    if raw_hicon == 0 {
-        if let Ok(mut dg) = OVERLAY_DESCS.lock() {
-            if let Some(m) = dg.as_mut() {
-                m.remove(&target_hwnd_raw);
-            }
-        }
-    }
-    if pid != 0 {
-        if let Ok(mut pguard) = OVERLAY_ICONS_BY_PID.lock() {
-            let pmap = pguard.get_or_insert_with(HashMap::new);
-            if raw_hicon == 0 {
-                pmap.remove(&pid);
-            } else if new_entry.0 != 0 {
-                pmap.insert(pid, new_entry);
-            }
-        }
-        if raw_hicon == 0 {
-            if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
-                if let Some(m) = dp.as_mut() {
-                    m.remove(&pid);
-                }
-            }
-        }
-        if let Some(exe_low) = get_process_exe_path(pid)
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-        {
-            let fam = canonical_app_family(&exe_low).to_string();
-            if !fam.is_empty() {
-                if let Ok(mut eguard) = OVERLAY_ICONS_BY_EXE.lock() {
-                    let emap = eguard.get_or_insert_with(HashMap::new);
-                    if raw_hicon == 0 {
-                        emap.remove(&fam);
-                    } else if new_entry.0 != 0 {
-                        emap.insert(fam.clone(), new_entry);
+                    rec.pid = pid;
+                    if !family.is_empty() {
+                        rec.family = family;
                     }
-                }
-                if raw_hicon == 0 {
-                    if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
-                        if let Some(m) = de.as_mut() {
-                            m.remove(&fam);
-                        }
-                    }
+                    rec.hicon = copied;
+                    rec.icon_gen = gen_id;
+                } else {
+                    map.insert(
+                        target_hwnd_raw,
+                        OverlayRecord {
+                            pid,
+                            family,
+                            hicon: copied,
+                            icon_gen: gen_id,
+                            desc: String::new(),
+                        },
+                    );
                 }
             }
         }
@@ -468,55 +494,52 @@ fn handle_set_overlay_alt(target_hwnd_raw: isize, atom_lparam: isize) {
         String::new()
     };
 
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(HWND(target_hwnd_raw as *mut c_void), Some(&mut pid));
-    }
-
-    if let Ok(mut dg) = OVERLAY_DESCS.lock() {
-        let m = dg.get_or_insert_with(HashMap::new);
+    let (pid, family) = resolve_pid_and_family_for_hwnd(target_hwnd_raw);
+    if let Ok(mut guard) = OVERLAY_RECORDS.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        prune_dead_overlays(map);
         if desc.is_empty() {
-            m.remove(&target_hwnd_raw);
-        } else {
-            m.insert(target_hwnd_raw, desc.clone());
-        }
-        m.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut c_void)).as_bool() });
-    }
-    if pid != 0 {
-        if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
-            let m = dp.get_or_insert_with(HashMap::new);
-            if desc.is_empty() {
-                m.remove(&pid);
+            let remove_entry = if let Some(rec) = map.get_mut(&target_hwnd_raw) {
+                rec.desc.clear();
+                rec.hicon == 0
             } else {
-                m.insert(pid, desc.clone());
+                false
+            };
+            if remove_entry {
+                map.remove(&target_hwnd_raw);
             }
-        }
-        if let Some(exe_low) = get_process_exe_path(pid)
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-        {
-            let fam = canonical_app_family(&exe_low).to_string();
-            if !fam.is_empty() {
-                if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
-                    let m = de.get_or_insert_with(HashMap::new);
-                    if desc.is_empty() {
-                        m.remove(&fam);
-                    } else {
-                        m.insert(fam, desc);
-                    }
-                }
+        } else if let Some(rec) = map.get_mut(&target_hwnd_raw) {
+            rec.pid = pid;
+            if !family.is_empty() {
+                rec.family = family;
             }
+            rec.desc = desc;
+        } else {
+            map.insert(
+                target_hwnd_raw,
+                OverlayRecord {
+                    pid,
+                    family,
+                    hicon: 0,
+                    icon_gen: OVERLAY_GEN.fetch_add(1, Ordering::Relaxed),
+                    desc,
+                },
+            );
         }
     }
     notify_ui_refresh();
 }
 
 pub fn take_pending_toast() -> Option<TrayToast> {
-    PENDING_TOAST.lock().ok().and_then(|mut g| g.take())
+    PENDING_TOAST.lock().ok().and_then(|mut q| q.pop_front())
 }
 
 fn push_tray_toast(toast: TrayToast) {
-    if let Ok(mut g) = PENDING_TOAST.lock() {
-        *g = Some(toast);
+    if let Ok(mut q) = PENDING_TOAST.lock() {
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back(toast);
     }
     let tb = NOTIFY_TB_HWND.load(Ordering::Relaxed);
     if tb != 0 {
@@ -827,7 +850,13 @@ unsafe extern "system" fn taskband_proc(
 }
 
 fn try_create_native_tray_host() {
-    if TRAY_HOST_HWND.load(Ordering::Relaxed) != 0 {
+    if TRAY_HOST_HWND.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Ok(_create_guard) = TRAY_HOST_CREATE_LOCK.lock() else {
+        return;
+    };
+    if TRAY_HOST_HWND.load(Ordering::Acquire) != 0 {
         return;
     }
     if EXPLORER_DESKTOP_BOOTING.load(Ordering::Relaxed) {
@@ -974,41 +1003,15 @@ pub fn destroy_tray_host() {
             let _ = DestroyWindow(HWND(recv_raw as *mut c_void));
         }
     }
-    if let Ok(mut eguard) = OVERLAY_ICONS_BY_EXE.lock() {
-        if let Some(emap) = eguard.as_mut() {
-            emap.clear();
-        }
-    }
-    if let Ok(mut guard) = OVERLAY_ICONS.lock() {
+    if let Ok(mut guard) = OVERLAY_RECORDS.lock() {
         if let Some(map) = guard.as_mut() {
-            for (_, (ic, _)) in map.drain() {
-                if ic != 0 {
+            for (_, rec) in map.drain() {
+                if rec.hicon != 0 {
                     unsafe {
-                        let _ = DestroyIcon(HICON(ic as *mut c_void));
+                        let _ = DestroyIcon(HICON(rec.hicon as *mut c_void));
                     }
                 }
             }
-        }
-    }
-    if let Ok(mut pguard) = OVERLAY_ICONS_BY_PID.lock() {
-        if let Some(pmap) = pguard.as_mut() {
-            pmap.clear();
-        }
-    }
-
-    if let Ok(mut dg) = OVERLAY_DESCS.lock() {
-        if let Some(m) = dg.as_mut() {
-            m.clear();
-        }
-    }
-    if let Ok(mut dp) = OVERLAY_DESCS_BY_PID.lock() {
-        if let Some(m) = dp.as_mut() {
-            m.clear();
-        }
-    }
-    if let Ok(mut de) = OVERLAY_DESCS_BY_EXE.lock() {
-        if let Some(m) = de.as_mut() {
-            m.clear();
         }
     }
 
@@ -1051,6 +1054,58 @@ pub fn rebroadcast_taskbar_created() {
 /// 3. Windows 11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes
 ///    (exact registered tray apps with real tooltips & `IsPromoted` ordering — zero helper junk!).
 /// 4. Strict hidden-window fallback only if tiers 1–3 return nothing.
+fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
+    const TTL: Duration = Duration::from_secs(5);
+    let mut need_refresh = true;
+    let cached = if let Ok(guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
+        if let Some((ts, ref items)) = *guard {
+            if ts.elapsed() < TTL {
+                need_refresh = false;
+            }
+            items.clone()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    if need_refresh
+        && SUPPLEMENTAL_REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        std::thread::spawn(|| {
+            let mut seen_pids = HashSet::new();
+            let mut seen_exes = HashSet::new();
+            let mut merged = collect_explorer_toolbar_icons();
+            for it in &merged {
+                if it.pid != 0 {
+                    seen_pids.insert(it.pid);
+                }
+                if let Some(ref p) = it.exe_path {
+                    seen_exes.insert(p.to_string_lossy().to_lowercase());
+                }
+            }
+            let win11 = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
+            merged.extend(win11);
+
+            let mut changed = false;
+            if let Ok(mut guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
+                let prev_len = guard.as_ref().map(|(_, v)| v.len()).unwrap_or(usize::MAX);
+                changed = prev_len != merged.len();
+                *guard = Some((Instant::now(), merged));
+            }
+            SUPPLEMENTAL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+            if changed {
+                notify_ui_refresh();
+            }
+        });
+    }
+
+    cached
+}
+
 pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
     if !is_hosting_tray() {
         try_create_native_tray_host();
@@ -1060,7 +1115,7 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
     let mut seen_pids: HashSet<u32> = HashSet::new();
     let mut seen_exes: HashSet<String> = HashSet::new();
 
-    // Tier 1: Native Shell_TrayWnd host
+    // Tier 1: Native Shell_TrayWnd host (in-memory, instant)
     if is_hosting_tray() {
         if let Ok(mut list) = TRAY_ICONS.lock() {
             list.retain(|it| {
@@ -1082,58 +1137,36 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
                 result.push(it.clone());
             }
         }
-        // If a foreign explorer.exe Shell_TrayWnd also exists (started after Rust Shell),
-        // merge any live icons registered on explorer's ToolbarWindow32!
-        for it in collect_explorer_toolbar_icons() {
-            let dup_pid = it.pid != 0 && seen_pids.contains(&it.pid);
-            let dup_exe = it
-                .exe_path
-                .as_ref()
-                .map(|p| seen_exes.contains(&p.to_string_lossy().to_lowercase()))
-                .unwrap_or(false);
-            if !dup_pid && !dup_exe {
-                if it.pid != 0 {
-                    seen_pids.insert(it.pid);
-                }
-                if let Some(ref p) = it.exe_path {
-                    seen_exes.insert(p.to_string_lossy().to_lowercase());
-                }
-                result.push(it);
+    }
+
+    // Tiers 2 & 3: Cached background snapshot of Explorer ToolbarWindow32 + Win11 NotifyIconSettings
+    // (never blocks the UI thread on cross-process memory or 2000+ registry/process syscalls!)
+    for it in get_cached_supplemental_tray_icons() {
+        if it.hwnd_raw != 0 && unsafe { !IsWindow(it.hwnd()).as_bool() } {
+            continue;
+        }
+        let dup_pid = it.pid != 0 && seen_pids.contains(&it.pid);
+        let dup_exe = it
+            .exe_path
+            .as_ref()
+            .map(|p| seen_exes.contains(&p.to_string_lossy().to_lowercase()))
+            .unwrap_or(false);
+        if !dup_pid && !dup_exe {
+            if it.pid != 0 {
+                seen_pids.insert(it.pid);
             }
+            if let Some(ref p) = it.exe_path {
+                seen_exes.insert(p.to_string_lossy().to_lowercase());
+            }
+            result.push(it);
         }
-        // Supplement remaining apps from Windows NotifyIconSettings
-        let extra = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
-        result.extend(extra);
-        return result;
     }
 
-    // Tier 2: Read live icons from Windows explorer.exe ToolbarWindow32 (Win10 / classic Win11)
-    let explorer_icons = collect_explorer_toolbar_icons();
-    for it in explorer_icons {
-        if it.pid != 0 {
-            seen_pids.insert(it.pid);
-        }
-        if let Some(ref p) = it.exe_path {
-            seen_exes.insert(p.to_string_lossy().to_lowercase());
-        }
-        result.push(it);
-    }
-
-    // Tier 3: Windows 11 22H2–24H2 exact tray registry (HKCU\Control Panel\NotifyIconSettings)
-    // intersected with currently running processes — clean, accurate, zero dummy/helper windows!
-    let win11_icons = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
-    for it in win11_icons {
-        if it.pid != 0 {
-            seen_pids.insert(it.pid);
-        }
-        if let Some(ref p) = it.exe_path {
-            seen_exes.insert(p.to_string_lossy().to_lowercase());
-        }
-        result.push(it);
-    }
-
-    // Tier 4: Strict fallback only when Tiers 2 and 3 yielded nothing at all
-    if result.is_empty() {
+    // Tier 4: Strict fallback only when not hosting tray and Tiers 2–3 have not yielded entries yet
+    if !is_hosting_tray()
+        && result.is_empty()
+        && !SUPPLEMENTAL_REFRESH_IN_FLIGHT.load(Ordering::Relaxed)
+    {
         result = collect_strict_background_tray_apps(visible_taskbar_pids);
     }
 
@@ -1183,8 +1216,21 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
     let mut seen_keys: HashSet<(isize, u32)> = HashSet::new();
 
     for tb in toolbars {
-        let count = unsafe { SendMessageW(tb, TB_BUTTONCOUNT, WPARAM(0), LPARAM(0)).0 };
-        if count <= 0 || count > 256 {
+        let mut count_res: usize = 0;
+        let sent_ok = unsafe {
+            SendMessageTimeoutW(
+                tb,
+                TB_BUTTONCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&mut count_res),
+            )
+            .0 != 0
+        };
+        let count = count_res as isize;
+        if !sent_ok || count <= 0 || count > 256 {
             continue;
         }
         let mut exp_pid: u32 = 0;
@@ -1217,8 +1263,18 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
             }
 
             for idx in 0..(count as usize) {
-                let ok = SendMessageW(tb, TB_GETBUTTON, WPARAM(idx), LPARAM(remote_buf as isize)).0;
-                if ok == 0 {
+                let mut btn_ok: usize = 0;
+                let sent = SendMessageTimeoutW(
+                    tb,
+                    TB_GETBUTTON,
+                    WPARAM(idx),
+                    LPARAM(remote_buf as isize),
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    Some(&mut btn_ok),
+                )
+                .0 != 0;
+                if !sent || btn_ok == 0 {
                     continue;
                 }
                 let mut btn = std::mem::zeroed::<TbButton64>();
@@ -1320,6 +1376,36 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
 
 // ---------------- TIER 3: WINDOWS 11 NOTIFYICONSETTINGS REGISTRY ----------------
 
+fn expand_percent_env_vars(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = std::env::var_os(var_name) {
+                    out.push_str(&val.to_string_lossy());
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            rest = after;
+        } else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn reg_query_string(hkey: HKEY, name: PCWSTR) -> Option<String> {
     let mut ty = REG_VALUE_TYPE(0);
     let mut len: u32 = 0;
@@ -1343,7 +1429,12 @@ fn reg_query_string(hkey: HKEY, name: PCWSTR) -> Option<String> {
         {
             return None;
         }
-        Some(decode_utf16_bytes(&buf[..len as usize]))
+        let decoded = decode_utf16_bytes(&buf[..len as usize]);
+        if ty == REG_EXPAND_SZ {
+            Some(expand_percent_env_vars(&decoded))
+        } else {
+            Some(decoded)
+        }
     }
 }
 
@@ -1560,7 +1651,7 @@ fn collect_win11_notify_icon_settings(
     let mut idx: u32 = 0;
 
     loop {
-        let mut name_buf = [0u16; 128];
+        let mut name_buf = [0u16; 256];
         let mut name_len: u32 = name_buf.len() as u32;
         let enum_res = unsafe {
             RegEnumKeyExW(
@@ -1574,12 +1665,15 @@ fn collect_win11_notify_icon_settings(
                 None,
             )
         };
-        if enum_res != ERROR_SUCCESS {
+        if enum_res == ERROR_NO_MORE_ITEMS {
             break;
         }
         idx += 1;
         if idx > 512 {
             break;
+        }
+        if enum_res != ERROR_SUCCESS {
+            continue;
         }
 
         let mut sub = HKEY::default();
@@ -2117,7 +2211,7 @@ unsafe extern "system" fn shell_tray_proc(
                                 if (flags & NIF_MESSAGE) != 0 {
                                     existing.callback_msg = cb_msg;
                                 }
-                                if (flags & NIF_ICON) != 0 && new_icon != 0 {
+                                if (flags & NIF_ICON) != 0 {
                                     if existing.hicon != 0 {
                                         let _ = DestroyIcon(HICON(existing.hicon as *mut c_void));
                                     }
@@ -2144,6 +2238,14 @@ unsafe extern "system" fn shell_tray_proc(
                                     existing.exe_path = exe_path;
                                 }
                                 existing.tooltip.clone()
+                            } else if hdr.dw_message == NIM_MODIFY {
+                                // Win32 Shell_NotifyIconW contract: return FALSE (0) when an app
+                                // sends NIM_MODIFY for an icon that hasn't been registered yet so
+                                // Electron / Qt / Steam / Bitrix re-send NIM_ADD with NIF_MESSAGE!
+                                if new_icon != 0 {
+                                    let _ = DestroyIcon(HICON(new_icon as *mut c_void));
+                                }
+                                return LRESULT(0);
                             } else {
                                 let mut hicon = new_icon;
                                 if hicon == 0 {
@@ -2286,5 +2388,37 @@ mod tests {
         assert_eq!(canonical_app_family("BitrixDesktop.exe".to_lowercase().as_str()), "bitrix24");
         assert_eq!(canonical_app_family("telegram.exe"), "telegram");
         assert_eq!(canonical_app_family("firefox.exe"), "firefox.exe");
+    }
+
+    #[test]
+    fn expands_percent_env_vars_and_avoids_cache_key_collisions() {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        assert_eq!(
+            expand_percent_env_vars("%SystemRoot%\\System32\\SecurityHealthSystray.exe"),
+            format!("{sys_root}\\System32\\SecurityHealthSystray.exe")
+        );
+        assert_eq!(expand_percent_env_vars("NoPercentHere"), "NoPercentHere");
+        assert_eq!(expand_percent_env_vars("Trailing%Unclosed"), "Trailing%Unclosed");
+
+        let mk_entry = |hwnd_raw: isize, u_id: u32, icon_gen: u64| TrayIconEntry {
+            hwnd_raw,
+            u_id,
+            callback_msg: 0,
+            hicon: 0x1234,
+            icon_gen,
+            tooltip: String::new(),
+            raw_tooltip: String::new(),
+            hidden: false,
+            version: 0,
+            pid: 100,
+            guid: None,
+            exe_path: None,
+            source: TrayIconSource::NativeHost,
+        };
+        let e1 = mk_entry(0x10020, 1, 1);
+        let e2 = mk_entry(0x10020, 2, 1);
+        let e3 = mk_entry(0x10020, 1, 2);
+        assert_ne!(e1.icon_cache_key(), e2.icon_cache_key());
+        assert_ne!(e1.icon_cache_key(), e3.icon_cache_key());
     }
 }

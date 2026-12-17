@@ -952,28 +952,34 @@ impl Renderer {
             target.DrawLine(D2D_POINT_2F { x: 0.0, y: h - STATUS_H }, D2D_POINT_2F { x: w, y: h - STATUS_H }, &b_border, 1.0, None);
         }
 
-        let vis_count = frame.primary.visible_indices.len();
-        let dot_count = frame
-            .primary
+        let active_pane = if let Some(ref sec) = frame.secondary {
+            if sec.active_pane {
+                sec
+            } else {
+                &frame.primary
+            }
+        } else {
+            &frame.primary
+        };
+        let vis_count = active_pane.visible_indices.len();
+        let dot_count = active_pane
             .visible_indices
             .iter()
             .filter(|&&ei| {
-                frame
-                    .primary
+                active_pane
                     .listing
                     .entries
                     .get(ei)
-                    .map(|e| e.is_hidden || frame.primary.listing.name_of(e).starts_with('.'))
+                    .map(|e| e.is_hidden || active_pane.listing.name_of(e).starts_with('.'))
                     .unwrap_or(false)
             })
             .count();
-        let sel_count = frame.primary.selected_set.len();
-        let sel_name = frame
-            .primary
+        let sel_count = active_pane.selected_set.len();
+        let sel_name = active_pane
             .selected_vis
-            .and_then(|vi| frame.primary.visible_indices.get(vi))
-            .and_then(|&ei| frame.primary.listing.entries.get(ei))
-            .map(|e| frame.primary.listing.name_of(e))
+            .and_then(|vi| active_pane.visible_indices.get(vi))
+            .and_then(|&ei| active_pane.listing.entries.get(ei))
+            .map(|e| active_pane.listing.name_of(e))
             .unwrap_or("нет");
 
         let mut st = std::mem::take(&mut self.status_buf);
@@ -988,7 +994,7 @@ impl Renderer {
         self.draw_str(&target, &st, &f_small, D2D_RECT_F { left: 16.0, top: h - STATUS_H, right: w * 0.58, bottom: h }, &b_muted);
 
         st.clear();
-        let arena_kb = frame.primary.listing.arena_bytes() as f64 / 1024.0;
+        let arena_kb = active_pane.listing.arena_bytes() as f64 / 1024.0;
         let _ = write!(
             st,
             "{} · {} · Arena {:.0} KB · RAM {:.1} MB",
@@ -1021,6 +1027,7 @@ impl Renderer {
         let hr = unsafe { target.EndDraw(None, None) };
         if hr.is_err() {
             self.target = None;
+            self.loaded_theme = None;
         }
         Ok(())
     }

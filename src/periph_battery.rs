@@ -24,7 +24,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PeriphKind {
@@ -340,6 +340,9 @@ fn enumerate_hid_interfaces() -> Vec<HidInterfaceInfo> {
         ) else {
             return out;
         };
+        if dev_info.is_invalid() {
+            return out;
+        }
 
         let mut idx = 0u32;
         loop {
@@ -365,7 +368,7 @@ fn enumerate_hid_interfaces() -> Vec<HidInterfaceInfo> {
                 continue;
             }
 
-            let mut buf = vec![0u8; req_size as usize];
+            let mut buf = vec![0u32; (req_size as usize + 3) / 4];
             let detail_ptr = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
 
@@ -382,8 +385,8 @@ fn enumerate_hid_interfaces() -> Vec<HidInterfaceInfo> {
                 continue;
             }
 
-            // Extract NUL-terminated UTF-16 DevicePath
-            let path_ptr = &(*detail_ptr).DevicePath as *const u16;
+            // Extract NUL-terminated UTF-16 DevicePath without narrow-reference UB
+            let path_ptr = std::ptr::addr_of!((*detail_ptr).DevicePath).cast::<u16>();
             let max_u16 = (req_size as usize - 4) / 2;
             let slice = std::slice::from_raw_parts(path_ptr, max_u16);
             let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
@@ -440,6 +443,18 @@ fn enumerate_hid_interfaces() -> Vec<HidInterfaceInfo> {
     out
 }
 
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct HidHandle(HANDLE);
 
 impl HidHandle {
@@ -467,32 +482,38 @@ impl HidHandle {
         F: Fn(&[u8]) -> bool,
     {
         unsafe {
-            let ev_w = CreateEventW(None, true, false, PCWSTR::null()).ok()?;
-            let ev_r = CreateEventW(None, true, false, PCWSTR::null()).ok()?;
+            let ev_w = EventGuard(CreateEventW(None, true, false, PCWSTR::null()).ok()?);
+            let ev_r = EventGuard(CreateEventW(None, true, false, PCWSTR::null()).ok()?);
+            if ev_w.0.is_invalid() || ev_r.0.is_invalid() {
+                return None;
+            }
 
             // Queue first ReadFile BEFORE WriteFile so fast HID replies are never missed.
             let mut rx = vec![0u8; rx_len];
             let mut ov_r = OVERLAPPED {
-                hEvent: ev_r,
+                hEvent: ev_r.0,
                 ..Default::default()
             };
             let mut rd = 0u32;
-            let mut read_done = ReadFile(self.0, Some(&mut rx), Some(&mut rd), Some(&mut ov_r)).is_ok();
+            let mut read_done =
+                ReadFile(self.0, Some(&mut rx), Some(&mut rd), Some(&mut ov_r)).is_ok();
             let mut read_pending = !read_done && GetLastError() == ERROR_IO_PENDING;
 
             // Write request
             let mut ov_w = OVERLAPPED {
-                hEvent: ev_w,
+                hEvent: ev_w.0,
                 ..Default::default()
             };
             let mut wr = 0u32;
             let write_ok = match WriteFile(self.0, Some(tx), Some(&mut wr), Some(&mut ov_w)) {
                 Ok(()) => true,
                 Err(_) if GetLastError() == ERROR_IO_PENDING => {
-                    if WaitForSingleObject(ev_w, timeout_ms.min(500)) == WAIT_OBJECT_0 {
+                    if WaitForSingleObject(ev_w.0, timeout_ms.min(500)) == WAIT_OBJECT_0 {
                         GetOverlappedResult(self.0, &ov_w, &mut wr, false).is_ok()
                     } else {
                         let _ = CancelIoEx(self.0, Some(&ov_w));
+                        // Wait for kernel IRP cancellation before `ov_w`/`tx` leave stack scope.
+                        let _ = GetOverlappedResult(self.0, &ov_w, &mut wr, true);
                         false
                     }
                 }
@@ -513,9 +534,12 @@ impl HidHandle {
                             .min(u32::MAX as u128) as u32;
                         if rem == 0 {
                             let _ = CancelIoEx(self.0, Some(&ov_r));
+                            let _ = GetOverlappedResult(self.0, &ov_r, &mut rd, true);
+                            read_pending = false;
                             break;
                         }
-                        if WaitForSingleObject(ev_r, rem) == WAIT_OBJECT_0 {
+                        if WaitForSingleObject(ev_r.0, rem) == WAIT_OBJECT_0 {
+                            read_pending = false;
                             if GetOverlappedResult(self.0, &ov_r, &mut rd, false).is_ok() {
                                 read_done = true;
                             } else {
@@ -523,12 +547,15 @@ impl HidHandle {
                             }
                         } else {
                             let _ = CancelIoEx(self.0, Some(&ov_r));
+                            let _ = GetOverlappedResult(self.0, &ov_r, &mut rd, true);
+                            read_pending = false;
                             break;
                         }
                     }
 
-                    if read_done && (rd as usize) > 0 && matcher(&rx[..rd as usize]) {
-                        rx.truncate(rd as usize);
+                    let got = (rd as usize).min(rx.len());
+                    if read_done && got > 0 && matcher(&rx[..got]) {
+                        rx.truncate(got);
                         result = Some(rx);
                         break;
                     }
@@ -538,21 +565,25 @@ impl HidHandle {
                     }
 
                     // Start next read in case an unrelated HID report arrived first
+                    let _ = ResetEvent(ev_r.0);
                     rx.fill(0);
                     ov_r = OVERLAPPED {
-                        hEvent: ev_r,
+                        hEvent: ev_r.0,
                         ..Default::default()
                     };
                     rd = 0;
-                    read_done = ReadFile(self.0, Some(&mut rx), Some(&mut rd), Some(&mut ov_r)).is_ok();
+                    read_done =
+                        ReadFile(self.0, Some(&mut rx), Some(&mut rd), Some(&mut ov_r)).is_ok();
                     read_pending = !read_done && GetLastError() == ERROR_IO_PENDING;
                 }
-            } else if read_pending {
-                let _ = CancelIoEx(self.0, Some(&ov_r));
             }
 
-            let _ = CloseHandle(ev_w);
-            let _ = CloseHandle(ev_r);
+            // Ensure any still-pending read IRP finishes before `ov_r` and `rx` are dropped.
+            if read_pending {
+                let _ = CancelIoEx(self.0, Some(&ov_r));
+                let _ = GetOverlappedResult(self.0, &ov_r, &mut rd, true);
+            }
+
             result
         }
     }
@@ -779,6 +810,9 @@ fn query_bluetooth_batteries() -> Vec<BtBatteryEntry> {
         ) else {
             return out;
         };
+        if dev_info.is_invalid() {
+            return out;
+        }
 
         let mut idx = 0u32;
         loop {

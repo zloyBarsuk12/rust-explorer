@@ -15,12 +15,14 @@ pub struct ReleaseInfo {
     pub is_installer: bool,
 }
 
-/// Deletes leftover `<exe>.old` created during a previous atomic self-update.
+/// Deletes leftover `<exe>.old` / `<exe>.new` created during a previous atomic self-update.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("exe.old");
-        if old.exists() {
-            let _ = std::fs::remove_file(old);
+        for ext in ["exe.old", "exe.new"] {
+            let p = exe.with_extension(ext);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -87,23 +89,24 @@ pub fn download_and_stage_update(
         return Err("Скачанный файл повреждён или не является исполняемым PE".to_string());
     }
 
-    // Verify SHA-256 against release SHA256SUMS.txt when present
+    // Verify SHA-256 against release SHA256SUMS.txt (fail-closed when checksums URL is present)
     if let Some(ref sums_url) = info.checksums_url {
-        if let Some((s_host, s_path)) = split_https_url(sums_url) {
-            if let Ok(sums_bytes) = https_get_bytes(&s_host, &s_path) {
-                let sums_txt = String::from_utf8_lossy(&sums_bytes);
-                let target_name = if info.is_installer {
-                    "rust-explorer-setup.exe"
-                } else {
-                    "rust-explorer.exe"
-                };
-                if let Some(expected) = find_expected_sha256(&sums_txt, target_name) {
-                    let actual = sha256_bytes_hex(&bytes);
-                    if !actual.eq_ignore_ascii_case(&expected) {
-                        return Err("Ошибка проверки SHA-256 контрольной суммы обновления".to_string());
-                    }
-                }
-            }
+        let (s_host, s_path) = split_https_url(sums_url)
+            .ok_or_else(|| "Некорректный URL контрольных сумм SHA256SUMS.txt".to_string())?;
+        let sums_bytes = https_get_bytes(&s_host, &s_path)
+            .map_err(|e| format!("Не удалось загрузить SHA256SUMS.txt: {e}"))?;
+        let sums_txt = String::from_utf8_lossy(&sums_bytes);
+        let target_name = if info.is_installer {
+            "rust-explorer-setup.exe"
+        } else {
+            "rust-explorer.exe"
+        };
+        let expected = find_expected_sha256(&sums_txt, target_name).ok_or_else(|| {
+            format!("Контрольная сумма для {target_name} не найдена в SHA256SUMS.txt")
+        })?;
+        let actual = sha256_bytes_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err("Ошибка проверки SHA-256 контрольной суммы обновления".to_string());
         }
     }
 
@@ -123,10 +126,15 @@ pub fn download_and_stage_update(
     let old_exe = cur_exe.with_extension("exe.old");
 
     let _ = std::fs::remove_file(&old_exe);
+    let _ = std::fs::remove_file(&new_exe);
     std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи .new: {e}"))?;
-    std::fs::rename(&cur_exe, &old_exe).map_err(|e| format!("Ошибка переименования .old: {e}"))?;
+    if let Err(e) = std::fs::rename(&cur_exe, &old_exe) {
+        let _ = std::fs::remove_file(&new_exe);
+        return Err(format!("Ошибка переименования .old: {e}"));
+    }
     if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
         let _ = std::fs::rename(&old_exe, &cur_exe);
+        let _ = std::fs::remove_file(&new_exe);
         return Err(format!("Ошибка замены exe: {e}"));
     }
 
@@ -216,8 +224,8 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
             &mut status_len,
             std::ptr::null_mut(),
         )
-        .is_ok()
-            && !(200..300).contains(&status)
+        .is_err()
+            || !(200..300).contains(&status)
         {
             let _ = WinHttpCloseHandle(hreq);
             let _ = WinHttpCloseHandle(hconnect);
@@ -225,13 +233,54 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
             return Err(format!("GitHub вернул HTTP {status}"));
         }
 
-        let mut out = Vec::with_capacity(16384);
+        let mut cl_buf = [0u16; 32];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let expected_len: Option<usize> = if WinHttpQueryHeaders(
+            hreq,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr() as *mut c_void),
+            &mut cl_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let u16_len = (cl_bytes as usize / 2).min(cl_buf.len());
+            let end = cl_buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            String::from_utf16_lossy(&cl_buf[..end]).trim().parse().ok()
+        } else {
+            None
+        };
+
+        const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+        if let Some(exp) = expected_len {
+            if exp > MAX_DOWNLOAD_BYTES {
+                let _ = WinHttpCloseHandle(hreq);
+                let _ = WinHttpCloseHandle(hconnect);
+                let _ = WinHttpCloseHandle(hsession);
+                return Err("Размер обновления превышает лимит 25 МБ".to_string());
+            }
+        }
+
+        let mut out = Vec::with_capacity(expected_len.unwrap_or(16384).min(1024 * 1024));
+        let mut stream_err: Option<String> = None;
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(hreq, &mut avail).is_err() || avail == 0 {
+            if WinHttpQueryDataAvailable(hreq, &mut avail).is_err() {
+                stream_err = Some("Обрыв HTTPS-соединения при загрузке".to_string());
+                break;
+            }
+            if avail == 0 {
                 break;
             }
             let chunk_len = (avail as usize).min(65536);
+            if out.len().saturating_add(chunk_len) > MAX_DOWNLOAD_BYTES {
+                stream_err = Some("Размер обновления превышает лимит 25 МБ".to_string());
+                break;
+            }
             let start = out.len();
             out.resize(start + chunk_len, 0);
             let mut read_bytes: u32 = 0;
@@ -243,10 +292,11 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
             )
             .is_err()
             {
+                stream_err = Some("Ошибка чтения HTTPS-потока при загрузке".to_string());
                 break;
             }
             out.truncate(start + read_bytes as usize);
-            if read_bytes == 0 || out.len() > 25 * 1024 * 1024 {
+            if read_bytes == 0 {
                 break;
             }
         }
@@ -254,6 +304,19 @@ fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, Strin
         let _ = WinHttpCloseHandle(hreq);
         let _ = WinHttpCloseHandle(hconnect);
         let _ = WinHttpCloseHandle(hsession);
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        if let Some(exp) = expected_len {
+            if out.len() != exp {
+                return Err(format!(
+                    "Файл загружен не полностью ({} из {} байт)",
+                    out.len(),
+                    exp
+                ));
+            }
+        }
         Ok(out)
     }
 }

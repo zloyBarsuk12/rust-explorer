@@ -220,7 +220,7 @@ pub fn create_settings_window(
     });
     let ptr = Box::into_raw(state);
 
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_APPWINDOW,
             cls,
@@ -233,8 +233,22 @@ pub fn create_settings_window(
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
-        )?
+            None,
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(e) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return Err(e);
+        }
     };
     apply_sw_backdrop(hwnd, settings);
     Ok(hwnd)
@@ -1083,41 +1097,56 @@ impl SettingsWinState {
             }
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 
-    fn apply_slider_at(&mut self, kind: SliderKind, tl: f32, tr: f32, x: f32) {
+    fn update_slider_value(&mut self, kind: SliderKind, tl: f32, tr: f32, x: f32) -> bool {
         let ratio = ((x - tl) / (tr - tl).max(1.0)).clamp(0.0, 1.0);
-        match kind {
+        let changed = match kind {
             SliderKind::Opacity => {
                 // Slider moves left->right for MORE transparency (0%..95%)
                 let transp = (ratio * 0.95 * 20.0).round() / 20.0;
-                self.settings.taskbar_opacity = (1.0 - transp).clamp(0.05, 1.0);
+                let next = (1.0 - transp).clamp(0.05, 1.0);
+                if (self.settings.taskbar_opacity - next).abs() > 0.001 {
+                    self.settings.taskbar_opacity = next;
+                    true
+                } else {
+                    false
+                }
             }
             SliderKind::FontScale => {
                 let v = 0.85 + ratio * (1.50 - 0.85);
-                self.settings.font_scale = ((v * 20.0).round() / 20.0).clamp(0.85, 1.50);
+                let next = ((v * 20.0).round() / 20.0).clamp(0.85, 1.50);
+                if (self.settings.font_scale - next).abs() > 0.001 {
+                    self.settings.font_scale = next;
+                    true
+                } else {
+                    false
+                }
             }
             SliderKind::IconScale => {
                 let v = 0.85 + ratio * (1.65 - 0.85);
-                self.settings.icon_scale = ((v * 20.0).round() / 20.0).clamp(0.85, 1.65);
+                let next = ((v * 20.0).round() / 20.0).clamp(0.85, 1.65);
+                if (self.settings.icon_scale - next).abs() > 0.001 {
+                    self.settings.icon_scale = next;
+                    true
+                } else {
+                    false
+                }
             }
+        };
+        if changed {
+            self.loaded_theme = None;
         }
-        self.loaded_theme = None;
-        crate::window::apply_settings_from_window(self.main_hwnd, self.settings.clone());
+        changed
     }
 }
 
 unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut SettingsWinState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWinState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1128,6 +1157,38 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi > 0 {
+                st.dpi = new_dpi as f32;
+            }
+            let new_scale = (st.dpi / 96.0).max(1.0);
+            let pw = ((SW_LOG_W as f32) * new_scale).round().max(1.0) as i32;
+            let ph = ((SW_LOG_H as f32) * new_scale).round().max(1.0) as i32;
+            st.width = pw as u32;
+            st.height = ph as u32;
+            if let Some(ref target) = st.target {
+                target.SetDpi(st.dpi, st.dpi);
+                let _ = target.Resize(&D2D_SIZE_U {
+                    width: st.width,
+                    height: st.height,
+                });
+            }
+            if lparam.0 != 0 {
+                let rc = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, HWND_TOP, rc.left, rc.top, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if st.drag_slider.take().is_some() {
+                let main = st.main_hwnd;
+                let snap_settings = st.settings.clone();
+                crate::window::apply_settings_from_window(main, snap_settings);
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             // Cancel hotkey recording if user clicks away to another window so global hotkeys never stay paused!
             if (wparam.0 & 0xFFFF) == 0 && st.recording_hotkey.take().is_some() {
@@ -1164,7 +1225,9 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 st.recording_hotkey = None;
                 set_hotkey_recording(false);
-                crate::window::apply_settings_from_window(st.main_hwnd, st.settings.clone());
+                let main = st.main_hwnd;
+                let snap_settings = st.settings.clone();
+                crate::window::apply_settings_from_window(main, snap_settings);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -1177,8 +1240,12 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             if let Some((kind, tl, tr)) = st.drag_slider {
-                st.apply_slider_at(kind, tl, tr, x);
-                let _ = InvalidateRect(hwnd, None, false);
+                if st.update_slider_value(kind, tl, tr, x) {
+                    let main = st.main_hwnd;
+                    let snap_settings = st.settings.clone();
+                    crate::window::preview_settings_from_window(main, snap_settings);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 return LRESULT(0);
             }
             let mut hit = None;
@@ -1196,7 +1263,10 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             if st.drag_slider.take().is_some() {
+                let main = st.main_hwnd;
+                let snap_settings = st.settings.clone();
                 let _ = ReleaseCapture();
+                crate::window::apply_settings_from_window(main, snap_settings);
             }
             LRESULT(0)
         }
@@ -1246,7 +1316,11 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     SwAction::Slider { kind, track_l, track_r } => {
                         st.drag_slider = Some((kind, track_l, track_r));
                         SetCapture(hwnd);
-                        st.apply_slider_at(kind, track_l, track_r, x);
+                        if st.update_slider_value(kind, track_l, track_r, x) {
+                            let main = st.main_hwnd;
+                            let snap_settings = st.settings.clone();
+                            crate::window::preview_settings_from_window(main, snap_settings);
+                        }
                     }
                     SwAction::ToggleShowHidden => { st.settings.show_hidden = !st.settings.show_hidden; changed = true; }
                     SwAction::SetTaskbarStyle(s) => { st.settings.taskbar_style = s; changed = true; }
@@ -1322,8 +1396,10 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         return LRESULT(0);
                     }
                 }
+                let main = st.main_hwnd;
                 if changed {
-                    crate::window::apply_settings_from_window(st.main_hwnd, st.settings.clone());
+                    let snap_settings = st.settings.clone();
+                    crate::window::apply_settings_from_window(main, snap_settings);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }

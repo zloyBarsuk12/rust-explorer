@@ -12,11 +12,17 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
 use windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+    MEMORY_BASIC_INFORMATION,
 };
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::UI::Controls::MARGINS;
@@ -244,9 +250,17 @@ fn install_dataserver_plugin_blocking() -> std::result::Result<String, String> {
     if bytes.len() < 4096 || &bytes[0..2] != b"MZ" {
         return Err("Скачанный файл не является DLL".to_string());
     }
-    std::fs::write(&dll_path, &bytes).map_err(|_| {
+    let tmp_path = plugins_dir.join("FanControl.DataServer.dll.tmp");
+    std::fs::write(&tmp_path, &bytes).map_err(|_| {
         "Нет прав записи в Plugins — запустите Rust Shell от Админа (UAC)".to_string()
     })?;
+    if let Err(_) = std::fs::rename(&tmp_path, &dll_path) {
+        let copy_res = std::fs::write(&dll_path, &bytes);
+        let _ = std::fs::remove_file(&tmp_path);
+        copy_res.map_err(|_| {
+            "Не удалось обновить DLL (возможно, FanControl держит файл открытым)".to_string()
+        })?;
+    }
     Ok(plugins_dir.to_string_lossy().to_string())
 }
 
@@ -286,6 +300,7 @@ fn https_download_small(host: &str, path: &str) -> std::result::Result<Vec<u8>, 
         }
         let mut out = Vec::with_capacity(65536);
         let mut status: u32 = 0;
+        let mut stream_err: Option<String> = None;
         let ok = WinHttpSendRequest(hreq, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(hreq, std::ptr::null_mut()).is_ok();
         if ok {
@@ -298,30 +313,45 @@ fn https_download_small(host: &str, path: &str) -> std::result::Result<Vec<u8>, 
                 &mut slen,
                 std::ptr::null_mut(),
             )
-            .is_err()
-                || (200..300).contains(&status);
+            .is_ok()
+                && (200..300).contains(&status);
             if status_ok {
                 let mut buf = [0u8; 8192];
-                let mut read = 0u32;
-                while WinHttpReadData(hreq, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
-                    && read > 0
-                {
-                    out.extend_from_slice(&buf[..read as usize]);
-                    if out.len() > 5 * 1024 * 1024 {
+                loop {
+                    let mut read = 0u32;
+                    if WinHttpReadData(
+                        hreq,
+                        buf.as_mut_ptr() as *mut _,
+                        buf.len() as u32,
+                        &mut read,
+                    )
+                    .is_err()
+                    {
+                        stream_err = Some("Ошибка чтения DLL с GitHub".to_string());
                         break;
                     }
+                    if read == 0 {
+                        break;
+                    }
+                    if out.len().saturating_add(read as usize) > 5 * 1024 * 1024 {
+                        stream_err = Some("Размер DLL превышает лимит 5 МБ".to_string());
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
                 }
+            } else {
+                stream_err = Some(format!("GitHub вернул HTTP {}", status));
             }
+        } else {
+            stream_err = Some("Ошибка HTTPS-запроса к GitHub".to_string());
         }
         let _ = WinHttpCloseHandle(hreq);
         let _ = WinHttpCloseHandle(hconnect);
         let _ = WinHttpCloseHandle(hsession);
-        if out.is_empty() {
-            if status >= 400 {
-                Err(format!("GitHub вернул HTTP {}", status))
-            } else {
-                Err("Не удалось скачать DLL с GitHub".to_string())
-            }
+        if let Some(err) = stream_err {
+            Err(err)
+        } else if out.is_empty() {
+            Err("Не удалось скачать DLL с GitHub".to_string())
         } else {
             Ok(out)
         }
@@ -372,17 +402,30 @@ fn init_nvml() -> Option<NvmlApi> {
         let hmod = LoadLibraryW(w!("nvml.dll"))
             .or_else(|_| LoadLibraryW(w!("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll")))
             .ok()?;
-        let init_ptr = GetProcAddress(hmod, s!("nvmlInit_v2"))
-            .or_else(|| GetProcAddress(hmod, s!("nvmlInit")))?;
-        let init_fn: FnNvmlInit = std::mem::transmute(init_ptr);
-        if init_fn() != 0 {
+        if hmod.is_invalid() {
             return None;
         }
-        let handle_ptr = GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex_v2"))
-            .or_else(|| GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex")))?;
+        let Some(init_ptr) = GetProcAddress(hmod, s!("nvmlInit_v2"))
+            .or_else(|| GetProcAddress(hmod, s!("nvmlInit")))
+        else {
+            let _ = FreeLibrary(hmod);
+            return None;
+        };
+        let init_fn: FnNvmlInit = std::mem::transmute(init_ptr);
+        if init_fn() != 0 {
+            let _ = FreeLibrary(hmod);
+            return None;
+        }
+        let Some(handle_ptr) = GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex_v2"))
+            .or_else(|| GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex")))
+        else {
+            let _ = FreeLibrary(hmod);
+            return None;
+        };
         let handle_fn: FnNvmlGetHandle = std::mem::transmute(handle_ptr);
         let mut dev: *mut c_void = std::ptr::null_mut();
         if handle_fn(0, &mut dev) != 0 || dev.is_null() {
+            let _ = FreeLibrary(hmod);
             return None;
         }
         let get_temp = GetProcAddress(hmod, s!("nvmlDeviceGetTemperature"))
@@ -568,6 +611,19 @@ fn read_hwinfo_shared_memory() -> Option<(Option<f32>, Option<f32>, Vec<FanChann
             return None;
         }
 
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let queried = VirtualQuery(
+            Some(view.Value),
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        let region_size = if queried > 0 { mbi.RegionSize } else { 0 };
+        if region_size < std::mem::size_of::<HwInfoHeader>() {
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(hmap);
+            return None;
+        }
+
         let base = view.Value as *const u8;
         let hdr = std::ptr::read_unaligned(base as *const HwInfoHeader);
         let sig = hdr.signature;
@@ -581,7 +637,20 @@ fn read_hwinfo_shared_memory() -> Option<(Option<f32>, Option<f32>, Vec<FanChann
 
         if sig == 0x5369_5748 && read_sz >= std::mem::size_of::<HwInfoReading>() {
             for i in 0..read_cnt {
-                let elem_ptr = base.add(read_off + i * read_sz) as *const HwInfoReading;
+                let Some(elem_off) = i
+                    .checked_mul(read_sz)
+                    .and_then(|o| read_off.checked_add(o))
+                else {
+                    break;
+                };
+                let Some(end_off) = elem_off.checked_add(std::mem::size_of::<HwInfoReading>())
+                else {
+                    break;
+                };
+                if end_off > region_size {
+                    break;
+                }
+                let elem_ptr = base.add(elem_off) as *const HwInfoReading;
                 let elem = std::ptr::read_unaligned(elem_ptr);
                 let rtype = elem.reading_type;
                 let val = elem.value as f32;
@@ -988,8 +1057,8 @@ fn map_ds_v2_readings(
 }
 
 fn extract_json_array_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let low = json.to_lowercase();
-    let needle = format!("\"{}\"", key.to_lowercase());
+    let low = json.to_ascii_lowercase();
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
     let pos = low.find(&needle)?;
     let rest = &json[pos + needle.len()..];
     let lb = rest.find('[')?;
@@ -1113,8 +1182,8 @@ pub(crate) fn parse_dataserver_sensors(json: &str) -> (Option<f32>, Option<f32>,
 }
 
 fn extract_str_field_ci(seg: &str, key: &str) -> Option<String> {
-    let low = seg.to_lowercase();
-    let needle = format!("\"{}\"", key.to_lowercase());
+    let low = seg.to_ascii_lowercase();
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
     let pos = low.find(&needle)?;
     let rest = &seg[pos + needle.len()..];
     let colon = rest.find(':')?;
@@ -1125,8 +1194,8 @@ fn extract_str_field_ci(seg: &str, key: &str) -> Option<String> {
 }
 
 fn extract_num_field_ci(seg: &str, key: &str) -> Option<f32> {
-    let low = seg.to_lowercase();
-    let needle = format!("\"{}\"", key.to_lowercase());
+    let low = seg.to_ascii_lowercase();
+    let needle = format!("\"{}\"", key.to_ascii_lowercase());
     let pos = low.find(&needle)?;
     let rest = &seg[pos + needle.len()..];
     let colon = rest.find(':')?;
@@ -1341,6 +1410,10 @@ pub fn create_fan_popover(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings
         if d > 0 { d as f32 } else { 96.0 }
     };
 
+    let scale = (init_dpi / 96.0).max(1.0);
+    let init_w = ((FP_W as f32) * scale).round().max(1.0) as i32;
+    let init_h = (320.0 * scale).round().max(1.0) as i32;
+
     let state = Box::new(FanPopState {
         hwnd: HWND::default(),
         main_hwnd,
@@ -1364,12 +1437,12 @@ pub fn create_fan_popover(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings
         settings: settings.clone(),
         hits: Vec::new(),
         hover_idx: None,
-        width: FP_W as u32,
-        height: 320,
+        width: init_w as u32,
+        height: init_h as u32,
         utf16_buf: Vec::with_capacity(128),
     });
     let ptr = Box::into_raw(state);
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls,
@@ -1377,13 +1450,27 @@ pub fn create_fan_popover(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings
             WS_POPUP,
             100,
             100,
-            FP_W,
-            320,
+            init_w,
+            init_h,
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
-        )?
+            None,
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(e) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return Err(e);
+        }
     };
     apply_fp_backdrop(hwnd, settings);
     Ok(hwnd)
@@ -1437,9 +1524,33 @@ pub fn toggle_fan_popover(fp_hwnd: HWND, screen_x: i32, tb_top: i32) {
             target.SetDpi(st.dpi, st.dpi);
             let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
         }
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (screen_x - phys_w / 2).clamp(8, sw - phys_w - 8);
-        let y = (tb_top - phys_h - 8).max(8);
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: screen_x,
+                y: tb_top,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(800),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+            }
+        };
+        let min_x = work.left + 8;
+        let max_x = (work.right - phys_w - 8).max(min_x);
+        let x = (screen_x - phys_w / 2).clamp(min_x, max_x);
+        let min_y = work.top + 8;
+        let max_y = (work.bottom - phys_h - 8).max(min_y);
+        let y = (tb_top - phys_h - 8).clamp(min_y, max_y);
         let _ = SetWindowPos(fp_hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(fp_hwnd);
         let _ = SetTimer(fp_hwnd, 77, 1500, None);
@@ -1690,19 +1801,15 @@ impl FanPopState {
             self.hits.push(FanPopHit { l: rect.left, t: rect.top, r: rect.right, b: rect.bottom, act });
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
 
 unsafe extern "system" fn fp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut FanPopState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FanPopState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1857,5 +1964,19 @@ mod tests {
         s.cpu_temp_c = Some(51.2);
         s.fans.push(FanChannel { name: "CPU Fan".into(), rpm: Some(1180), pct: Some(45) });
         assert_eq!(s.taskbar_badge(), "51°C · 1180");
+    }
+
+    #[test]
+    fn json_extractors_handle_unicode_length_changing_chars_without_panicking() {
+        // 'K' (U+212A, 3 UTF-8 bytes) lowercases to 'k' (1 byte), and 'İ' (U+0130, 2 bytes) lowercases to "i\u{307}" (3 bytes).
+        let tricky = r#"{"note":"Kelvin İndex","sensors":[{"identifier":"cpu/0","name":"CPU K Package","dataSource":"İntel"}],"controls":[]}"#;
+        let meta = parse_ds_element_meta(tricky, "sensors");
+        assert_eq!(
+            meta.get("cpu/0").map(|(n, s)| (n.as_str(), s.as_str())),
+            Some(("CPU K Package", "İntel"))
+        );
+        let lhm = r#"[{"Prefix":"Kİ","Name":"CPU Package","Unit":"K °C","Value":61.5}]"#;
+        let (ct, _, _) = parse_dataserver_sensors(lhm);
+        assert_eq!(ct, Some(61.5));
     }
 }

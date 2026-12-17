@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use windows::core::{s, w};
@@ -12,6 +13,7 @@ use crate::tray_host::canonical_app_family;
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ROW: i32 = 100;
+const SQLITE_DONE: i32 = 101;
 const SQLITE_OPEN_READONLY: i32 = 0x0000_0001;
 const SQLITE_OPEN_NOMUTEX: i32 = 0x0000_8000;
 
@@ -101,9 +103,11 @@ struct WpnTracker {
     last_stamp: Option<(Option<SystemTime>, u64, Option<SystemTime>, u64)>,
     high_water_arrival: i64,
     cached_badges: HashMap<String, WpnBadgeState>,
+    pending_toasts: HashMap<String, u32>,
 }
 
 static WPN_TRACKER: Mutex<Option<WpnTracker>> = Mutex::new(None);
+static WPN_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn current_filetime_i64() -> i64 {
     unsafe {
@@ -216,50 +220,94 @@ fn file_stamp(p: &PathBuf) -> (Option<SystemTime>, u64) {
     }
 }
 
-/// Polls Windows 10/11 `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` via built-in
-/// `winsqlite3.dll` ONLY when the DB or WAL file timestamp/length actually changed (~0.002ms when idle).
+/// Returns the latest cached WPN badges & new toasts immediately without blocking the UI thread,
+/// while dispatching `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` metadata &
+/// `winsqlite3.dll` queries onto a background worker thread.
 pub fn poll_wpn_notifications() -> WpnPollSnapshot {
-    let Some(api) = get_sqlite_api() else {
-        return WpnPollSnapshot::default();
-    };
-    let Ok(mut guard) = WPN_TRACKER.lock() else {
-        return WpnPollSnapshot::default();
-    };
-
-    let tracker = guard.get_or_insert_with(|| {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let dir = PathBuf::from(local)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Notifications");
-        WpnTracker {
-            db_path: dir.join("wpndatabase.db"),
-            wal_path: dir.join("wpndatabase.db-wal"),
-            last_stamp: None,
-            high_water_arrival: current_filetime_i64(),
-            cached_badges: HashMap::new(),
-        }
-    });
-
-    if !tracker.db_path.exists() {
+    if get_sqlite_api().is_none() {
         return WpnPollSnapshot::default();
     }
-
-    let s_db = file_stamp(&tracker.db_path);
-    let s_wal = file_stamp(&tracker.wal_path);
-    let cur_stamp = (s_db.0, s_db.1, s_wal.0, s_wal.1);
-    if tracker.last_stamp == Some(cur_stamp) {
-        return WpnPollSnapshot {
-            badges: tracker.cached_badges.clone(),
-            new_toasts: Vec::new(),
+    let snapshot = {
+        let Ok(mut guard) = WPN_TRACKER.lock() else {
+            return WpnPollSnapshot::default();
         };
-    }
-    tracker.last_stamp = Some(cur_stamp);
+        let tracker = guard.get_or_insert_with(|| {
+            let local = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let dir = local
+                .join("Microsoft")
+                .join("Windows")
+                .join("Notifications");
+            WpnTracker {
+                db_path: dir.join("wpndatabase.db"),
+                wal_path: dir.join("wpndatabase.db-wal"),
+                last_stamp: None,
+                high_water_arrival: current_filetime_i64(),
+                cached_badges: HashMap::new(),
+                pending_toasts: HashMap::new(),
+            }
+        });
+        let new_toasts = std::mem::take(&mut tracker.pending_toasts)
+            .into_iter()
+            .collect();
+        WpnPollSnapshot {
+            badges: tracker.cached_badges.clone(),
+            new_toasts,
+        }
+    };
 
-    let mut path_utf8 = tracker.db_path.to_string_lossy().as_bytes().to_vec();
+    if WPN_POLL_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        std::thread::spawn(|| {
+            run_wpn_sqlite_poll_worker();
+            WPN_POLL_IN_FLIGHT.store(false, Ordering::Release);
+        });
+    }
+
+    snapshot
+}
+
+fn run_wpn_sqlite_poll_worker() {
+    let Some(api) = get_sqlite_api() else {
+        return;
+    };
+    let (db_path, wal_path, prev_stamp, high_water) = {
+        let Ok(guard) = WPN_TRACKER.lock() else {
+            return;
+        };
+        let Some(tracker) = guard.as_ref() else {
+            return;
+        };
+        (
+            tracker.db_path.clone(),
+            tracker.wal_path.clone(),
+            tracker.last_stamp,
+            tracker.high_water_arrival,
+        )
+    };
+
+    if !db_path.exists() {
+        return;
+    }
+
+    let s_db = file_stamp(&db_path);
+    let s_wal = file_stamp(&wal_path);
+    let cur_stamp = (s_db.0, s_db.1, s_wal.0, s_wal.1);
+    if prev_stamp == Some(cur_stamp) {
+        return;
+    }
+
+    let mut path_utf8 = db_path.to_string_lossy().as_bytes().to_vec();
     path_utf8.push(0);
 
+    let mut fresh_badges: HashMap<String, WpnBadgeState> = HashMap::new();
+    let mut badges_complete = false;
     let mut new_toasts_map: HashMap<String, u32> = HashMap::new();
+    let mut toasts_complete = false;
+    let mut max_arr = high_water;
 
     unsafe {
         let mut db: *mut c_void = std::ptr::null_mut();
@@ -271,15 +319,11 @@ pub fn poll_wpn_notifications() -> WpnPollSnapshot {
         ) != SQLITE_OK
             || db.is_null()
         {
-            return WpnPollSnapshot {
-                badges: tracker.cached_badges.clone(),
-                new_toasts: Vec::new(),
-            };
+            return;
         }
-        let _ = (api.busy_timeout)(db, 20);
+        let _ = (api.busy_timeout)(db, 40);
 
         // 1. Active Windows WPN <badge value="..."/> rows
-        let mut fresh_badges: HashMap<String, WpnBadgeState> = HashMap::new();
         let q_badges = b"SELECT h.PrimaryId, n.Payload FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE n.Type = 'badge'\0";
         let mut stmt: *mut c_void = std::ptr::null_mut();
         if (api.prepare_v2)(
@@ -291,36 +335,47 @@ pub fn poll_wpn_notifications() -> WpnPollSnapshot {
         ) == SQLITE_OK
             && !stmt.is_null()
         {
-            while (api.step)(stmt) == SQLITE_ROW {
-                let pid_ptr = (api.column_text)(stmt, 0);
-                let blob_ptr = (api.column_blob)(stmt, 1);
-                let blob_len = (api.column_bytes)(stmt, 1);
-                if !pid_ptr.is_null() && !blob_ptr.is_null() && blob_len > 0 && blob_len <= 16384 {
-                    let primary_id = CStr::from_ptr(pid_ptr as *const i8)
-                        .to_string_lossy()
-                        .to_string();
-                    let payload_bytes =
-                        std::slice::from_raw_parts(blob_ptr, blob_len as usize);
-                    let xml = String::from_utf8_lossy(payload_bytes);
-                    let parsed = parse_wpn_badge_xml(&xml);
-                    if parsed.count > 0 || parsed.has_alert {
-                        let fam = map_primary_id_to_family(&primary_id);
-                        if !fam.is_empty() {
-                            let entry = fresh_badges.entry(fam).or_default();
-                            entry.count = entry.count.max(parsed.count);
-                            entry.has_alert |= parsed.has_alert;
+            loop {
+                let rc = (api.step)(stmt);
+                if rc == SQLITE_ROW {
+                    let pid_ptr = (api.column_text)(stmt, 0);
+                    let blob_ptr = (api.column_blob)(stmt, 1);
+                    let blob_len = (api.column_bytes)(stmt, 1);
+                    if !pid_ptr.is_null()
+                        && !blob_ptr.is_null()
+                        && blob_len > 0
+                        && blob_len <= 16384
+                    {
+                        let primary_id = CStr::from_ptr(pid_ptr as *const i8)
+                            .to_string_lossy()
+                            .to_string();
+                        let payload_bytes =
+                            std::slice::from_raw_parts(blob_ptr, blob_len as usize);
+                        let xml = String::from_utf8_lossy(payload_bytes);
+                        let parsed = parse_wpn_badge_xml(&xml);
+                        if parsed.count > 0 || parsed.has_alert {
+                            let fam = map_primary_id_to_family(&primary_id);
+                            if !fam.is_empty() {
+                                let entry = fresh_badges.entry(fam).or_default();
+                                entry.count = entry.count.max(parsed.count);
+                                entry.has_alert |= parsed.has_alert;
+                            }
                         }
                     }
+                } else {
+                    // Only commit badge state if query completed cleanly (`SQLITE_DONE`),
+                    // preventing transient `SQLITE_BUSY` from wiping active badges!
+                    badges_complete = rc == SQLITE_DONE;
+                    break;
                 }
             }
             let _ = (api.finalize)(stmt);
-            tracker.cached_badges = fresh_badges;
         }
 
         // 2. Newly arrived Windows Toast notifications since startup / last poll
         let q_toasts = format!(
             "SELECT h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE n.Type IN ('toast','toastCondensed') AND n.ArrivalTime > {} ORDER BY n.ArrivalTime ASC\0",
-            tracker.high_water_arrival
+            high_water
         );
         let mut stmt2: *mut c_void = std::ptr::null_mut();
         if (api.prepare_v2)(
@@ -332,34 +387,51 @@ pub fn poll_wpn_notifications() -> WpnPollSnapshot {
         ) == SQLITE_OK
             && !stmt2.is_null()
         {
-            let mut max_arr = tracker.high_water_arrival;
-            while (api.step)(stmt2) == SQLITE_ROW {
-                let pid_ptr = (api.column_text)(stmt2, 0);
-                let arr = (api.column_int64)(stmt2, 1);
-                if arr > max_arr {
-                    max_arr = arr;
-                }
-                if !pid_ptr.is_null() {
-                    let primary_id = CStr::from_ptr(pid_ptr as *const i8)
-                        .to_string_lossy()
-                        .to_string();
-                    let fam = map_primary_id_to_family(&primary_id);
-                    if !fam.is_empty() {
-                        let c = new_toasts_map.entry(fam).or_insert(0);
-                        *c = c.saturating_add(1);
+            loop {
+                let rc = (api.step)(stmt2);
+                if rc == SQLITE_ROW {
+                    let pid_ptr = (api.column_text)(stmt2, 0);
+                    let arr = (api.column_int64)(stmt2, 1);
+                    if arr > max_arr {
+                        max_arr = arr;
                     }
+                    if !pid_ptr.is_null() {
+                        let primary_id = CStr::from_ptr(pid_ptr as *const i8)
+                            .to_string_lossy()
+                            .to_string();
+                        let fam = map_primary_id_to_family(&primary_id);
+                        if !fam.is_empty() {
+                            let c = new_toasts_map.entry(fam).or_insert(0);
+                            *c = c.saturating_add(1);
+                        }
+                    }
+                } else {
+                    toasts_complete = rc == SQLITE_DONE;
+                    break;
                 }
             }
-            tracker.high_water_arrival = max_arr;
             let _ = (api.finalize)(stmt2);
         }
 
         let _ = (api.close)(db);
     }
 
-    WpnPollSnapshot {
-        badges: tracker.cached_badges.clone(),
-        new_toasts: new_toasts_map.into_iter().collect(),
+    if let Ok(mut guard) = WPN_TRACKER.lock() {
+        if let Some(tracker) = guard.as_mut() {
+            if badges_complete {
+                tracker.cached_badges = fresh_badges;
+            }
+            if toasts_complete {
+                tracker.high_water_arrival = tracker.high_water_arrival.max(max_arr);
+                for (fam, cnt) in new_toasts_map {
+                    let entry = tracker.pending_toasts.entry(fam).or_insert(0);
+                    *entry = entry.saturating_add(cnt);
+                }
+            }
+            if badges_complete && toasts_complete {
+                tracker.last_stamp = Some(cur_stamp);
+            }
+        }
     }
 }
 

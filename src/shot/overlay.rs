@@ -15,8 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetActiveWindow, SetFocus, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_G,
-    VK_RETURN, VK_S, VK_SHIFT, VK_Z,
+    GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, VK_BACK, VK_C, VK_CONTROL,
+    VK_DELETE, VK_ESCAPE, VK_G, VK_RETURN, VK_S, VK_SHIFT, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -369,7 +369,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls,
             w!("Rust Shot Overlay"),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             vx,
             vy,
             w,
@@ -377,9 +377,13 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
+            None,
         )
     } {
+        unsafe {
+            (*ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        }
         OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         drop(_opening_guard);
         unsafe {
@@ -988,14 +992,6 @@ impl OverlayState {
 }
 
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut OverlayState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1004,7 +1000,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_CAPTURECHANGED => {
+            st.dragging_sel = false;
+            st.drawing = false;
+            st.active_pen.clear();
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_RBUTTONDOWN => {
+            let _ = (st,);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1041,6 +1045,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             if vk == VK_ESCAPE.0 {
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
             } else if !ctrl && vk == VK_C.0 && (!st.has_sel || st.dragging_sel) {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
@@ -1048,6 +1053,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let py = (st.cursor_pos.1.round() as i32).clamp(0, st.img.height.saturating_sub(1) as i32) as u32;
                 let (r, g, b) = st.img.pixel_rgb(px, py);
                 let val = if shift { format_css_rgb(r, g, b) } else { format_hex_rgb(r, g, b) };
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
                 copy_text_to_clipboard(&val);
                 notify_shell_toast("Пипетка Rust Shot", &format!("Цвет скопирован: {}", val));
@@ -1059,21 +1065,25 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = InvalidateRect(hwnd, None, false);
             } else if ctrl && vk == VK_C.0 && st.has_sel {
                 let (out, has_alpha) = st.exported_selection();
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
                 finish_copy_or_backup_save(&out, has_alpha);
             } else if ctrl && vk == VK_S.0 && st.has_sel {
                 let (out, has_alpha) = st.exported_selection();
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
                 finish_save_and_copy(&out, has_alpha);
             } else if vk == VK_RETURN.0 {
                 if st.has_sel {
                     let (out, has_alpha) = st.exported_selection();
+                    let _ = (st,);
                     let _ = DestroyWindow(hwnd);
                     finish_copy_or_backup_save(&out, has_alpha);
                 } else {
                     let img = st.img.clone();
                     let main = st.main_hwnd;
                     let fp = st.frame_preset;
+                    let _ = (st,);
                     let _ = DestroyWindow(hwnd);
                     open_shot_editor_with_layers_and_frame(img, Vec::new(), 1, fp, main);
                 }
@@ -1164,18 +1174,21 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let layers = st.layers.clone();
                             let ns = st.next_step;
                             let fp = st.frame_preset;
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
                             open_shot_editor_with_layers_and_frame(raw, layers, ns, fp, main);
                             return LRESULT(0);
                         }
                         OvAction::Copy => {
                             let (out, has_alpha) = st.exported_selection();
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
                             finish_copy_or_backup_save(&out, has_alpha);
                             return LRESULT(0);
                         }
                         OvAction::Save => {
                             let (out, has_alpha) = st.exported_selection();
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
                             finish_save_and_copy(&out, has_alpha);
                             return LRESULT(0);
@@ -1183,29 +1196,72 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         OvAction::Pin => {
                             let (out, _) = st.exported_selection();
                             let srect = st.screen_sel_rect();
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
                             open_pinned_screenshot(out, srect.left, srect.top);
                             return LRESULT(0);
                         }
                         OvAction::Scroll => {
-                            let main = st.main_hwnd;
+                            let main_raw = st.main_hwnd.0 as isize;
                             let srect = st.screen_sel_rect();
                             let fp = st.frame_preset;
+                            let _ = (st,);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            let _ = DwmFlush();
                             let _ = DestroyWindow(hwnd);
-                            if let Some(long_img) = capture_scrolling_region(srect) {
-                                open_shot_editor_with_layers_and_frame(long_img, Vec::new(), 1, fp, main);
-                            }
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                if let Some(long_img) = capture_scrolling_region(srect) {
+                                    let h = HWND(main_raw as *mut c_void);
+                                    if main_raw != 0 && IsWindow(h).as_bool() {
+                                        let boxed = Box::into_raw(Box::new((long_img, fp)));
+                                        if PostMessageW(
+                                            h,
+                                            crate::window::WM_APP_SCROLL_SHOT_DONE,
+                                            WPARAM(0),
+                                            LPARAM(boxed as isize),
+                                        )
+                                        .is_err()
+                                        {
+                                            let _ = Box::from_raw(boxed);
+                                        }
+                                    } else {
+                                        finish_copy_or_backup_save(&long_img, false);
+                                    }
+                                }
+                            });
                             return LRESULT(0);
                         }
                         OvAction::Ocr => {
                             let flat = st.flattened_selection();
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
+                            notify_shell_toast("Rust Shot OCR", "Распознавание текста на снимке...");
                             std::thread::spawn(move || {
-                                let _ = recognize_text_windows_ocr(&flat);
+                                match recognize_text_windows_ocr(&flat) {
+                                    Ok(res) => {
+                                        if let Some(warn) = res.sensitive_warning {
+                                            notify_shell_toast("Rust Shot OCR", &warn);
+                                        } else if res.text.is_empty() {
+                                            notify_shell_toast("Rust Shot OCR", "Текст на снимке не найден");
+                                        } else {
+                                            let preview: String =
+                                                res.text.replace('\n', " ").chars().take(48).collect();
+                                            notify_shell_toast(
+                                                "Rust Shot OCR — скопировано",
+                                                &format!("«{}»", preview),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        notify_shell_toast("Ошибка Windows OCR", &err);
+                                    }
+                                }
                             });
                             return LRESULT(0);
                         }
                         OvAction::Cancel => {
+                            let _ = (st,);
                             let _ = DestroyWindow(hwnd);
                             return LRESULT(0);
                         }
@@ -1234,6 +1290,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 st.drawing = true;
                                 st.draw_start = (rx, ry);
                                 st.draw_cur = (rx, ry);
+                                SetCapture(hwnd);
                             }
                         }
                         ShotTool::Step => {
@@ -1263,6 +1320,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             st.drawing = true;
                             st.draw_start = (rx, ry);
                             st.draw_cur = (rx, ry);
+                            SetCapture(hwnd);
                             if matches!(st.tool, ShotTool::Pen | ShotTool::Marker) {
                                 st.active_pen.clear();
                                 st.active_pen.push((rx, ry));
@@ -1284,6 +1342,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             st.next_step = 1;
             st.sel_start = (x, y);
             st.sel_end = (x, y);
+            SetCapture(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1333,9 +1392,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if st.dragging_sel {
                 st.dragging_sel = false;
                 let (l, t, r, b) = st.sel_rect();
+                let hover_win = st.hover_win;
+                let _ = ReleaseCapture();
                 if (r - l) > 10.0 && (b - t) > 10.0 {
                     st.has_sel = true;
-                } else if let Some((wl, wt, wr, wb)) = st.hover_win {
+                } else if let Some((wl, wt, wr, wb)) = hover_win {
                     // Single click without drag -> snap immediately to the highlighted window under cursor!
                     st.sel_start = (wl, wt);
                     st.sel_end = (wr, wb);
@@ -1344,6 +1405,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if st.has_sel && st.mode == OverlayMode::Record {
                     let srect = st.screen_sel_rect();
                     let main = st.main_hwnd;
+                    let _ = (st,);
                     let _ = DestroyWindow(hwnd);
                     start_screen_recording(srect, main);
                     return LRESULT(0);
@@ -1353,8 +1415,10 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 st.drawing = false;
                 let (x0, y0) = st.draw_start;
                 let (x1, y1) = st.draw_cur;
+                let pen_pts = std::mem::take(&mut st.active_pen);
+                let _ = ReleaseCapture();
                 let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
-                if st.tool != ShotTool::Select && (dist > 4.0 || st.active_pen.len() > 2) {
+                if st.tool != ShotTool::Select && (dist > 4.0 || pen_pts.len() > 2) {
                     st.push_undo();
                     match st.tool {
                         ShotTool::Arrow => st.layers.push(ShotLayer { kind: LayerKind::Arrow { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
@@ -1362,8 +1426,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         ShotTool::Rect => st.layers.push(ShotLayer { kind: LayerKind::Rect { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Oval => st.layers.push(ShotLayer { kind: LayerKind::Oval { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Focus => st.layers.push(ShotLayer { kind: LayerKind::Focus { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: std::mem::take(&mut st.active_pen), is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: std::mem::take(&mut st.active_pen), is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Blur => {
                             let (l, t, _, _) = st.sel_rect();
                             let ax0 = (l + x0).max(0.0) as u32;
@@ -1376,7 +1440,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         _ => {}
                     }
                 }
-                st.active_pen.clear();
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1387,14 +1450,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_CLOSE => {
+            let _ = (st,);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             let cur = hwnd.0 as isize;
             let _ = OVERLAY_HWND.compare_exchange(cur, 0, Ordering::SeqCst, Ordering::SeqCst);
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

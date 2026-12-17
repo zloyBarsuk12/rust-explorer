@@ -164,7 +164,10 @@ impl PaneState {
         self.listing.sort_by(sort_col, sort_asc);
         self.apply_filter(query, show_hidden);
         if !self.visible_indices.is_empty() {
-            self.selected_vis = prev_sel.map(|s| s.min(self.visible_indices.len() - 1)).or(Some(0));
+            let restored = prev_sel
+                .map(|s| s.min(self.visible_indices.len() - 1))
+                .unwrap_or(0);
+            self.select_single(restored);
             self.scroll_y = prev_scroll;
         }
     }
@@ -417,6 +420,8 @@ const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
 const WM_APP_DRIVES_READY: u32 = WM_APP + 13;
 const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
+// WM_APP + 15 and WM_APP + 16 are reserved for WM_APP_TRIGGER_SHOT / WM_APP_TRIGGER_FULL_SHOT in punto.rs
+pub const WM_APP_SCROLL_SHOT_DONE: u32 = WM_APP + 18;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -513,19 +518,20 @@ impl AppState {
     fn grid_cols(&self) -> usize {
         let w = self.logical_width();
         let left = if w >= 640.0 { SIDEBAR_W } else { 8.0 };
-        let right = if self.settings.show_inspector && w >= 860.0 {
+        let show_insp = self.settings.show_inspector && w >= 860.0 && self.inspector_cache.is_some();
+        let right = if show_insp {
             w - INSPECTOR_W - 8.0
         } else {
             w - 8.0
         };
-        let pw = (right - left).max(120.0);
+        let pw = (right - left).max(80.0);
         let (card_w, _) = grid_card_dims(self.settings.icon_scale);
         (((pw - 24.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
     }
 
-    fn max_scroll(&self) -> f32 {
+    fn max_scroll_for_pane(&self, pane_idx: usize) -> f32 {
         let vh = self.viewport_height();
-        let count = self.pane().visible_indices.len();
+        let count = self.tab().panes[pane_idx.min(1)].visible_indices.len();
         let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
         let content_h = if self.settings.view_mode == ViewMode::Grid {
             let cols = self.grid_cols();
@@ -538,10 +544,15 @@ impl AppState {
         (content_h - vh).max(0.0)
     }
 
+    fn clamp_scroll_for_pane(&mut self, pane_idx: usize) {
+        let p = pane_idx.min(1);
+        let m = self.max_scroll_for_pane(p);
+        let cur = self.tab().panes[p].scroll_y.clamp(0.0, m);
+        self.tab_mut().panes[p].scroll_y = cur;
+    }
+
     fn clamp_scroll(&mut self) {
-        let m = self.max_scroll();
-        let cur = self.pane().scroll_y.clamp(0.0, m);
-        self.pane_mut().scroll_y = cur;
+        self.clamp_scroll_for_pane(self.active_pane_idx());
     }
 
     fn ensure_visible(&mut self, vis_idx: usize) {
@@ -793,8 +804,9 @@ impl AppState {
             ContextAction::OpenNewTab => {
                 if let Some((p, true)) = cm_target {
                     let sh = self.settings.show_hidden;
-                    self.tabs.push(TabState::new(p, sh));
+                    self.tabs.push(TabState::new(p.clone(), sh));
                     self.active_tab = self.tabs.len() - 1;
+                    self.start_dir_watcher(p);
                     self.refresh_inspector();
                 }
             }
@@ -943,7 +955,7 @@ impl AppState {
                 });
             }
             ContextAction::Refresh => {
-                self.drives = scan_drives();
+                spawn_async_drives_refresh(hwnd);
                 self.reload_current();
                 self.show_toast(hwnd, "Папка обновлена");
             }
@@ -1046,7 +1058,7 @@ impl AppState {
         }
     }
 
-    fn sync_settings(&mut self, hwnd: HWND) {
+    fn sync_settings_core(&mut self, hwnd: HWND) {
         self.settings.save();
         apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
         update_taskbar_settings(self.taskbar_hwnd, &self.settings);
@@ -1066,6 +1078,10 @@ impl AppState {
             self.settings.fan_dataserver_port,
         );
         sync_desktop_widgets(&self.desktop_widgets, &self.settings);
+    }
+
+    fn sync_settings(&mut self, hwnd: HWND) {
+        self.sync_settings_core(hwnd);
         sync_settings_window(
             self.settings_hwnd,
             &self.settings,
@@ -1086,9 +1102,15 @@ impl AppState {
         std::thread::spawn(move || {
             let res = check_latest_release();
             let boxed = Box::new((silent, res));
-            let ptr = Box::into_raw(boxed) as isize;
+            let raw_ptr = Box::into_raw(boxed);
+            let h = HWND(hwnd_raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut c_void), WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(ptr));
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(raw_ptr as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(raw_ptr);
+                }
             }
         });
     }
@@ -1107,9 +1129,15 @@ impl AppState {
         std::thread::spawn(move || {
             let res = download_and_stage_update(&info, shell_mode);
             let boxed = Box::new(res);
-            let ptr = Box::into_raw(boxed) as isize;
+            let raw_ptr = Box::into_raw(boxed);
+            let h = HWND(hwnd_raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut c_void), WM_APP_UPDATE_APPLIED, WPARAM(0), LPARAM(ptr));
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_UPDATE_APPLIED, WPARAM(0), LPARAM(raw_ptr as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(raw_ptr);
+                }
             }
         });
     }
@@ -1311,13 +1339,14 @@ pub fn trigger_save_desktop_icons(main_hwnd: HWND) {
         };
         if raw != 0 {
             let boxed = Box::into_raw(Box::new(outcome));
+            let h = HWND(raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(
-                    HWND(raw as *mut c_void),
-                    WM_APP_DESKTOP_ICONS_OP,
-                    WPARAM(1),
-                    LPARAM(boxed as isize),
-                );
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_DESKTOP_ICONS_OP, WPARAM(1), LPARAM(boxed as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(boxed);
+                }
             }
         }
     });
@@ -1335,13 +1364,14 @@ pub fn trigger_restore_desktop_icons(main_hwnd: HWND) {
         };
         if raw != 0 {
             let boxed = Box::into_raw(Box::new(outcome));
+            let h = HWND(raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(
-                    HWND(raw as *mut c_void),
-                    WM_APP_DESKTOP_ICONS_OP,
-                    WPARAM(2),
-                    LPARAM(boxed as isize),
-                );
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_DESKTOP_ICONS_OP, WPARAM(2), LPARAM(boxed as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(boxed);
+                }
             }
         }
     });
@@ -1355,13 +1385,13 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
     std::thread::spawn(move || {
         let drives = scan_drives();
         let boxed = Box::into_raw(Box::new(drives));
+        let h = HWND(raw as *mut c_void);
         unsafe {
-            let _ = PostMessageW(
-                HWND(raw as *mut c_void),
-                WM_APP_DRIVES_READY,
-                WPARAM(0),
-                LPARAM(boxed as isize),
-            );
+            if !IsWindow(h).as_bool()
+                || PostMessageW(h, WM_APP_DRIVES_READY, WPARAM(0), LPARAM(boxed as isize)).is_err()
+            {
+                let _ = Box::from_raw(boxed);
+            }
         }
     });
 }
@@ -1386,19 +1416,25 @@ pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
     unsafe {
         let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
-            let st = &mut *ptr;
-            // Release all global hotkeys & single-instance mutex BEFORE spawning elevated instance!
-            unregister_all_hotkeys(main_hwnd, &mut st.hotkeys);
-            crate::release_single_instance_mutex();
-            if crate::sys_controls::relaunch_as_admin(st.shell_mode) {
-                uninstall_punto_hook();
-                st.force_exit = true;
+            let should_destroy = {
+                let st = &mut *ptr;
+                // Release all global hotkeys & single-instance mutex BEFORE spawning elevated instance!
+                unregister_all_hotkeys(main_hwnd, &mut st.hotkeys);
+                crate::release_single_instance_mutex();
+                if crate::sys_controls::relaunch_as_admin(st.shell_mode) {
+                    uninstall_punto_hook();
+                    st.force_exit = true;
+                    true
+                } else {
+                    crate::reclaim_single_instance_mutex();
+                    ensure_all_hotkeys(main_hwnd, &st.settings, &mut st.hotkeys, true);
+                    st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
+                    let _ = InvalidateRect(main_hwnd, None, false);
+                    false
+                }
+            };
+            if should_destroy {
                 let _ = DestroyWindow(main_hwnd);
-            } else {
-                crate::reclaim_single_instance_mutex();
-                ensure_all_hotkeys(main_hwnd, &st.settings, &mut st.hotkeys, true);
-                st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
-                let _ = InvalidateRect(main_hwnd, None, false);
             }
         }
     }
@@ -1562,6 +1598,28 @@ pub fn open_settings_tab_from_taskbar(main_hwnd: HWND, tab: usize) {
     }
 }
 
+/// Live 60 FPS visual preview while dragging settings sliders (no disk save, no hotkey re-register,
+/// and no re-entrant callback back into `settings_hwnd`).
+pub fn preview_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.settings = new_settings;
+            st.clamp_scroll();
+            apply_dwm_backdrop(main_hwnd, st.settings.theme, st.settings.backdrop);
+            update_taskbar_settings(st.taskbar_hwnd, &st.settings);
+            sync_desktop_widgets(&st.desktop_widgets, &st.settings);
+            if IsWindowVisible(main_hwnd).as_bool() {
+                let _ = InvalidateRect(main_hwnd, None, false);
+            }
+        }
+    }
+}
+
 pub fn apply_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
     if main_hwnd.0.is_null() {
         return;
@@ -1574,14 +1632,23 @@ pub fn apply_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
             st.settings = new_settings;
             if hidden_changed {
                 let sh = st.settings.show_hidden;
-                for tab in &mut st.tabs {
-                    for pane in &mut tab.panes {
-                        pane.apply_filter("", sh);
+                let q = st.search_query.clone();
+                let cur_tab = st.active_tab;
+                let cur_pane = st.active_pane_idx();
+                for (ti, tab) in st.tabs.iter_mut().enumerate() {
+                    for (pi, pane) in tab.panes.iter_mut().enumerate() {
+                        let pq = if ti == cur_tab && pi == cur_pane {
+                            q.as_str()
+                        } else {
+                            ""
+                        };
+                        pane.apply_filter(pq, sh);
                     }
                 }
+                st.refresh_inspector();
             }
             st.clamp_scroll();
-            st.sync_settings(main_hwnd);
+            st.sync_settings_core(main_hwnd);
             if IsWindowVisible(main_hwnd).as_bool() {
                 let _ = InvalidateRect(main_hwnd, None, false);
             }
@@ -1836,6 +1903,21 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_SCROLL_SHOT_DONE => {
+            if lparam.0 != 0 {
+                let (long_img, fp) = *Box::from_raw(
+                    lparam.0 as *mut (crate::shot::capture::CapturedImage, crate::shot::capture::FramePreset),
+                );
+                crate::shot::editor::open_shot_editor_with_layers_and_frame(
+                    long_img,
+                    Vec::new(),
+                    1,
+                    fp,
+                    hwnd,
+                );
+            }
+            LRESULT(0)
+        }
         WM_APP_DIR_CHANGED => {
             let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, 250, None);
             LRESULT(0)
@@ -1858,7 +1940,9 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 as i32 == HOTKEY_WIN_D {
                 toggle_show_desktop(state.taskbar_hwnd);
             } else if wparam.0 as i32 == HOTKEY_ROLLBACK {
-                trigger_rollback_from_taskbar(hwnd);
+                rollback_shell();
+                state.force_exit = true;
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             } else if wparam.0 as i32 == HOTKEY_PUNTO_PAUSE || wparam.0 as i32 == HOTKEY_PUNTO_ALT {
                 trigger_convert_selection_or_word();
             } else if wparam.0 as i32 == HOTKEY_SHOT_REGION || wparam.0 as i32 == HOTKEY_SHOT_CUSTOM {
@@ -1914,6 +1998,7 @@ unsafe extern "system" fn wnd_proc(
             let boxed = Box::from_raw(
                 lparam.0 as *mut std::result::Result<(PathBuf, Vec<String>), String>,
             );
+            let mut should_destroy = false;
             match *boxed {
                 Ok((exe_path, args)) => {
                     // Release all global hotkeys, keyboard hook & single-instance mutex FIRST so the new
@@ -1924,7 +2009,7 @@ unsafe extern "system" fn wnd_proc(
                     match spawn_staged_update(&exe_path, &args) {
                         Ok(()) => {
                             state.force_exit = true;
-                            let _ = DestroyWindow(hwnd);
+                            should_destroy = true;
                         }
                         Err(err) => {
                             crate::reclaim_single_instance_mutex();
@@ -1949,14 +2034,32 @@ unsafe extern "system" fn wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
+            if should_destroy {
+                let _ = (state,);
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 && state.recording_hotkey.take().is_some() {
+                set_hotkey_recording(false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
-            if !state.force_exit && (state.shell_mode || (state.settings.taskbar_enabled && state.settings.hide_windows_taskbar)) {
+            if state.recording_hotkey.take().is_some() {
+                set_hotkey_recording(false);
+            }
+            let hide_only = !state.force_exit
+                && (state.shell_mode
+                    || (state.settings.taskbar_enabled && state.settings.hide_windows_taskbar));
+            if hide_only {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 return LRESULT(0);
             }
+            let _ = (state,);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -2147,9 +2250,29 @@ unsafe extern "system" fn wnd_proc(
             if !state.settings_open && state.prompt.is_none() {
                 state.context_menu = None;
                 let delta = ((wparam.0 >> 16) as i16) as f32;
-                let step = if state.settings.view_mode == ViewMode::Grid { 96.0 } else { ROW_H * 3.0 };
-                state.pane_mut().scroll_y -= (delta / 120.0) * step;
-                state.clamp_scroll();
+                let row_h = row_h_for_scale(state.settings.font_scale, state.settings.icon_scale);
+                let step = if state.settings.view_mode == ViewMode::Grid { 96.0 } else { row_h * 3.0 };
+                let mut target_pane = state.active_pane_idx();
+                if state.settings.view_mode == ViewMode::DualPane {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    if ScreenToClient(hwnd, &mut pt).as_bool() {
+                        let lx = pt.x as f32 / state.scale();
+                        let w = state.logical_width();
+                        let c_left = if w >= 640.0 { SIDEBAR_W } else { 8.0 };
+                        let show_insp = state.settings.show_inspector
+                            && w >= 860.0
+                            && state.inspector_cache.is_some();
+                        let c_right = if show_insp { w - INSPECTOR_W - 8.0 } else { w - 8.0 };
+                        if lx >= c_left && lx <= c_right {
+                            let mid = (c_left + c_right) * 0.5;
+                            target_pane = if lx >= mid { 1 } else { 0 };
+                        }
+                    }
+                }
+                state.tab_mut().panes[target_pane].scroll_y -= (delta / 120.0) * step;
+                state.clamp_scroll_for_pane(target_pane);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -2221,7 +2344,13 @@ unsafe extern "system" fn wnd_proc(
             for h in state.hits.iter().rev() {
                 if h.contains(lx, ly) {
                     if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
-                        state.tab_mut().active_pane = pane.min(1);
+                        let p_idx = pane.min(1);
+                        let switched_pane = state.tab().active_pane != p_idx;
+                        state.tab_mut().active_pane = p_idx;
+                        if switched_pane {
+                            let wp = state.pane().saved_path.clone();
+                            state.start_dir_watcher(wp);
+                        }
                         let already_sel = state.pane().selected_set.contains(&visible_idx);
                         if !already_sel {
                             state.pane_mut().select_single(visible_idx);
@@ -2296,15 +2425,18 @@ unsafe extern "system" fn wnd_proc(
                             if state.active_tab >= state.tabs.len() {
                                 state.active_tab = state.tabs.len() - 1;
                             }
+                            let wp = state.pane().saved_path.clone();
+                            state.start_dir_watcher(wp);
                             state.refresh_inspector();
                         }
                     }
                     ClickAction::NewTab => {
                         let p = state.pane().saved_path.clone();
                         let sh = state.settings.show_hidden;
-                        state.tabs.push(TabState::new(p, sh));
+                        state.tabs.push(TabState::new(p.clone(), sh));
                         state.active_tab = state.tabs.len() - 1;
                         state.search_query.clear();
+                        state.start_dir_watcher(p);
                         state.refresh_inspector();
                     }
                     ClickAction::ToggleSettings => {
@@ -2359,12 +2491,22 @@ unsafe extern "system" fn wnd_proc(
                         state.execute_context_action(hwnd, ContextAction::NewFolder);
                     }
                     ClickAction::FocusPane(p) => {
-                        state.tab_mut().active_pane = p.min(1);
+                        let p_idx = p.min(1);
+                        if state.tab().active_pane != p_idx {
+                            state.tab_mut().active_pane = p_idx;
+                            let wp = state.pane().saved_path.clone();
+                            state.start_dir_watcher(wp);
+                        }
                         state.refresh_inspector();
                     }
                     ClickAction::SelectEntry { pane, visible_idx } => {
                         if !state.settings_open {
-                            state.tab_mut().active_pane = pane.min(1);
+                            let p_idx = pane.min(1);
+                            if state.tab().active_pane != p_idx {
+                                state.tab_mut().active_pane = p_idx;
+                                let wp = state.pane().saved_path.clone();
+                                state.start_dir_watcher(wp);
+                            }
                             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                             let p = state.pane_mut();
@@ -2532,11 +2674,16 @@ unsafe extern "system" fn wnd_proc(
                         if crate::sys_controls::is_process_elevated() {
                             state.show_toast(hwnd, "Rust Shell уже работает от имени Администратора");
                         } else {
+                            let _ = (state,);
                             trigger_relaunch_admin_from_taskbar(hwnd);
+                            return LRESULT(0);
                         }
                     }
                     ClickAction::RollbackShell => {
-                        trigger_rollback_from_taskbar(hwnd);
+                        rollback_shell();
+                        state.force_exit = true;
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
@@ -2552,8 +2699,14 @@ unsafe extern "system" fn wnd_proc(
                 for h in state.hits.iter().rev() {
                     if h.contains(lx, ly) {
                         if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
-                            state.tab_mut().active_pane = pane.min(1);
-                            state.pane_mut().selected_vis = Some(visible_idx);
+                            let p_idx = pane.min(1);
+                            let switched_pane = state.tab().active_pane != p_idx;
+                            state.tab_mut().active_pane = p_idx;
+                            if switched_pane {
+                                let wp = state.pane().saved_path.clone();
+                                state.start_dir_watcher(wp);
+                            }
+                            state.pane_mut().select_single(visible_idx);
                             state.activate_selected(hwnd);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -2829,8 +2982,9 @@ unsafe extern "system" fn wnd_proc(
             } else if ctrl && vk == VK_T.0 {
                 let p = state.pane().saved_path.clone();
                 let sh = state.settings.show_hidden;
-                state.tabs.push(TabState::new(p, sh));
+                state.tabs.push(TabState::new(p.clone(), sh));
                 state.active_tab = state.tabs.len() - 1;
+                state.start_dir_watcher(p);
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
                 if state.tabs.len() > 1 {
@@ -2838,10 +2992,14 @@ unsafe extern "system" fn wnd_proc(
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;
                     }
+                    let wp = state.pane().saved_path.clone();
+                    state.start_dir_watcher(wp);
                     state.refresh_inspector();
                 }
             } else if vk == VK_TAB.0 && state.settings.view_mode == ViewMode::DualPane {
                 state.tab_mut().active_pane = 1 - state.tab().active_pane;
+                let wp = state.pane().saved_path.clone();
+                state.start_dir_watcher(wp);
                 state.refresh_inspector();
             } else if vk == VK_F1.0 {
                 state.settings.backdrop = state.settings.backdrop.next();
@@ -2911,6 +3069,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
+            let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+            let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
+            let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
+            let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
+            state.watch_gen.fetch_add(1, Ordering::SeqCst);
+            set_hotkey_recording(false);
             uninstall_punto_hook();
             unregister_all_hotkeys(hwnd, &mut state.hotkeys);
             if state.settings.hide_windows_taskbar && !state.force_exit {
@@ -2923,11 +3087,42 @@ unsafe extern "system" fn wnd_proc(
             if !state.taskbar_hwnd.0.is_null() {
                 let _ = DestroyWindow(state.taskbar_hwnd);
             }
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_reload_keeps_selected_vis_and_selected_set_in_sync() {
+        let root = std::env::temp_dir().join(format!("rust_exp_pane_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("b.txt"), b"b").unwrap();
+        std::fs::write(root.join("c.txt"), b"c").unwrap();
+
+        let mut pane = PaneState::new(root.clone(), true);
+        assert_eq!(pane.visible_indices.len(), 3);
+        pane.select_single(2);
+        assert_eq!(pane.selected_vis, Some(2));
+        assert!(pane.selected_set.contains(&2));
+        assert!(!pane.selected_set.contains(&0));
+
+        // Reloading must preserve index 2 in BOTH `selected_vis` and `selected_set` (never leaving index 0 stale)
+        pane.reload("", true, SortColumn::Name, true);
+        assert_eq!(pane.selected_vis, Some(2));
+        assert_eq!(pane.selected_set.len(), 1);
+        assert!(pane.selected_set.contains(&2));
+        assert!(!pane.selected_set.contains(&0));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

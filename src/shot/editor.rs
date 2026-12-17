@@ -6,7 +6,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ValidateRect,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapCacheOnLoad, WICRect,
@@ -17,8 +20,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_G, VK_RETURN, VK_S, VK_Y,
-    VK_Z,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_G,
+    VK_RETURN, VK_S, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -277,12 +280,49 @@ pub fn open_shot_editor_with_layers_and_frame(
         return;
     };
 
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(900);
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(640);
-    let win_w = ((img.width as i32) + 80).clamp(960, (sw - 80).max(960));
-    let win_h = ((img.height as i32) + 170).clamp(620, (sh - 90).max(620));
-    let wx = (sw - win_w) / 2;
-    let wy = (sh - win_h) / 2;
+    let init_dpi = unsafe {
+        let d = if !main_hwnd.0.is_null() && IsWindow(main_hwnd).as_bool() {
+            GetDpiForWindow(main_hwnd)
+        } else {
+            0
+        };
+        if d > 0 { d as f32 } else { 96.0 }
+    };
+    let init_scale = (init_dpi / 96.0).max(1.0);
+    let work = unsafe {
+        let hmon = if !main_hwnd.0.is_null() && IsWindow(main_hwnd).as_bool() {
+            MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN).max(900),
+                bottom: GetSystemMetrics(SM_CYSCREEN).max(640),
+            }
+        }
+    };
+    let work_w = (work.right - work.left).max(800);
+    let work_h = (work.bottom - work.top).max(600);
+    // Scale 960x620 DIP minimum by monitor DPI so the 878-DIP toolbar is never cut off on HiDPI!
+    let max_w = (work_w - 48).max(640);
+    let max_h = (work_h - 48).max(480);
+    let min_w = ((960.0 * init_scale).round() as i32).min(max_w);
+    let min_h = ((620.0 * init_scale).round() as i32).min(max_h);
+    let want_w = (img.width as i32) + ((80.0 * init_scale).round() as i32);
+    let want_h = (img.height as i32) + ((170.0 * init_scale).round() as i32);
+    let win_w = want_w.clamp(min_w, max_w);
+    let win_h = want_h.clamp(min_h, max_h);
+    let wx = work.left + (work_w - win_w) / 2;
+    let wy = work.top + (work_h - win_h) / 2;
 
     let st = Box::new(EditorState {
         hwnd: HWND::default(),
@@ -326,7 +366,7 @@ pub fn open_shot_editor_with_layers_and_frame(
         hits: Vec::with_capacity(64),
         width: win_w as u32,
         height: win_h as u32,
-        dpi: 96.0,
+        dpi: init_dpi,
         utf16_buf: Vec::with_capacity(256),
     });
     let ptr = Box::into_raw(st);
@@ -336,7 +376,7 @@ pub fn open_shot_editor_with_layers_and_frame(
             WINDOW_EX_STYLE::default(),
             cls,
             w!("Rust Shot — Редактор со слоями"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW,
             wx,
             wy,
             win_w,
@@ -344,10 +384,21 @@ pub fn open_shot_editor_with_layers_and_frame(
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
+            None,
         )
     } {
         unsafe {
+            (*ptr).hwnd = hwnd;
+            let d = GetDpiForWindow(hwnd);
+            if d > 0 {
+                (*ptr).dpi = d as f32;
+            }
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                (*ptr).width = (rc.right - rc.left).max(1) as u32;
+                (*ptr).height = (rc.bottom - rc.top).max(1) as u32;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let dark: BOOL = TRUE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -355,6 +406,7 @@ pub fn open_shot_editor_with_layers_and_frame(
                 &dark as *const _ as *const c_void,
                 4,
             );
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         crate::shot::overlay::force_foreground_window(hwnd, false);
     } else {
@@ -1059,14 +1111,6 @@ impl EditorState {
 }
 
 unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut EditorState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1074,18 +1118,36 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     let st = &mut *ptr;
 
     match msg {
-        WM_CREATE => {
-            let d = GetDpiForWindow(hwnd);
-            if d > 0 {
-                st.dpi = d as f32;
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi > 0 {
+                st.dpi = new_dpi as f32;
+                if let Some(ref rt) = st.target {
+                    rt.SetDpi(st.dpi, st.dpi);
+                }
             }
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            st.width = (rc.right - rc.left).max(1) as u32;
-            st.height = (rc.bottom - rc.top).max(1) as u32;
+            if lparam.0 != 0 {
+                let rc = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
-        WM_ERASEBKGND => LRESULT(1),
+        WM_CAPTURECHANGED => {
+            st.dragging = false;
+            st.active_pen.clear();
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_SIZE => {
             st.width = (lparam.0 & 0xFFFF).max(1) as u32;
             st.height = ((lparam.0 >> 16) & 0xFFFF).max(1) as u32;
@@ -1201,12 +1263,18 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                             let res = recognize_text_windows_ocr(&flat)
                                 .map(|r| (r.text, r.sensitive_warning));
                             let boxed = Box::into_raw(Box::new(res));
-                            let _ = PostMessageW(
-                                HWND(h_raw as *mut c_void),
-                                WM_APP_OCR_DONE,
-                                WPARAM(0),
-                                LPARAM(boxed as isize),
-                            );
+                            let h = HWND(h_raw as *mut c_void);
+                            if !IsWindow(h).as_bool()
+                                || PostMessageW(
+                                    h,
+                                    WM_APP_OCR_DONE,
+                                    WPARAM(0),
+                                    LPARAM(boxed as isize),
+                                )
+                                .is_err()
+                            {
+                                let _ = Box::from_raw(boxed);
+                            }
                         });
                     }
                     EdAction::OpenLib => {
@@ -1239,6 +1307,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                             st.dragging = true;
                             st.drag_start = (ix, iy);
                             st.drag_cur = (ix, iy);
+                            SetCapture(hwnd);
                         }
                     }
                     ShotTool::Step => {
@@ -1269,6 +1338,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         st.dragging = true;
                         st.drag_start = (ix, iy);
                         st.drag_cur = (ix, iy);
+                        SetCapture(hwnd);
                         if matches!(st.tool, ShotTool::Pen | ShotTool::Marker) {
                             st.active_pen.clear();
                             st.active_pen.push((ix, iy));
@@ -1305,8 +1375,10 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 st.dragging = false;
                 let (x0, y0) = st.drag_start;
                 let (x1, y1) = st.drag_cur;
+                let pen_pts = std::mem::take(&mut st.active_pen);
+                let _ = ReleaseCapture();
                 let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
-                if st.tool != ShotTool::Select && (dist > 4.0 || st.active_pen.len() > 2) {
+                if st.tool != ShotTool::Select && (dist > 4.0 || pen_pts.len() > 2) {
                     st.push_undo();
                     match st.tool {
                         ShotTool::Arrow => st.layers.push(ShotLayer { kind: LayerKind::Arrow { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
@@ -1314,8 +1386,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         ShotTool::Rect => st.layers.push(ShotLayer { kind: LayerKind::Rect { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Oval => st.layers.push(ShotLayer { kind: LayerKind::Oval { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Focus => st.layers.push(ShotLayer { kind: LayerKind::Focus { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: std::mem::take(&mut st.active_pen), is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: std::mem::take(&mut st.active_pen), is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
                         ShotTool::Blur => {
                             st.img.pixelate_rect(x0.max(0.0) as u32, y0.max(0.0) as u32, x1.max(0.0) as u32, y1.max(0.0) as u32, 12);
                             st.bitmap_dirty = true;
@@ -1336,7 +1408,6 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         _ => {}
                     }
                 }
-                st.active_pen.clear();
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1372,6 +1443,7 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return LRESULT(0);
             }
             if vk == VK_ESCAPE.0 {
+                let _ = (st,);
                 let _ = DestroyWindow(hwnd);
             } else if ctrl && vk == VK_Z.0 {
                 st.undo();
@@ -1433,8 +1505,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = Box::from_raw(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

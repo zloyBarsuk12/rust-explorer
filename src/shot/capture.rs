@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -29,10 +30,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic,
-    IsWindowVisible, SetCursorPos, GWL_EXSTYLE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    IsIconic, IsWindowVisible, SetCursorPos, GWL_EXSTYLE, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const CF_DIB: u32 = 8;
@@ -121,6 +122,16 @@ pub struct CapturedImage {
 
 impl CapturedImage {
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Self {
+        let needed = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if self.width == 0 || self.height == 0 || self.bgra.len() < needed {
+            return Self {
+                width: 1,
+                height: 1,
+                bgra: vec![0, 0, 0, 255],
+            };
+        }
         let x0 = x.min(self.width.saturating_sub(1));
         let y0 = y.min(self.height.saturating_sub(1));
         let cw = w.min(self.width.saturating_sub(x0)).max(1);
@@ -469,8 +480,12 @@ impl CapturedImage {
                     }
                 }
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_DIB, HANDLE(hmem.0));
-                Some(())
+                if SetClipboardData(CF_DIB, HANDLE(hmem.0)).is_ok() {
+                    Some(())
+                } else {
+                    let _ = GlobalFree(hmem);
+                    None
+                }
             })()
             .is_some();
 
@@ -675,12 +690,33 @@ pub fn shot_library_root() -> PathBuf {
     home.join("Pictures").join("RustShot")
 }
 
-/// Returns a dated path like `%USERPROFILE%\Pictures\RustShot\2026-12-08\shot_154512.png`.
+static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Returns a unique dated path like `%USERPROFILE%\Pictures\RustShot\2026-12-08\shot_154512_340.png`
+/// that never collides even when taking multiple screenshots per millisecond.
 pub fn next_shot_path(prefix: &str, ext: &str) -> PathBuf {
     let st = unsafe { GetLocalTime() };
-    let day = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
-    let name = format!("{}_{:02}{:02}{:02}.{}", prefix, st.wHour, st.wMinute, st.wSecond, ext);
-    shot_library_root().join(day).join(name)
+    let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+    let day_dir = shot_library_root().join(format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay));
+    let base = format!(
+        "{}_{:02}{:02}{:02}_{:03}",
+        prefix, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    );
+    let first = if seq == 0 {
+        day_dir.join(format!("{base}.{ext}"))
+    } else {
+        day_dir.join(format!("{base}_{seq}.{ext}"))
+    };
+    if !first.exists() {
+        return first;
+    }
+    for extra in 2..1000u32 {
+        let cand = day_dir.join(format!("{base}_{seq}_{extra}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
 }
 
 /// Captures a long scrolling screenshot of `rect` by scrolling down with mouse wheel and stitching frames.
@@ -688,6 +724,9 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
     let w = (rect.right - rect.left).max(1);
     let h = (rect.bottom - rect.top).max(1);
     let first = capture_rect(rect.left, rect.top, w, h)?;
+
+    let mut orig_pt = POINT::default();
+    let had_orig_pt = unsafe { GetCursorPos(&mut orig_pt).is_ok() };
 
     let mut stitched = first.bgra.clone();
     let mut total_h = first.height;
@@ -739,6 +778,12 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
         }
     }
 
+    if had_orig_pt {
+        unsafe {
+            let _ = SetCursorPos(orig_pt.x, orig_pt.y);
+        }
+    }
+
     Some(CapturedImage {
         width: w as u32,
         height: total_h,
@@ -748,10 +793,13 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
 
 fn find_vertical_overlap(top: &CapturedImage, bot: &CapturedImage) -> u32 {
     let h = top.height.min(bot.height);
-    if h < 24 {
+    if h < 24 || top.width == 0 || top.width != bot.width {
         return 0;
     }
     let stride = (top.width * 4) as usize;
+    let margin = ((stride / 8) & !3).min(64);
+    let x_start = margin;
+    let x_end = stride.saturating_sub(margin).max(x_start + 4).min(stride);
     let band = 8usize;
     let top_start_row = (top.height as usize).saturating_sub(band + 4);
 
@@ -761,21 +809,23 @@ fn find_vertical_overlap(top: &CapturedImage, bot: &CapturedImage) -> u32 {
     // Sample every 8th pixel for super fast ~1ms matching
     for cand in 4..(h as usize).saturating_sub(band + 4) {
         let mut diff = 0u64;
+        let mut samples = 0u32;
         for b in 0..band {
             let r1 = (top_start_row + b) * stride;
             let r2 = (cand + b) * stride;
-            let mut x = 16 * 4;
-            while x + 4 < stride.saturating_sub(64) {
+            let mut x = x_start;
+            while x + 3 < x_end {
                 diff += (top.bgra[r1 + x] as i32 - bot.bgra[r2 + x] as i32).unsigned_abs() as u64;
                 diff += (top.bgra[r1 + x + 1] as i32 - bot.bgra[r2 + x + 1] as i32).unsigned_abs() as u64;
                 diff += (top.bgra[r1 + x + 2] as i32 - bot.bgra[r2 + x + 2] as i32).unsigned_abs() as u64;
+                samples += 1;
                 x += 32;
             }
             if diff >= best_diff {
                 break;
             }
         }
-        if diff < best_diff {
+        if samples > 0 && diff < best_diff {
             best_diff = diff;
             best_row = (cand + band + 4) as u32;
         }
@@ -824,5 +874,20 @@ mod tests {
             ocean_img.pixel_rgb(ocean_img.width / 2, ocean_img.height / 2),
             (0x2A, 0x9D, 0xF4)
         );
+    }
+
+    #[test]
+    fn crop_handles_empty_image_and_next_shot_path_is_unique() {
+        let empty = CapturedImage {
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+        };
+        let cropped = empty.crop(0, 0, 10, 10);
+        assert_eq!((cropped.width, cropped.height, cropped.bgra.len()), (1, 1, 4));
+
+        let p1 = next_shot_path("shot", "png");
+        let p2 = next_shot_path("shot", "png");
+        assert_ne!(p1, p2);
     }
 }

@@ -8,7 +8,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ValidateRect,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -40,7 +43,7 @@ struct TrayPopupState {
     target: Option<ID2D1HwndRenderTarget>,
     dpi: f32,
     loaded_theme: Option<ThemeId>,
-    icon_cache: HashMap<isize, ID2D1Bitmap>,
+    icon_cache: HashMap<isize, Option<ID2D1Bitmap>>,
     bold_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
     center_fmt: IDWriteTextFormat,
@@ -109,6 +112,10 @@ pub fn create_tray_popup(tb_hwnd: HWND, tm_hwnd: HWND, settings: &AppSettings) -
         if d > 0 { d as f32 } else { 96.0 }
     };
 
+    let scale = (init_dpi / 96.0).max(1.0);
+    let init_w = ((TP_W as f32) * scale).round().max(1.0) as i32;
+    let init_h = (120.0 * scale).round().max(1.0) as i32;
+
     let state = Box::new(TrayPopupState {
         hwnd: HWND::default(),
         tb_hwnd,
@@ -136,12 +143,12 @@ pub fn create_tray_popup(tb_hwnd: HWND, tm_hwnd: HWND, settings: &AppSettings) -
         hover_refresh: false,
         anchor_x: 200,
         anchor_tb_top: 600,
-        width: TP_W as u32,
-        height: 120,
+        width: init_w as u32,
+        height: init_h as u32,
         utf16_buf: Vec::with_capacity(128),
     });
     let ptr = Box::into_raw(state);
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls,
@@ -149,13 +156,27 @@ pub fn create_tray_popup(tb_hwnd: HWND, tm_hwnd: HWND, settings: &AppSettings) -
             WS_POPUP,
             100,
             100,
-            TP_W,
-            120,
+            init_w,
+            init_h,
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
-        )?
+            None,
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(e) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return Err(e);
+        }
     };
     apply_tp_backdrop(hwnd, settings);
     Ok(hwnd)
@@ -175,6 +196,24 @@ pub fn update_tray_popup_settings(tp_hwnd: HWND, settings: &AppSettings) {
     }
 }
 
+unsafe fn monitor_work_area_at(pt: POINT) -> RECT {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        mi.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(800),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(600),
+        }
+    }
+}
+
 unsafe fn resize_and_position_popup(st: &mut TrayPopupState, show: bool) {
     let scale = (st.dpi / 96.0).max(1.0);
     let rows = st.entries.len().clamp(1, TP_MAX_VISIBLE) as i32;
@@ -187,9 +226,16 @@ unsafe fn resize_and_position_popup(st: &mut TrayPopupState, show: bool) {
         target.SetDpi(st.dpi, st.dpi);
         let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
     }
-    let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-    let x = (st.anchor_x - phys_w / 2).clamp(8, sw - phys_w - 8);
-    let y = (st.anchor_tb_top - phys_h - 8).max(8);
+    let work = monitor_work_area_at(POINT {
+        x: st.anchor_x,
+        y: st.anchor_tb_top,
+    });
+    let min_x = work.left + 8;
+    let max_x = (work.right - phys_w - 8).max(min_x);
+    let x = (st.anchor_x - phys_w / 2).clamp(min_x, max_x);
+    let min_y = work.top + 8;
+    let max_y = (work.bottom - phys_h - 8).max(min_y);
+    let y = (st.anchor_tb_top - phys_h - 8).clamp(min_y, max_y);
     let flags = if show { SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
     let _ = SetWindowPos(st.hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, flags);
     if show {
@@ -324,29 +370,25 @@ impl TrayPopupState {
         for e in &entries {
             let key = e.icon_cache_key();
             if key != 0 && !self.icon_cache.contains_key(&key) {
-                let mut loaded = false;
+                let mut found: Option<ID2D1Bitmap> = None;
                 if e.hicon != 0 {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, e.hicon, 48) } {
-                        self.icon_cache.insert(key, bmp);
-                        loaded = true;
-                    }
+                    found = unsafe { hicon_to_d2d_bitmap_sized(&target, e.hicon, 48) };
                 }
-                if !loaded {
+                if found.is_none() {
                     let exe_opt = e.exe_path.clone().or_else(|| {
                         if e.pid != 0 { get_process_exe_path(e.pid) } else { None }
                     });
                     if let Some(exe) = exe_opt {
                         let hi = extract_hires_exe_hicon(&exe, 48);
                         if hi != 0 {
-                            if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 48) } {
-                                self.icon_cache.insert(key, bmp);
-                            }
+                            found = unsafe { hicon_to_d2d_bitmap_sized(&target, hi, 48) };
                             unsafe {
                                 let _ = DestroyIcon(HICON(hi as *mut c_void));
                             }
                         }
                     }
                 }
+                self.icon_cache.insert(key, found);
             }
         }
 
@@ -394,7 +436,7 @@ impl TrayPopupState {
                     }
                 }
                 let key = e.icon_cache_key();
-                if let Some(bmp) = self.icon_cache.get(&key) {
+                if let Some(Some(bmp)) = self.icon_cache.get(&key) {
                     unsafe {
                         target.DrawBitmap(
                             bmp,
@@ -412,7 +454,11 @@ impl TrayPopupState {
             }
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+            self.icon_cache.clear();
+        }
         Ok(())
     }
 }
@@ -458,14 +504,6 @@ pub fn build_background_tray_menu(entry: &TrayIconEntry) -> Vec<TmItem> {
 }
 
 unsafe extern "system" fn tp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut TrayPopupState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayPopupState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -771,7 +809,12 @@ impl TrayToastState {
             );
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+            self.icon_bmp = None;
+            self.icon_pid = 0;
+        }
         Ok(())
     }
 }
@@ -861,11 +904,13 @@ pub fn show_tray_toast(toast: TrayToast, tb_hwnd: HWND, settings: &AppSettings) 
                 None,
                 None,
                 instance,
-                Some(ptr as *const c_void),
+                None,
             ) else {
                 let _ = Box::from_raw(ptr);
                 return;
             };
+            (*ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             apply_tp_backdrop(hwnd, settings);
             raw = hwnd.0 as isize;
             TOAST_HWND.store(raw, Ordering::Relaxed);
@@ -895,17 +940,35 @@ pub fn show_tray_toast(toast: TrayToast, tb_hwnd: HWND, settings: &AppSettings) 
             let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
         }
 
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let hmon = if !tb_hwnd.0.is_null() && IsWindow(tb_hwnd).as_bool() {
+            MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST)
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mon_rc, work_rc) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (mi.rcMonitor, mi.rcWork)
+        } else {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+            let r = RECT { left: 0, top: 0, right: sw, bottom: sh };
+            (r, r)
+        };
         let mut tb_rect = RECT::default();
-        let tb_top = if GetWindowRect(tb_hwnd, &mut tb_rect).is_ok() && tb_rect.top > 100 {
+        let tb_top = if !tb_hwnd.0.is_null()
+            && GetWindowRect(tb_hwnd, &mut tb_rect).is_ok()
+            && tb_rect.top > mon_rc.top + 100
+        {
             tb_rect.top
         } else {
-            sh - ((56.0 * scale).round() as i32)
+            work_rc.bottom.min(mon_rc.bottom - ((56.0 * scale).round() as i32))
         };
         let margin = (14.0 * scale).round() as i32;
-        let x = (sw - phys_w - margin).max(8);
-        let y = (tb_top - phys_h - margin).max(8);
+        let x = (work_rc.right - phys_w - margin).max(work_rc.left + 8);
+        let y = (tb_top - phys_h - margin).max(work_rc.top + 8);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -921,13 +984,6 @@ pub fn show_tray_toast(toast: TrayToast, tb_hwnd: HWND, settings: &AppSettings) 
 }
 
 unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut TrayToastState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayToastState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1268,7 +1324,10 @@ impl MediaCardState {
             self.draw_str(&target, lbl, &btn_fmt, br, if k == 1 && playing { &b_accent } else { &b_text });
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
@@ -1394,11 +1453,13 @@ pub fn toggle_media_card(
                 None,
                 None,
                 instance,
-                Some(ptr as *const c_void),
+                None,
             ) else {
                 let _ = Box::from_raw(ptr);
                 return;
             };
+            (*ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             apply_tp_backdrop(hwnd, settings);
             raw = hwnd.0 as isize;
             MEDIA_CARD_HWND.store(raw, Ordering::Relaxed);
@@ -1430,9 +1491,16 @@ pub fn toggle_media_card(
             let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
         }
 
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-        let x = (anchor_x - phys_w / 2).clamp(8, sw - phys_w - 8);
-        let y = (tb_top - phys_h - 10).max(8);
+        let work = monitor_work_area_at(POINT {
+            x: anchor_x,
+            y: tb_top,
+        });
+        let min_x = work.left + 8;
+        let max_x = (work.right - phys_w - 8).max(min_x);
+        let x = (anchor_x - phys_w / 2).clamp(min_x, max_x);
+        let min_y = work.top + 8;
+        let max_y = (work.bottom - phys_h - 8).max(min_y);
+        let y = (tb_top - phys_h - 10).clamp(min_y, max_y);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, phys_w, phys_h, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetTimer(hwnd, MC_TIMER, 500, None);
@@ -1446,13 +1514,6 @@ unsafe extern "system" fn media_card_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut MediaCardState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MediaCardState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);

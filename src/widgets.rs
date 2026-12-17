@@ -1,5 +1,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -16,9 +18,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::fan_control::get_snapshot;
-use crate::listing::{scan_drives, DriveInfo};
+use crate::listing::{scan_drives, scan_drives_fast, DriveInfo};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::get_uptime_string;
+
+const WM_APP_WIDGET_DRIVES: u32 = WM_APP + 41;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WidgetKind {
@@ -99,6 +103,7 @@ struct WidgetState {
     b_danger: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     drives: Vec<DriveInfo>,
+    drives_refresh_in_flight: Arc<AtomicBool>,
     drive_hits: Vec<DriveHit>,
     dragging: bool,
     moved: bool,
@@ -144,6 +149,10 @@ pub fn sync_desktop_widgets(dw: &DesktopWidgets, settings: &AppSettings) {
             }
             let show = kind.is_enabled(settings);
             if show {
+                if kind == WidgetKind::Drives && st.drives.is_empty() {
+                    st.drives = scan_drives_fast();
+                    spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
+                }
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -174,6 +183,30 @@ unsafe fn virtual_desktop_bounds() -> (i32, i32, i32, i32) {
     } else {
         (0, 0, GetSystemMetrics(SM_CXSCREEN).max(800), GetSystemMetrics(SM_CYSCREEN).max(600))
     }
+}
+
+fn spawn_widget_drives_refresh(hwnd: HWND, in_flight: &Arc<AtomicBool>) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let flag = Arc::clone(in_flight);
+    let raw_hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let fresh = Box::new(scan_drives());
+        let ptr = Box::into_raw(fresh);
+        let h = HWND(raw_hwnd as *mut c_void);
+        unsafe {
+            if !IsWindow(h).as_bool()
+                || PostMessageW(h, WM_APP_WIDGET_DRIVES, WPARAM(0), LPARAM(ptr as isize)).is_err()
+            {
+                let _ = Box::from_raw(ptr);
+            }
+        }
+        flag.store(false, Ordering::Release);
+    });
 }
 
 fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) -> Result<HWND> {
@@ -230,7 +263,12 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
     let x = sx.clamp(vx + 8, (vx + vw - pw - 8).max(vx + 8));
     let y = sy.clamp(vy + 8, (vy + vh - ph - 58).max(vy + 8));
 
-    let drives = if kind == WidgetKind::Drives { scan_drives() } else { Vec::new() };
+    let drives = if kind == WidgetKind::Drives && kind.is_enabled(settings) {
+        scan_drives_fast()
+    } else {
+        Vec::new()
+    };
+    let drives_refresh_in_flight = Arc::new(AtomicBool::new(false));
 
     let state = Box::new(WidgetState {
         hwnd: HWND::default(),
@@ -257,6 +295,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         b_danger: None,
         settings: settings.clone(),
         drives,
+        drives_refresh_in_flight: Arc::clone(&drives_refresh_in_flight),
         drive_hits: Vec::new(),
         dragging: false,
         moved: false,
@@ -268,7 +307,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
     });
     let ptr = Box::into_raw(state);
 
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             cls,
@@ -281,13 +320,30 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
             None,
             None,
             instance,
-            Some(ptr as *const c_void),
-        )?
+            None,
+        )
+    } {
+        Ok(h) => {
+            unsafe {
+                (*ptr).hwnd = h;
+                SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+            }
+            h
+        }
+        Err(e) => {
+            unsafe {
+                let _ = Box::from_raw(ptr);
+            }
+            return Err(e);
+        }
     };
     apply_widget_backdrop(hwnd, settings);
     unsafe {
         let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
         if kind.is_enabled(settings) {
+            if kind == WidgetKind::Drives {
+                spawn_widget_drives_refresh(hwnd, &drives_refresh_in_flight);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, pw, ph, SWP_NOACTIVATE);
         }
@@ -552,20 +608,15 @@ impl WidgetState {
             }
         }
 
-        let _ = unsafe { target.EndDraw(None, None) };
+        if unsafe { target.EndDraw(None, None) }.is_err() {
+            self.target = None;
+            self.loaded_theme = None;
+        }
         Ok(())
     }
 }
 
 unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as *mut WidgetState;
-        (*ptr).hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -583,10 +634,55 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi > 0 {
+                st.dpi = new_dpi as f32;
+            }
+            let new_scale = (st.dpi / 96.0).max(1.0);
+            let (lw, lh) = st.kind.logical_size();
+            let pw = ((lw as f32) * new_scale).round().max(1.0) as i32;
+            let ph = ((lh as f32) * new_scale).round().max(1.0) as i32;
+            st.width = pw as u32;
+            st.height = ph as u32;
+            if let Some(ref target) = st.target {
+                target.SetDpi(st.dpi, st.dpi);
+                let _ = target.Resize(&D2D_SIZE_U {
+                    width: st.width,
+                    height: st.height,
+                });
+            }
+            if lparam.0 != 0 {
+                let rc = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    rc.left,
+                    rc.top,
+                    pw,
+                    ph,
+                    SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            st.dragging = false;
+            LRESULT(0)
+        }
+        WM_APP_WIDGET_DRIVES => {
+            if lparam.0 != 0 {
+                let boxed = Box::from_raw(lparam.0 as *mut Vec<DriveInfo>);
+                st.drives = *boxed;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if IsWindowVisible(hwnd).as_bool() {
                 if st.kind == WidgetKind::Drives {
-                    st.drives = scan_drives();
+                    spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -635,11 +731,15 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     crate::window::save_desktop_widget_pos(st.main_hwnd, st.kind, rc.left, rc.top);
                 }
             } else if st.kind == WidgetKind::Drives {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                for dh in &st.drive_hits {
-                    if y >= dh.t && y <= dh.b {
-                        crate::window::navigate_from_taskbar(st.main_hwnd, dh.path.clone());
-                        break;
+                let w = st.width as f32 / scale;
+                if x >= 0.0 && x <= w {
+                    for dh in &st.drive_hits {
+                        if y >= dh.t && y <= dh.b {
+                            crate::window::navigate_from_taskbar(st.main_hwnd, dh.path.clone());
+                            break;
+                        }
                     }
                 }
             }
