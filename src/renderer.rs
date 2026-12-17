@@ -12,8 +12,8 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::icons::*;
 use crate::listing::{
-    classify_entry, format_date, format_size, is_this_pc_path, DirListing, DriveInfo, FavoriteItem,
-    SortColumn, THIS_PC_SENTINEL,
+    classify_entry, extract_drive_letter, format_date, format_size, is_drive_known_hdd,
+    is_this_pc_path, DirListing, DriveInfo, FavoriteItem, SortColumn, THIS_PC_SENTINEL,
 };
 use crate::settings::{
     format_hotkey_label, AppSettings, BackdropMode, TaskbarStyle, ThemeId, ThemePalette, ViewMode,
@@ -181,6 +181,7 @@ pub struct PaneRenderData<'a> {
     pub active_pane: bool,
     pub view_mode: ViewMode,
     pub loading: bool,
+    pub loading_ticks: u32,
 }
 
 pub struct InspectorData<'a> {
@@ -502,26 +503,64 @@ impl Renderer {
         bmp
     }
 
+    fn get_stock_folder_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.shell_ext_cache.get("__dir__") {
+            return cached.clone();
+        }
+        let bmp = load_stock_folder_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        self.shell_ext_cache.insert("__dir__".to_string(), bmp.clone());
+        bmp
+    }
+
+    fn get_stock_drive_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.shell_ext_cache.get("__drive__") {
+            return cached.clone();
+        }
+        let bmp = load_stock_fixed_drive_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        self.shell_ext_cache.insert("__drive__".to_string(), bmp.clone());
+        bmp
+    }
+
+    fn get_stock_generic_file_bitmap(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+    ) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.shell_ext_cache.get("__file__") {
+            return cached.clone();
+        }
+        let bmp = load_stock_generic_file_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        self.shell_ext_cache.insert("__file__".to_string(), bmp.clone());
+        bmp
+    }
+
     fn get_ext_shell_bitmap(
         &mut self,
         target: &ID2D1HwndRenderTarget,
         ext_low: &str,
         is_dir: bool,
+        notify_hwnd: HWND,
     ) -> Option<ID2D1Bitmap> {
-        let key = if is_dir {
-            "__dir__".to_string()
-        } else {
-            format!("ext:{}", ext_low)
-        };
+        if is_dir {
+            return self.get_stock_folder_bitmap(target);
+        }
+        if ext_low.is_empty() {
+            return self.get_stock_generic_file_bitmap(target);
+        }
+        let key = format!("ext:{}", ext_low);
         if let Some(cached) = self.shell_ext_cache.get(&key) {
             return cached.clone();
         }
-        if self.shell_ext_cache.len() >= 192 {
-            self.shell_ext_cache.clear();
+        if let Some(raw_arc) = query_or_enqueue_ext_shell_icon(ext_low, notify_hwnd) {
+            let bmp = raw_premul_to_d2d(target, &raw_arc);
+            if self.shell_ext_cache.len() >= 192 {
+                self.shell_ext_cache.clear();
+            }
+            self.shell_ext_cache.insert(key, bmp.clone());
+            if bmp.is_some() {
+                return bmp;
+            }
         }
-        let bmp = load_shell_icon_by_ext(ext_low, is_dir).and_then(|raw| raw_premul_to_d2d(target, &raw));
-        self.shell_ext_cache.insert(key, bmp.clone());
-        bmp
+        self.get_stock_generic_file_bitmap(target)
     }
 
     fn get_async_path_bitmap(
@@ -545,7 +584,7 @@ impl Renderer {
         Some(bmp)
     }
 
-    /// Draws either a real Windows 11 shell icon (`SHGetFileInfoW`) or a clean vector fallback.
+    /// Draws a Windows 11 shell icon without EVER calling blocking `SHGetFileInfoW` on the UI thread!
     #[allow(clippy::too_many_arguments)]
     fn draw_entry_shell_icon(
         &mut self,
@@ -568,16 +607,27 @@ impl Renderer {
         };
 
         let bmp_opt = if let Some(p) = full_path {
+            let ps = p.as_os_str().to_string_lossy();
+            let is_drive_root = ps.len() <= 3 && ps.as_bytes().get(1) == Some(&b':');
             if is_this_pc_path(p) {
                 self.get_this_pc_bitmap(target)
-            } else if is_dir || needs_per_file_shell_icon(&ext_low) {
+            } else if is_drive_root {
+                self.get_stock_drive_bitmap(target)
+            } else if is_dir {
+                if is_special_shell_folder_path(p) {
+                    self.get_async_path_bitmap(target, p, false, notify_hwnd)
+                        .or_else(|| self.get_stock_folder_bitmap(target))
+                } else {
+                    self.get_stock_folder_bitmap(target)
+                }
+            } else if needs_per_file_shell_icon(&ext_low) {
                 self.get_async_path_bitmap(target, p, false, notify_hwnd)
-                    .or_else(|| self.get_ext_shell_bitmap(target, &ext_low, is_dir))
+                    .or_else(|| self.get_ext_shell_bitmap(target, &ext_low, false, notify_hwnd))
             } else {
-                self.get_ext_shell_bitmap(target, &ext_low, false)
+                self.get_ext_shell_bitmap(target, &ext_low, false, notify_hwnd)
             }
         } else {
-            self.get_ext_shell_bitmap(target, &ext_low, is_dir)
+            self.get_ext_shell_bitmap(target, &ext_low, is_dir, notify_hwnd)
         };
 
         let dst = D2D_RECT_F {
@@ -1004,6 +1054,9 @@ impl Renderer {
                 acc_path.push(comp);
                 let seg = comp.as_os_str().to_string_lossy();
                 if seg != "\\" && !seg.is_empty() {
+                    if visible_segs.is_empty() && seg.len() == 2 && seg.as_bytes()[1] == b':' {
+                        acc_path.push("\\");
+                    }
                     let display = if visible_segs.is_empty() {
                         // Friendly Win11 drive breadcrumb e.g. `Локальный диск (C:)`
                         frame
@@ -2212,7 +2265,7 @@ impl Renderer {
             return;
         }
 
-        // Smooth Windows 11 indeterminate progress bar & wake-up card while a sleeping HDD spins up!
+        // Smooth Windows 11 indeterminate progress bar while an async folder load (>30ms) is in flight!
         if pane.loading {
             let phase = ((loading_anim_tick % 24) as f32) / 24.0;
             let bar_w = (pw * 0.28).clamp(64.0, 220.0);
@@ -2233,62 +2286,85 @@ impl Renderer {
             }
 
             if pane.visible_indices.is_empty() {
-                let card_w = 460.0_f32.min((pw - 32.0).max(200.0));
-                let card_h = 148.0;
-                let cx = bounds.left + (pw - card_w) * 0.5;
-                let cy = (list_top + (bounds.bottom - list_top - card_h) * 0.38).max(list_top + 16.0);
-                let cr = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_surface);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_border, 1.0, None);
-                }
-                let p_disp = pane.listing.current_path.to_string_lossy();
-                self.draw_entry_shell_icon(
-                    target,
-                    Some(&pane.listing.current_path),
-                    &p_disp,
-                    true,
-                    cx + 18.0,
-                    cy + 20.0,
-                    40.0,
-                    1.0,
-                    notify_hwnd,
-                );
-                let title = format!("Пробуждение и чтение «{}»…", p_disp);
-                self.draw_str(
-                    target,
-                    &title,
-                    &f_bold,
-                    D2D_RECT_F { left: cx + 70.0, top: cy + 16.0, right: cr.right - 16.0, bottom: cy + 38.0 },
-                    &b_text,
-                );
-                self.draw_str(
-                    target,
-                    "Если жёсткий диск (HDD) находился в спящем режиме, раскрутка шпинделя займёт несколько секунд. Окно и панель задач не зависают — можно вернуться назад.",
-                    &f_preview,
-                    D2D_RECT_F { left: cx + 70.0, top: cy + 40.0, right: cr.right - 16.0, bottom: cy + 98.0 },
-                    &b_muted,
-                );
+                // Only render the detailed card once loading exceeds ~250ms (`loading_ticks >= 3`),
+                // and distinguish mechanical HDD standby wake-up from normal SSD / network folder reads!
+                if pane.loading_ticks >= 3 {
+                    let is_hdd_target = extract_drive_letter(&pane.listing.current_path)
+                        .map(|ch| {
+                            is_drive_known_hdd(ch)
+                                || drives.iter().any(|d| {
+                                    d.label.starts_with(ch)
+                                        && (d.is_sleeping || d.hw_info.contains("HDD"))
+                                })
+                        })
+                        .unwrap_or(false);
 
-                let back_r = D2D_RECT_F { left: cx + 70.0, top: cy + 104.0, right: cx + 216.0, bottom: cy + 132.0 };
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
+                    let card_w = 460.0_f32.min((pw - 32.0).max(200.0));
+                    let card_h = 148.0;
+                    let cx = bounds.left + (pw - card_w) * 0.5;
+                    let cy = (list_top + (bounds.bottom - list_top - card_h) * 0.38).max(list_top + 16.0);
+                    let cr = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_surface);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_border, 1.0, None);
+                    }
+                    let p_disp = pane.listing.current_path.to_string_lossy();
+                    self.draw_entry_shell_icon(
+                        target,
+                        Some(&pane.listing.current_path),
+                        &p_disp,
+                        true,
+                        cx + 18.0,
+                        cy + 20.0,
+                        40.0,
+                        1.0,
+                        notify_hwnd,
+                    );
+                    let title = if is_hdd_target {
+                        format!("Пробуждение жёсткого диска «{}»…", p_disp)
+                    } else {
+                        format!("Чтение каталога «{}»…", p_disp)
+                    };
+                    let desc = if is_hdd_target {
+                        "Жёсткий диск (HDD) выходит из спящего режима — раскрутка шпинделя займёт несколько секунд. Окно и панель задач не зависают — можно вернуться назад."
+                    } else {
+                        "Загрузка списка файлов выполняется в фоновом потоке. Окно и панель задач не блокируются — при необходимости можно сразу вернуться назад."
+                    };
+                    self.draw_str(
+                        target,
+                        &title,
+                        &f_bold,
+                        D2D_RECT_F { left: cx + 70.0, top: cy + 16.0, right: cr.right - 16.0, bottom: cy + 38.0 },
+                        &b_text,
+                    );
+                    self.draw_str(
+                        target,
+                        desc,
+                        &f_preview,
+                        D2D_RECT_F { left: cx + 70.0, top: cy + 40.0, right: cr.right - 16.0, bottom: cy + 98.0 },
+                        &b_muted,
+                    );
+
+                    let back_r = D2D_RECT_F { left: cx + 70.0, top: cy + 104.0, right: cx + 216.0, bottom: cy + 132.0 };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
+                    }
+                    self.draw_str(target, "← Вернуться назад", &f_center, back_r, &b_text);
+                    let cancel_act = if can_back {
+                        ClickAction::NavBack
+                    } else {
+                        ClickAction::NavPath(PathBuf::from(THIS_PC_SENTINEL))
+                    };
+                    hits.push(HitRegion {
+                        left: back_r.left,
+                        top: back_r.top,
+                        right: back_r.right,
+                        bottom: back_r.bottom,
+                        is_titlebar_control: false,
+                        action: cancel_act,
+                    });
                 }
-                self.draw_str(target, "← Вернуться назад", &f_center, back_r, &b_text);
-                let cancel_act = if can_back {
-                    ClickAction::NavBack
-                } else {
-                    ClickAction::NavPath(PathBuf::from(THIS_PC_SENTINEL))
-                };
-                hits.push(HitRegion {
-                    left: back_r.left,
-                    top: back_r.top,
-                    right: back_r.right,
-                    bottom: back_r.bottom,
-                    is_titlebar_control: false,
-                    action: cancel_act,
-                });
                 return;
             }
         }

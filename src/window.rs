@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -33,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
 use crate::icons::{clear_async_media_cache, WM_APP_THUMB_READY};
 use crate::listing::{
-    default_favorites, format_date, format_size, is_this_pc_path, load_quick_preview,
-    refresh_single_drive_awake, scan_drives, scan_drives_fast, DirListing, DriveInfo, FavoriteItem,
-    SortColumn, THIS_PC_SENTINEL,
+    default_favorites, extract_drive_letter, format_date, format_size, is_drive_known_sleeping,
+    is_this_pc_path, load_quick_preview, scan_drives, scan_drives_fast, scan_local_drives,
+    DirListing, DriveInfo, FavoriteItem, SortColumn, THIS_PC_SENTINEL,
 };
 use crate::ops::*;
 use crate::punto::{
@@ -105,7 +106,13 @@ struct AsyncDirLoaded {
     pane_idx: usize,
     req_id: u64,
     listing: DirListing,
-    woke_drive: Option<DriveInfo>,
+    woke_sleeping_drive: bool,
+}
+
+enum DirLoadHandoff {
+    Waiting,
+    SyncTimedOut,
+    Ready(DirListing),
 }
 
 struct PaneState {
@@ -116,6 +123,7 @@ struct PaneState {
     forward_stack: Vec<PathBuf>,
     in_benchmark: bool,
     loading: bool,
+    loading_ticks: u32,
     needs_initial_load: bool,
     load_req_id: u64,
     preserve_sel_on_load: Option<(Option<usize>, f32)>,
@@ -137,6 +145,7 @@ impl PaneState {
             forward_stack: Vec::new(),
             in_benchmark: false,
             loading: false,
+            loading_ticks: 0,
             needs_initial_load: false,
             load_req_id: 0,
             preserve_sel_on_load: None,
@@ -161,6 +170,7 @@ impl PaneState {
             forward_stack: Vec::new(),
             in_benchmark: false,
             loading: false,
+            loading_ticks: 0,
             needs_initial_load: !is_tpc,
             load_req_id: 0,
             preserve_sel_on_load: None,
@@ -479,8 +489,8 @@ const WM_APP_DRIVES_READY: u32 = WM_APP + 13;
 const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
 // WM_APP + 15 and WM_APP + 16 are reserved for WM_APP_TRIGGER_SHOT / WM_APP_TRIGGER_FULL_SHOT in punto.rs
 pub const WM_APP_SCROLL_SHOT_DONE: u32 = WM_APP + 18;
-const WM_APP_DIR_LOADED: u32 = WM_APP + 20;
-const WM_APP_PREVIEW_READY: u32 = WM_APP + 21;
+const WM_APP_DIR_LOADED: u32 = WM_APP + 25;
+const WM_APP_PREVIEW_READY: u32 = WM_APP + 26;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -930,8 +940,48 @@ impl AppState {
         }
     }
 
-    /// Non-blocking directory loader: wakes up sleeping mechanical HDDs on an isolated background thread
-    /// while keeping the Explorer window, tabs, Back button, and Taskbar 100% responsive at 60 FPS!
+    fn finish_pane_load(&mut self, tab_idx: usize, p_idx: usize, listing: DirListing) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let is_active = tab_idx == self.active_tab && p_idx == self.active_pane_idx();
+        let q = if is_active {
+            self.search_query.clone()
+        } else {
+            String::new()
+        };
+        let sh = self.settings.show_hidden;
+        let loaded_path = listing.current_path.clone();
+        {
+            let pane = &mut self.tabs[tab_idx].panes[p_idx];
+            pane.loading = false;
+            pane.loading_ticks = 0;
+            pane.listing = listing;
+            pane.apply_filter(&q, sh);
+            if let Some((prev_sel, prev_scroll)) = pane.preserve_sel_on_load.take() {
+                if !pane.visible_indices.is_empty() {
+                    let restored = prev_sel
+                        .map(|s| s.min(pane.visible_indices.len() - 1))
+                        .unwrap_or(0);
+                    pane.select_single(restored);
+                    pane.scroll_y = prev_scroll;
+                }
+            }
+        }
+        if tab_idx == self.active_tab {
+            self.clamp_scroll_for_pane(p_idx);
+        }
+        if is_active {
+            self.refresh_inspector();
+            self.start_dir_watcher(loaded_path);
+        }
+    }
+
+    /// Hybrid instant + non-blocking directory loader:
+    /// - On NVMe/SATA SSDs (`C:`) and awake drives, `FindFirstFileExW` finishes in ~0.2–2 ms within the
+    ///   30 ms fast-path window, populating the pane immediately on frame 1 with ZERO loading flash!
+    /// - On sleeping mechanical HDDs (4–8 s spin-up) or slow network shares (>30 ms), it seamlessly hands
+    ///   off to `WM_APP_DIR_LOADED`, keeping the Explorer UI and Taskbar 100% responsive at 60 FPS!
     fn request_pane_load(
         &mut self,
         tab_idx: usize,
@@ -969,6 +1019,7 @@ impl AppState {
             pane.needs_initial_load = false;
             pane.saved_path = path.clone();
             pane.load_req_id = pane.load_req_id.wrapping_add(1);
+            pane.loading_ticks = 0;
             if is_this_pc_path(&path) {
                 pane.loading = false;
                 pane.preserve_sel_on_load = None;
@@ -980,14 +1031,7 @@ impl AppState {
                     pane.preserve_sel_on_load = Some((pane.selected_vis, pane.scroll_y));
                 } else {
                     pane.preserve_sel_on_load = None;
-                    pane.listing = DirListing::new_empty(path.clone());
-                    pane.visible_indices.clear();
-                    pane.selected_vis = None;
-                    pane.selected_set.clear();
-                    pane.hover_vis = None;
-                    pane.scroll_y = 0.0;
                 }
-                pane.loading = true;
                 pane.load_req_id
             }
         };
@@ -1000,30 +1044,45 @@ impl AppState {
             return;
         }
 
-        if is_active_target && !is_reload {
-            // Cancel previous directory watcher immediately; new watcher starts once load completes
-            self.watch_gen.fetch_add(1, Ordering::SeqCst);
-            self.refresh_inspector();
-        }
+        let is_unc = path.as_os_str().to_string_lossy().starts_with(r"\\");
+        let known_sleeping = extract_drive_letter(&path).is_some_and(is_drive_known_sleeping);
+        let skip_sync_wait = is_unc || known_sleeping;
 
-        if !self.main_hwnd.0.is_null() {
-            unsafe {
-                let _ = SetTimer(self.main_hwnd, TIMER_LOADING_ANIM, 85, None);
-            }
-        }
+        let handoff = Arc::new((
+            Mutex::new(if skip_sync_wait {
+                DirLoadHandoff::SyncTimedOut
+            } else {
+                DirLoadHandoff::Waiting
+            }),
+            Condvar::new(),
+        ));
 
+        let handoff_bg = Arc::clone(&handoff);
         let hwnd_raw = self.main_hwnd.0 as isize;
+        let path_bg = path.clone();
         std::thread::spawn(move || {
-            let mut listing = DirListing::load_dir(&path);
+            let mut listing = DirListing::load_dir(&path_bg);
             listing.sort_by(sc, sa);
-            let woke_drive = refresh_single_drive_awake(&path);
+
+            let (lock, cvar) = &*handoff_bg;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if matches!(*guard, DirLoadHandoff::Waiting) {
+                *guard = DirLoadHandoff::Ready(listing);
+                cvar.notify_one();
+                return;
+            }
+            drop(guard);
+
             if hwnd_raw != 0 {
                 let boxed = Box::into_raw(Box::new(AsyncDirLoaded {
                     tab_id,
                     pane_idx: p_idx,
                     req_id,
                     listing,
-                    woke_drive,
+                    woke_sleeping_drive: known_sleeping,
                 }));
                 let h = HWND(hwnd_raw as *mut c_void);
                 unsafe {
@@ -1036,6 +1095,55 @@ impl AppState {
                 }
             }
         });
+
+        if !skip_sync_wait {
+            let (lock, cvar) = &*handoff;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if matches!(*guard, DirLoadHandoff::Waiting) {
+                let (g2, _) = match cvar.wait_timeout(guard, Duration::from_millis(30)) {
+                    Ok(res) => res,
+                    Err(p) => p.into_inner(),
+                };
+                guard = g2;
+            }
+            if let DirLoadHandoff::Ready(listing) =
+                std::mem::replace(&mut *guard, DirLoadHandoff::SyncTimedOut)
+            {
+                drop(guard);
+                self.finish_pane_load(tab_idx, p_idx, listing);
+                return;
+            }
+            *guard = DirLoadHandoff::SyncTimedOut;
+        }
+
+        // Took >30ms (or known sleeping HDD / UNC share): enter smooth non-blocking async state!
+        {
+            let pane = &mut self.tabs[tab_idx].panes[p_idx];
+            if !is_reload {
+                pane.listing = DirListing::new_empty(path);
+                pane.visible_indices.clear();
+                pane.selected_vis = None;
+                pane.selected_set.clear();
+                pane.hover_vis = None;
+                pane.scroll_y = 0.0;
+            }
+            pane.loading = true;
+            pane.loading_ticks = 0;
+        }
+
+        if is_active_target && !is_reload {
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.refresh_inspector();
+        }
+
+        if !self.main_hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, TIMER_LOADING_ANIM, 85, None);
+            }
+        }
     }
 
     fn reload_current(&mut self) {
@@ -1579,6 +1687,10 @@ pub fn run(
 ) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
     }
 
     let mut settings = AppSettings::load();
@@ -1819,17 +1931,35 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
         return;
     }
     std::thread::spawn(move || {
-        let drives = scan_drives();
-        DRIVES_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
-        let boxed = Box::into_raw(Box::new(drives));
+        // Phase 1: Deliver local drives (`C:`, `D:`, `E:`) immediately (<5ms) without waiting on SMB!
+        let (local_drives, has_remote) = scan_local_drives();
         let h = HWND(raw as *mut c_void);
+        let boxed_local = Box::into_raw(Box::new(local_drives));
         unsafe {
             if !IsWindow(h).as_bool()
-                || PostMessageW(h, WM_APP_DRIVES_READY, WPARAM(0), LPARAM(boxed as isize)).is_err()
+                || PostMessageW(h, WM_APP_DRIVES_READY, WPARAM(0), LPARAM(boxed_local as isize))
+                    .is_err()
             {
-                let _ = Box::from_raw(boxed);
+                let _ = Box::from_raw(boxed_local);
+                DRIVES_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                return;
             }
         }
+
+        // Phase 2: Only if mapped SMB network shares exist, probe them with 1.5s timeout cap
+        if has_remote {
+            let full_drives = scan_drives();
+            let boxed_full = Box::into_raw(Box::new(full_drives));
+            unsafe {
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_DRIVES_READY, WPARAM(0), LPARAM(boxed_full as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(boxed_full);
+                }
+            }
+        }
+        DRIVES_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
     });
 }
 
@@ -2281,6 +2411,13 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == TIMER_LOADING_ANIM {
                 if state.any_pane_loading() {
                     state.loading_anim_tick = state.loading_anim_tick.wrapping_add(1);
+                    for tab in &mut state.tabs {
+                        for pane in &mut tab.panes {
+                            if pane.loading {
+                                pane.loading_ticks = pane.loading_ticks.saturating_add(1);
+                            }
+                        }
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 } else {
                     let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
@@ -2374,53 +2511,14 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_DIR_LOADED => {
             if lparam.0 != 0 {
                 let payload = *Box::from_raw(lparam.0 as *mut AsyncDirLoaded);
-                if let Some(woke) = payload.woke_drive {
-                    if let Some(existing) = state
-                        .drives
-                        .iter_mut()
-                        .find(|d| d.label.eq_ignore_ascii_case(&woke.label))
-                    {
-                        *existing = woke;
-                    } else {
-                        state.drives.push(woke);
-                    }
-                }
                 if let Some(tab_pos) = state.tabs.iter().position(|t| t.id == payload.tab_id) {
                     let p_idx = payload.pane_idx.min(1);
                     if state.tabs[tab_pos].panes[p_idx].load_req_id == payload.req_id {
-                        let is_active =
-                            tab_pos == state.active_tab && p_idx == state.active_pane_idx();
-                        let q = if is_active {
-                            state.search_query.clone()
-                        } else {
-                            String::new()
-                        };
-                        let sh = state.settings.show_hidden;
-                        let loaded_path = payload.listing.current_path.clone();
-                        {
-                            let pane = &mut state.tabs[tab_pos].panes[p_idx];
-                            pane.loading = false;
-                            pane.listing = payload.listing;
-                            pane.apply_filter(&q, sh);
-                            if let Some((prev_sel, prev_scroll)) = pane.preserve_sel_on_load.take()
-                            {
-                                if !pane.visible_indices.is_empty() {
-                                    let restored = prev_sel
-                                        .map(|s| s.min(pane.visible_indices.len() - 1))
-                                        .unwrap_or(0);
-                                    pane.select_single(restored);
-                                    pane.scroll_y = prev_scroll;
-                                }
-                            }
-                        }
-                        if tab_pos == state.active_tab {
-                            state.clamp_scroll_for_pane(p_idx);
-                        }
-                        if is_active {
-                            state.refresh_inspector();
-                            state.start_dir_watcher(loaded_path);
-                        }
+                        state.finish_pane_load(tab_pos, p_idx, payload.listing);
                     }
+                }
+                if payload.woke_sleeping_drive {
+                    spawn_async_drives_refresh(hwnd);
                 }
                 if !state.any_pane_loading() {
                     let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
@@ -2698,6 +2796,7 @@ unsafe extern "system" fn wnd_proc(
                 active_pane: !dual || active_tab.active_pane == 0,
                 view_mode: p0_vm,
                 loading: p0.loading,
+                loading_ticks: p0.loading_ticks,
             };
             let secondary_data = if dual {
                 Some(PaneRenderData {
@@ -2710,6 +2809,7 @@ unsafe extern "system" fn wnd_proc(
                     active_pane: active_tab.active_pane == 1,
                     view_mode: p1_vm,
                     loading: p1.loading,
+                    loading_ticks: p1.loading_ticks,
                 })
             } else {
                 None

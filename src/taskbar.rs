@@ -450,7 +450,7 @@ pub struct TaskbarState {
     dynamic_icon_bitmap_cache: HashMap<u64, ID2D1Bitmap>,
     pid_bitmap_cache: HashMap<u32, ID2D1Bitmap>,
     pid_initial_hicon: HashMap<u32, isize>,
-    pinned_icon_cache: HashMap<String, ID2D1Bitmap>,
+    pinned_icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
     tray_icon_cache: HashMap<isize, ID2D1Bitmap>,
     overlay_icon_cache: HashMap<u64, ID2D1Bitmap>,
     tray_badge_gen_cache: HashMap<(isize, u64), bool>,
@@ -2200,18 +2200,34 @@ impl TaskbarState {
         for p in &unrunning_pinned {
             if !self.pinned_icon_cache.contains_key(p) {
                 let path = std::path::Path::new(p);
+                let is_unc = p.starts_with(r"\\");
+                let on_sleeping = crate::listing::extract_drive_letter(path)
+                    .is_some_and(crate::listing::is_drive_known_sleeping);
+                if is_unc || on_sleeping {
+                    // Do not cache permanently if sleeping, but do not touch disk during WM_PAINT!
+                    if is_unc {
+                        self.pinned_icon_cache.insert(p.clone(), None);
+                    }
+                    continue;
+                }
                 let mut hicon = extract_hires_exe_hicon(path, 64);
-                if hicon == 0 {
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                if hicon == 0 && is_lnk {
                     hicon = resolve_shortcut_hicon(path);
                 }
-                if hicon != 0 {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap_sized(&target, hicon, 64) } {
-                        self.pinned_icon_cache.insert(p.clone(), bmp);
-                    }
+                let bmp_opt = if hicon != 0 {
+                    let b = unsafe { hicon_to_d2d_bitmap_sized(&target, hicon, 64) };
                     unsafe {
                         let _ = DestroyIcon(HICON(hicon as *mut c_void));
                     }
-                }
+                    b
+                } else {
+                    None
+                };
+                self.pinned_icon_cache.insert(p.clone(), bmp_opt);
             }
         }
 
@@ -2324,7 +2340,7 @@ impl TaskbarState {
                 }
                 let ix = (if self.settings.taskbar_compact { slot_x + (item_w - icon_px) * 0.5 } else { slot_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5).round();
-                if let Some(bmp) = self.pinned_icon_cache.get(p) {
+                if let Some(Some(bmp)) = self.pinned_icon_cache.get(p) {
                     target.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
@@ -2601,7 +2617,7 @@ impl TaskbarState {
                 target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
                 let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
                 let iy = ((h - icon_px) * 0.5 - 3.0).round();
-                if let Some(bmp) = self.pinned_icon_cache.get(&p) {
+                if let Some(Some(bmp)) = self.pinned_icon_cache.get(&p) {
                     target.DrawBitmap(
                         bmp,
                         Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),

@@ -24,7 +24,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetStockIconInfo, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHSTOCKICONINFO, SIID_DRIVEFIXED,
+    SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
+    SIID_DOCNOASSOC, SIID_DRIVEFIXED, SIID_DRIVENET, SIID_FOLDER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, GetIconInfo, IsWindow, PostMessageW, DI_NORMAL, HICON, ICONINFO,
@@ -852,39 +853,13 @@ pub fn load_shell_icon_by_ext(ext_lower: &str, is_dir: bool) -> Option<RawPremul
     }
 }
 
-/// Loads the native Windows 11 "This PC" (`Этот компьютер`) shell icon (`CLSID_MyComputer`).
-pub fn load_this_pc_shell_icon() -> Option<RawPremulBitmap> {
-    let clsid: Vec<u16> = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut shfi = SHFILEINFOW::default();
-    unsafe {
-        let res = SHGetFileInfoW(
-            PCWSTR(clsid.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        );
-        if res == 0 || shfi.hIcon.is_invalid() {
-            return None;
-        }
-        let bmp = hicon_to_raw_premul(shfi.hIcon.0 as isize, 48);
-        let _ = DestroyIcon(shfi.hIcon);
-        bmp
-    }
-}
-
-fn load_stock_fixed_drive_icon() -> Option<RawPremulBitmap> {
+fn load_stock_icon_by_id(id: SHSTOCKICONID) -> Option<RawPremulBitmap> {
     let mut sii = SHSTOCKICONINFO {
         cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
         ..Default::default()
     };
     unsafe {
-        if SHGetStockIconInfo(SIID_DRIVEFIXED, SHGSI_ICON, &mut sii).is_err()
-            || sii.hIcon.is_invalid()
-        {
+        if SHGetStockIconInfo(id, SHGSI_ICON, &mut sii).is_err() || sii.hIcon.is_invalid() {
             return None;
         }
         let bmp = hicon_to_raw_premul(sii.hIcon.0 as isize, 48);
@@ -893,31 +868,76 @@ fn load_stock_fixed_drive_icon() -> Option<RawPremulBitmap> {
     }
 }
 
+/// Loads the native Windows 11 "This PC" (`Этот компьютер`) icon directly from `imageres.dll`
+/// via `SHGetStockIconInfo(SIID_DESKTOPPC)` — zero COM namespace enumeration, safe on UI thread!
+pub fn load_this_pc_shell_icon() -> Option<RawPremulBitmap> {
+    load_stock_icon_by_id(SIID_DESKTOPPC)
+}
+
+pub fn load_stock_folder_icon() -> Option<RawPremulBitmap> {
+    load_stock_icon_by_id(SIID_FOLDER)
+}
+
+pub fn load_stock_fixed_drive_icon() -> Option<RawPremulBitmap> {
+    load_stock_icon_by_id(SIID_DRIVEFIXED)
+}
+
+pub fn load_stock_generic_file_icon() -> Option<RawPremulBitmap> {
+    load_stock_icon_by_id(SIID_DOCNOASSOC)
+}
+
+/// Returns `true` ONLY for special pinned user profile folders (`Desktop`, `Documents`, `Downloads`,
+/// `Pictures`, `Music`, `Videos`) that have distinct Windows 11 colorful `desktop.ini` icons.
+/// Regular folders (`C:\Windows`, `Program Files`, project dirs) use `SIID_FOLDER` directly with zero disk/COM overhead!
+pub fn is_special_shell_folder_path(path: &Path) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    if s.len() <= 3 && s.as_bytes().get(1) == Some(&b':') {
+        return true;
+    }
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        fname.to_ascii_lowercase().as_str(),
+        "desktop" | "documents" | "downloads" | "pictures" | "music" | "videos"
+    )
+}
+
 fn load_real_path_shell_icon(path: &Path) -> Option<RawPremulBitmap> {
     let s = path.to_string_lossy();
     if s.starts_with(r"\\") {
-        // Avoid blocking on UNC network paths
-        return None;
+        return load_stock_icon_by_id(SIID_DRIVENET);
     }
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let letter = (bytes[0] as char).to_ascii_uppercase();
         let is_drive_root = s.len() <= 3;
-        // Never touch a sleeping HDD (e.g. probing `autorun.inf` or `desktop.ini`) just to render an icon!
-        if crate::listing::is_volume_sleeping(letter) {
-            return if is_drive_root {
-                load_stock_fixed_drive_icon()
-            } else {
-                None
-            };
+        if is_drive_root {
+            // Instant stock Windows 11 3D drive icon from imageres.dll — zero disk or shell lock!
+            return load_stock_fixed_drive_icon();
         }
-        if is_drive_root && letter != 'C' {
-            // Stock Windows 11 3D drive icon from imageres.dll — instant, zero disk touch!
-            if let Some(stock) = load_stock_fixed_drive_icon() {
-                return Some(stock);
+        if crate::listing::is_drive_known_sleeping(letter) {
+            return None;
+        }
+    }
+
+    // Fast PE resource icon extraction for `.exe` and `.ico` via `PrivateExtractIconsW`
+    // (bypasses `shell32.dll` `g_csIconCache` and third-party COM icon overlay extensions completely!)
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(ext.to_ascii_lowercase().as_str(), "exe" | "ico" | "scr") {
+            let hi = crate::sys_controls::extract_hires_exe_hicon(path, 48);
+            if hi != 0 {
+                let bmp = unsafe { hicon_to_raw_premul(hi, 48) };
+                unsafe {
+                    let _ = DestroyIcon(HICON(hi as *mut c_void));
+                }
+                if bmp.is_some() {
+                    return bmp;
+                }
             }
         }
     }
+
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     let mut shfi = SHFILEINFOW::default();
     unsafe {
@@ -949,6 +969,14 @@ pub fn needs_per_file_shell_icon(ext_lower: &str) -> bool {
 }
 
 fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPremulBitmap> {
+    if path.as_os_str().to_string_lossy().starts_with(r"\\") {
+        return None;
+    }
+    if let Some(ch) = crate::listing::extract_drive_letter(path) {
+        if crate::listing::is_drive_known_sleeping(ch) {
+            return None;
+        }
+    }
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() == 0 || meta.len() > 45 * 1024 * 1024 {
         return None;
@@ -1015,15 +1043,14 @@ fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPremulBitmap> {
     }
 }
 
-#[derive(Clone, Copy)]
 enum MediaJobKind {
-    RealShellIcon,
-    ImageThumb,
+    RealShellIcon(PathBuf),
+    ExtShellIcon(String),
+    ImageThumb(PathBuf),
 }
 
 struct MediaJob {
     key: String,
-    path: PathBuf,
     kind: MediaJobKind,
     notify_hwnd: isize,
 }
@@ -1035,73 +1062,112 @@ struct AsyncMediaStore {
     queue: VecDeque<MediaJob>,
 }
 
-static MEDIA_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock::new();
+/// Dedicated single-STA thread for `SHGetFileInfoW` so multiple threads NEVER contend on
+/// `shell32.dll`'s global icon cache (`g_csIconCache`) or COM Shell Icon Overlay handlers!
+static SHELL_ICON_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock::new();
+/// Separate 2-thread WIC image thumbnail decoder pool (pure WIC decoding, zero `shell32.dll` calls).
+static WIC_THUMB_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock::new();
 
-fn media_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
-    MEDIA_WORKER.get_or_init(|| {
-        let pair = Arc::new((Mutex::new(AsyncMediaStore::default()), Condvar::new()));
-        // 3 worker threads ensure one slow/waking volume never stalls icon or thumbnail loading on fast SSDs!
-        for _ in 0..3 {
-            let pair_bg = Arc::clone(&pair);
-            std::thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
-                let (lock, cvar) = &*pair_bg;
-                loop {
-                    let job = {
-                        let mut guard = match lock.lock() {
+fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
+    let pair = Arc::new((Mutex::new(AsyncMediaStore::default()), Condvar::new()));
+    for _ in 0..threads {
+        let pair_bg = Arc::clone(&pair);
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let (lock, cvar) = &*pair_bg;
+            loop {
+                let job = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while guard.queue.is_empty() {
+                        guard = match cvar.wait(guard) {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        while guard.queue.is_empty() {
-                            guard = match cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                        }
-                        // Pop from back (LIFO) so items currently scrolled into the user's viewport decode first!
-                        guard.queue.pop_back()
-                    };
-
-                    let Some(job) = job else {
-                        continue;
-                    };
-
-                    let decoded = match job.kind {
-                        MediaJobKind::ImageThumb => decode_wic_thumbnail(&job.path, 168).map(Arc::new),
-                        MediaJobKind::RealShellIcon => load_real_path_shell_icon(&job.path).map(Arc::new),
-                    };
-
-                    let should_notify = decoded.is_some();
-                    {
-                        let mut guard = match lock.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        guard.in_flight.remove(&job.key);
-                        if guard.ready.len() >= 640 {
-                            guard.ready.clear();
-                        }
-                        guard.ready.insert(job.key, decoded);
                     }
+                    guard.queue.pop_back()
+                };
 
-                    if should_notify && job.notify_hwnd != 0 {
-                        let h = HWND(job.notify_hwnd as *mut c_void);
-                        unsafe {
-                            if IsWindow(h).as_bool() {
-                                let _ = PostMessageW(h, WM_APP_THUMB_READY, WPARAM(0), LPARAM(0));
-                            }
+                let Some(job) = job else {
+                    continue;
+                };
+
+                let decoded = match &job.kind {
+                    MediaJobKind::ImageThumb(p) => decode_wic_thumbnail(p, 168).map(Arc::new),
+                    MediaJobKind::RealShellIcon(p) => load_real_path_shell_icon(p).map(Arc::new),
+                    MediaJobKind::ExtShellIcon(ext) => {
+                        load_shell_icon_by_ext(ext, false).map(Arc::new)
+                    }
+                };
+
+                let should_notify = decoded.is_some();
+                {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.in_flight.remove(&job.key);
+                    if guard.ready.len() >= 640 {
+                        guard.ready.clear();
+                    }
+                    guard.ready.insert(job.key, decoded);
+                }
+
+                if should_notify && job.notify_hwnd != 0 {
+                    let h = HWND(job.notify_hwnd as *mut c_void);
+                    unsafe {
+                        if IsWindow(h).as_bool() {
+                            let _ = PostMessageW(h, WM_APP_THUMB_READY, WPARAM(0), LPARAM(0));
                         }
                     }
                 }
-            });
-        }
-        pair
-    })
+            }
+        });
+    }
+    pair
 }
 
-/// Non-blocking lookup/enqueue for a real-path Windows 11 shell icon (drives, known folders, `.exe`/`.lnk`)
+fn shell_icon_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
+    SHELL_ICON_WORKER.get_or_init(|| spawn_media_pool(1))
+}
+
+fn wic_thumb_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
+    WIC_THUMB_WORKER.get_or_init(|| spawn_media_pool(2))
+}
+
+/// Non-blocking extension icon lookup/enqueue off the UI thread so `WM_PAINT` NEVER calls `SHGetFileInfoW`!
+pub fn query_or_enqueue_ext_shell_icon(
+    ext_low: &str,
+    notify_hwnd: HWND,
+) -> Option<Arc<RawPremulBitmap>> {
+    let key = format!("ext:{}", ext_low);
+    let (lock, cvar) = &**shell_icon_worker();
+    let mut guard = lock.lock().ok()?;
+    if let Some(cached) = guard.ready.get(&key) {
+        return cached.clone();
+    }
+    if !guard.in_flight.contains(&key) {
+        if guard.queue.len() >= 192 {
+            if let Some(dropped) = guard.queue.pop_front() {
+                guard.in_flight.remove(&dropped.key);
+            }
+        }
+        guard.in_flight.insert(key.clone());
+        guard.queue.push_back(MediaJob {
+            key,
+            kind: MediaJobKind::ExtShellIcon(ext_low.to_string()),
+            notify_hwnd: notify_hwnd.0 as isize,
+        });
+        cvar.notify_one();
+    }
+    None
+}
+
+/// Non-blocking lookup/enqueue for a real-path Windows 11 shell icon (known profile folders, `.exe`/`.lnk`)
 /// or a live WIC image thumbnail (`want_image_thumb == true`).
 pub fn query_or_enqueue_async_media(
     path: &Path,
@@ -1110,7 +1176,12 @@ pub fn query_or_enqueue_async_media(
 ) -> Option<Arc<RawPremulBitmap>> {
     let prefix = if want_image_thumb { "thumb:" } else { "icon:" };
     let key = format!("{}{}", prefix, path.to_string_lossy().to_lowercase());
-    let (lock, cvar) = &**media_worker();
+    let pool = if want_image_thumb {
+        wic_thumb_worker()
+    } else {
+        shell_icon_worker()
+    };
+    let (lock, cvar) = &**pool;
     let mut guard = lock.lock().ok()?;
     if let Some(cached) = guard.ready.get(&key) {
         return cached.clone();
@@ -1124,11 +1195,10 @@ pub fn query_or_enqueue_async_media(
         guard.in_flight.insert(key.clone());
         guard.queue.push_back(MediaJob {
             key,
-            path: path.to_path_buf(),
             kind: if want_image_thumb {
-                MediaJobKind::ImageThumb
+                MediaJobKind::ImageThumb(path.to_path_buf())
             } else {
-                MediaJobKind::RealShellIcon
+                MediaJobKind::RealShellIcon(path.to_path_buf())
             },
             notify_hwnd: notify_hwnd.0 as isize,
         });
@@ -1139,8 +1209,11 @@ pub fn query_or_enqueue_async_media(
 
 /// Clears negative/cached media entries on manual F5 refresh so newly modified images re-decode cleanly.
 pub fn clear_async_media_cache() {
-    if let Some(pair) = MEDIA_WORKER.get() {
-        if let Ok(mut g) = pair.0.lock() {
+    for pool in [SHELL_ICON_WORKER.get(), WIC_THUMB_WORKER.get()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(mut g) = pool.0.lock() {
             g.ready.clear();
         }
     }
