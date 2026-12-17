@@ -21,19 +21,20 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_MENU, VK_N, VK_NEXT,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SNAPSHOT,
-    VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL,
+    VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_MENU,
+    VK_N, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT,
+    VK_SNAPSHOT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
+use crate::icons::{clear_async_media_cache, WM_APP_THUMB_READY};
 use crate::listing::{
-    default_favorites, format_date, format_size, load_quick_preview, scan_drives,
-    scan_drives_fast, DirListing, DriveInfo, FavoriteItem, SortColumn,
+    default_favorites, format_date, format_size, is_this_pc_path, load_quick_preview, scan_drives,
+    scan_drives_fast, DirListing, DriveInfo, FavoriteItem, SortColumn, THIS_PC_SENTINEL,
 };
 use crate::ops::*;
 use crate::punto::{
@@ -64,6 +65,7 @@ use crate::widgets::{
 };
 
 struct CachedInspector {
+    full_path: PathBuf,
     name: String,
     kind_label: String,
     is_dir: bool,
@@ -192,7 +194,16 @@ struct TabState {
 
 impl TabState {
     fn new(primary_path: PathBuf, show_hidden: bool) -> Self {
-        let secondary_path = std::env::current_dir().unwrap_or_else(|_| primary_path.clone());
+        let secondary_path = if is_this_pc_path(&primary_path) {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("C:\\"))
+        } else {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| primary_path.clone())
+        };
         Self {
             panes: [
                 PaneState::new(primary_path, show_hidden),
@@ -206,6 +217,9 @@ impl TabState {
         let p = &self.panes[0];
         if p.in_benchmark {
             return "50k Bench".to_string();
+        }
+        if is_this_pc_path(&p.listing.current_path) {
+            return "Этот компьютер".to_string();
         }
         p.listing
             .current_path
@@ -261,6 +275,9 @@ struct AppState {
     update_label: String,
     pending_release: Option<ReleaseInfo>,
     desktop_restore_retries: u8,
+    sidebar_collapsed: bool,
+    dual_split: f32,
+    dragging_dual_split: bool,
     width: u32,
     height: u32,
     dpi: f32,
@@ -504,29 +521,35 @@ impl AppState {
     }
 
     fn viewport_height(&self) -> f32 {
-        let card_vertical_pad = 16.0;
         let extra = if self.settings.view_mode == ViewMode::DualPane {
-            26.0 + COL_HEADER_H + 4.0 + card_vertical_pad
+            28.0 + COL_HEADER_H + 6.0
         } else if self.settings.view_mode == ViewMode::List {
-            COL_HEADER_H + 4.0 + card_vertical_pad
+            COL_HEADER_H + 6.0
         } else {
-            10.0 + card_vertical_pad
+            16.0
         };
         (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
     }
 
-    fn grid_cols(&self) -> usize {
+    fn content_x_bounds(&self) -> (f32, f32) {
         let w = self.logical_width();
-        let left = if w >= 640.0 { SIDEBAR_W } else { 8.0 };
-        let show_insp = self.settings.show_inspector && w >= 860.0 && self.inspector_cache.is_some();
-        let right = if show_insp {
-            w - INSPECTOR_W - 8.0
+        let show_sidebar = !self.sidebar_collapsed && w >= 620.0;
+        let left = if show_sidebar { SIDEBAR_W } else { 0.0 };
+        let min_for_insp = if self.settings.view_mode == ViewMode::DualPane {
+            1060.0
         } else {
-            w - 8.0
+            820.0
         };
+        let show_insp = self.settings.show_inspector && w >= min_for_insp && self.inspector_cache.is_some();
+        let right = if show_insp { w - INSPECTOR_W } else { w };
+        (left, right.max(left + 80.0))
+    }
+
+    fn grid_cols(&self) -> usize {
+        let (left, right) = self.content_x_bounds();
         let pw = (right - left).max(80.0);
         let (card_w, _) = grid_card_dims(self.settings.icon_scale);
-        (((pw - 24.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
+        (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
     }
 
     fn max_scroll_for_pane(&self, pane_idx: usize) -> f32 {
@@ -612,6 +635,7 @@ impl AppState {
         };
 
         self.inspector_cache = Some(CachedInspector {
+            full_path,
             name,
             kind_label,
             is_dir: entry.is_dir,
@@ -626,6 +650,10 @@ impl AppState {
             return;
         }
         let gen = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if is_this_pc_path(&dir) {
+            spawn_async_drives_refresh(self.main_hwnd);
+            return;
+        }
         let gen_arc = self.watch_gen.clone();
         let hwnd_raw = self.main_hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -719,10 +747,18 @@ impl AppState {
             self.navigate_active(saved, false);
             return;
         }
-        if let Some(parent) = self.pane().listing.current_path.parent() {
-            let pbuf = parent.to_path_buf();
-            self.navigate_active(pbuf, true);
+        let cur = &self.pane().listing.current_path;
+        if is_this_pc_path(cur) {
+            return;
         }
+        if let Some(parent) = cur.parent() {
+            if !parent.as_os_str().is_empty() && parent != cur {
+                let pbuf = parent.to_path_buf();
+                self.navigate_active(pbuf, true);
+                return;
+            }
+        }
+        self.navigate_active(PathBuf::from(THIS_PC_SENTINEL), true);
     }
 
     fn open_context_menu(&mut self, lx: f32, ly: f32, target: Option<(PathBuf, bool)>) {
@@ -816,11 +852,17 @@ impl AppState {
                 }
             }
             ContextAction::OpenTerminal => {
-                let dir = match cm_target {
-                    Some((ref p, true)) => p.as_path(),
-                    _ => cur_dir.as_path(),
-                };
-                open_terminal_at(dir);
+                if is_this_pc_path(&cur_dir) && cm_target.is_none() {
+                    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+                        open_terminal_at(&home);
+                    }
+                } else {
+                    let dir = match cm_target {
+                        Some((ref p, true)) => p.as_path(),
+                        _ => cur_dir.as_path(),
+                    };
+                    open_terminal_at(dir);
+                }
             }
             ContextAction::Copy => {
                 let paths = self.selected_paths();
@@ -857,7 +899,9 @@ impl AppState {
                 }
             }
             ContextAction::Paste => {
-                if let Ok(n) = clipboard_paste_files(hwnd, &cur_dir) {
+                if is_this_pc_path(&cur_dir) {
+                    self.show_toast(hwnd, "Сначала откройте диск или папку для вставки");
+                } else if let Ok(n) = clipboard_paste_files(hwnd, &cur_dir) {
                     if n > 0 {
                         self.reload_current();
                         self.show_toast(hwnd, format!("Вставлено объектов: {}", n));
@@ -941,23 +985,32 @@ impl AppState {
                 }
             }
             ContextAction::NewFolder => {
-                self.prompt = Some(PromptState {
-                    kind: PromptKind::NewFolder,
-                    title: "Создать новую папку",
-                    input: "Новая папка".to_string(),
-                });
+                if is_this_pc_path(&cur_dir) {
+                    self.show_toast(hwnd, "Откройте диск или папку, чтобы создать папку");
+                } else {
+                    self.prompt = Some(PromptState {
+                        kind: PromptKind::NewFolder,
+                        title: "Создать новую папку",
+                        input: "Новая папка".to_string(),
+                    });
+                }
             }
             ContextAction::NewTextFile => {
-                self.prompt = Some(PromptState {
-                    kind: PromptKind::NewTextFile,
-                    title: "Создать текстовый файл",
-                    input: "заметка.txt".to_string(),
-                });
+                if is_this_pc_path(&cur_dir) {
+                    self.show_toast(hwnd, "Откройте диск или папку, чтобы создать файл");
+                } else {
+                    self.prompt = Some(PromptState {
+                        kind: PromptKind::NewTextFile,
+                        title: "Создать текстовый файл",
+                        input: "заметка.txt".to_string(),
+                    });
+                }
             }
             ContextAction::Refresh => {
+                clear_async_media_cache();
                 spawn_async_drives_refresh(hwnd);
                 self.reload_current();
-                self.show_toast(hwnd, "Папка обновлена");
+                self.show_toast(hwnd, "Обновлено");
             }
             ContextAction::Trash => {
                 let paths = self.selected_paths();
@@ -1179,11 +1232,7 @@ pub fn run(
         RegisterClassExW(&wc);
     }
 
-    let start_dir = initial_dir.unwrap_or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:\\"))
-    });
+    let start_dir = initial_dir.unwrap_or_else(|| PathBuf::from(THIS_PC_SENTINEL));
 
     let mut state = Box::new(AppState {
         renderer: Renderer::new()?,
@@ -1216,6 +1265,9 @@ pub fn run(
         update_label: format!("Проверить обновления на GitHub (v{})", CURRENT_VERSION),
         pending_release: None,
         desktop_restore_retries: 0,
+        sidebar_collapsed: false,
+        dual_split: 0.50,
+        dragging_dual_split: false,
         width: 1180,
         height: 720,
         dpi: 96.0,
@@ -1922,6 +1974,10 @@ unsafe extern "system" fn wnd_proc(
             let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, 250, None);
             LRESULT(0)
         }
+        WM_APP_THUMB_READY => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_APP_TRIGGER_SHOT => {
             start_region_shot(hwnd);
             LRESULT(0)
@@ -2157,6 +2213,7 @@ unsafe extern "system" fn wnd_proc(
                 .enumerate()
                 .map(|(i, t)| TabViewInfo {
                     title: t.title(),
+                    path: t.panes[0].listing.current_path.clone(),
                     active: i == state.active_tab,
                 })
                 .collect();
@@ -2190,6 +2247,7 @@ unsafe extern "system" fn wnd_proc(
             };
 
             let insp_data = state.inspector_cache.as_ref().map(|c| InspectorData {
+                full_path: &c.full_path,
                 name: &c.name,
                 kind_label: &c.kind_label,
                 is_dir: c.is_dir,
@@ -2233,6 +2291,9 @@ unsafe extern "system" fn wnd_proc(
                 sort_asc: state.sort_asc,
                 update_btn_label: &state.update_label,
                 update_available: state.pending_release.is_some(),
+                notify_hwnd: hwnd,
+                sidebar_collapsed: state.sidebar_collapsed,
+                dual_split: state.dual_split,
             };
 
             let _ = state.renderer.render(
@@ -2259,14 +2320,9 @@ unsafe extern "system" fn wnd_proc(
                     let mut pt = POINT { x: sx, y: sy };
                     if ScreenToClient(hwnd, &mut pt).as_bool() {
                         let lx = pt.x as f32 / state.scale();
-                        let w = state.logical_width();
-                        let c_left = if w >= 640.0 { SIDEBAR_W } else { 8.0 };
-                        let show_insp = state.settings.show_inspector
-                            && w >= 860.0
-                            && state.inspector_cache.is_some();
-                        let c_right = if show_insp { w - INSPECTOR_W - 8.0 } else { w - 8.0 };
+                        let (c_left, c_right) = state.content_x_bounds();
                         if lx >= c_left && lx <= c_right {
-                            let mid = (c_left + c_right) * 0.5;
+                            let mid = c_left + (c_right - c_left) * state.dual_split;
                             target_pane = if lx >= mid { 1 } else { 0 };
                         }
                     }
@@ -2282,6 +2338,14 @@ unsafe extern "system" fn wnd_proc(
             let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let lx = phys_x / state.scale();
             let ly = phys_y / state.scale();
+
+            if state.dragging_dual_split {
+                let (c_left, c_right) = state.content_x_bounds();
+                let span = (c_right - c_left).max(160.0);
+                state.dual_split = ((lx - c_left) / span).clamp(0.24, 0.76);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
 
             let mut over_close = false;
             let mut hovered_entry: Option<(usize, usize)> = None;
@@ -2368,11 +2432,42 @@ unsafe extern "system" fn wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            if state.dragging_dual_split {
+                state.dragging_dual_split = false;
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if state.dragging_dual_split {
+                state.dragging_dual_split = false;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
             let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let lx = phys_x / state.scale();
             let ly = phys_y / state.scale();
+
+            if state.settings.view_mode == ViewMode::DualPane
+                && !state.settings_open
+                && state.context_menu.is_none()
+                && state.prompt.is_none()
+                && ly >= HEADER_TOTAL_H
+                && ly <= state.logical_height() - STATUS_H
+            {
+                let (c_left, c_right) = state.content_x_bounds();
+                let mid = c_left + (c_right - c_left) * state.dual_split;
+                if (lx - mid).abs() <= 5.0 {
+                    state.dragging_dual_split = true;
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+            }
 
             let mut clicked = None;
             for h in state.hits.iter().rev() {
@@ -2431,7 +2526,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     ClickAction::NewTab => {
-                        let p = state.pane().saved_path.clone();
+                        let p = PathBuf::from(THIS_PC_SENTINEL);
                         let sh = state.settings.show_hidden;
                         state.tabs.push(TabState::new(p.clone(), sh));
                         state.active_tab = state.tabs.len() - 1;
@@ -2462,7 +2557,38 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::NavBack => state.go_back(),
                     ClickAction::NavForward => state.go_forward(),
                     ClickAction::NavUp => state.go_up(),
+                    ClickAction::RefreshBtn => state.execute_context_action(hwnd, ContextAction::Refresh),
                     ClickAction::NavPath(p) => state.navigate_active(p, true),
+                    ClickAction::SelectThisPcPath { pane, path } => {
+                        let p_idx = pane.min(1);
+                        state.tab_mut().active_pane = p_idx;
+                        state.navigate_active(path, true);
+                    }
+                    ClickAction::ToggleSidebar => {
+                        state.sidebar_collapsed = !state.sidebar_collapsed;
+                        state.clamp_scroll();
+                    }
+                    ClickAction::CycleSort => {
+                        state.sort_col = match state.sort_col {
+                            SortColumn::Name => SortColumn::Date,
+                            SortColumn::Date => SortColumn::Size,
+                            SortColumn::Size => SortColumn::Name,
+                        };
+                        state.sort_asc = state.sort_col == SortColumn::Name;
+                        let sc = state.sort_col;
+                        let sa = state.sort_asc;
+                        let q = state.search_query.clone();
+                        let sh = state.settings.show_hidden;
+                        state.pane_mut().listing.sort_by(sc, sa);
+                        state.pane_mut().apply_filter(&q, sh);
+                        state.refresh_inspector();
+                        let lbl = match sc {
+                            SortColumn::Name => "Сортировка: По имени (А–Я)",
+                            SortColumn::Date => "Сортировка: Сначала новые",
+                            SortColumn::Size => "Сортировка: Сначала крупные",
+                        };
+                        state.show_toast(hwnd, lbl);
+                    }
                     ClickAction::FocusSearch => {
                         state.search_focused = true;
                     }
@@ -2980,7 +3106,7 @@ unsafe extern "system" fn wnd_proc(
                 state.clamp_scroll();
                 state.show_toast(hwnd, "Шрифт сброшен (110%)");
             } else if ctrl && vk == VK_T.0 {
-                let p = state.pane().saved_path.clone();
+                let p = PathBuf::from(THIS_PC_SENTINEL);
                 let sh = state.settings.show_hidden;
                 state.tabs.push(TabState::new(p.clone(), sh));
                 state.active_tab = state.tabs.len() - 1;

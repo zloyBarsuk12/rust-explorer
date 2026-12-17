@@ -1,5 +1,9 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use windows::core::Interface;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -7,9 +11,26 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, DrawIconEx, GetIconInfo, IsWindow, PostMessageW, DI_NORMAL, HICON, ICONINFO,
+    WM_APP,
+};
+
+pub const WM_APP_THUMB_READY: u32 = WM_APP + 19;
 
 /// Converts an `ITaskbarList3::SetOverlayIcon` `HICON` at its true native pixel resolution
 /// (typically 16×16, 20×20, 24×24, or 32×32) so small rendered numbers ("1", "3", "15", "99+")
@@ -459,25 +480,6 @@ pub fn draw_search_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush:
     }
 }
 
-pub fn draw_drive_icon(target: &ID2D1HwndRenderTarget, x: f32, y: f32, brush: &ID2D1SolidColorBrush) {
-    unsafe {
-        target.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x, top: y, right: x + 15.0, bottom: y + 10.0 },
-                radiusX: 2.0,
-                radiusY: 2.0,
-            },
-            brush,
-            1.3,
-            None,
-        );
-        target.FillEllipse(
-            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 4.0, y: y + 5.0 }, radiusX: 1.2, radiusY: 1.2 },
-            brush,
-        );
-    }
-}
-
 pub fn draw_view_list_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         for dy in [-4.0_f32, 0.0, 4.0] {
@@ -676,6 +678,416 @@ pub fn draw_headset_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush
     }
 }
 
+// ============================================================================
+// WINDOWS 11 NATIVE SHELL ICONS (`SHGetFileInfoW`) & ASYNC WIC THUMBNAILS
+// ============================================================================
+
+pub struct RawPremulBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub pbgra: Vec<u8>,
+}
+
+/// Renders an `HICON` into a `size × size` premultiplied BGRA byte buffer without needing a D2D target,
+/// so background worker threads can decode icons safely off the UI thread.
+pub unsafe fn hicon_to_raw_premul(hicon_val: isize, size: i32) -> Option<RawPremulBitmap> {
+    if hicon_val == 0 || size <= 0 {
+        return None;
+    }
+    let hicon = HICON(hicon_val as *mut c_void);
+
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = size;
+    bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
+    let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return None;
+    };
+    if hbmp.is_invalid() || bits_ptr.is_null() {
+        if !hbmp.is_invalid() {
+            let _ = DeleteObject(hbmp);
+        }
+        let _ = DeleteDC(hdc);
+        return None;
+    }
+
+    let old = SelectObject(hdc, hbmp);
+    let byte_len = (size * size * 4) as usize;
+    std::ptr::write_bytes(bits_ptr as *mut u8, 0, byte_len);
+
+    let drawn = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, None, DI_NORMAL);
+    SelectObject(hdc, old);
+
+    if drawn.is_err() {
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(hdc);
+        return None;
+    }
+
+    let mut pbgra = vec![0u8; byte_len];
+    std::ptr::copy_nonoverlapping(bits_ptr as *const u8, pbgra.as_mut_ptr(), byte_len);
+    let _ = DeleteObject(hbmp);
+    let _ = DeleteDC(hdc);
+
+    let has_alpha = pbgra.chunks_exact(4).any(|px| px[3] != 0);
+    for px in pbgra.chunks_exact_mut(4) {
+        if !has_alpha {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                px[3] = 255;
+            }
+        } else {
+            let a = px[3] as u16;
+            if a < 255 {
+                px[0] = ((px[0] as u16 * a) / 255) as u8;
+                px[1] = ((px[1] as u16 * a) / 255) as u8;
+                px[2] = ((px[2] as u16 * a) / 255) as u8;
+            }
+        }
+    }
+
+    Some(RawPremulBitmap {
+        width: size as u32,
+        height: size as u32,
+        pbgra,
+    })
+}
+
+pub fn raw_premul_to_d2d(
+    target: &ID2D1HwndRenderTarget,
+    raw: &RawPremulBitmap,
+) -> Option<ID2D1Bitmap> {
+    if raw.width == 0 || raw.height == 0 {
+        return None;
+    }
+    let expected = (raw.width as usize)
+        .saturating_mul(raw.height as usize)
+        .saturating_mul(4);
+    if raw.pbgra.len() < expected {
+        return None;
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        target.cast::<ID2D1RenderTarget>().ok().and_then(|rt| {
+            rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: raw.width,
+                    height: raw.height,
+                },
+                Some(raw.pbgra.as_ptr() as *const c_void),
+                raw.width * 4,
+                &props,
+            )
+            .ok()
+        })
+    }
+}
+
+/// Fast zero-disk-I/O Windows 11 shell icon lookup by file extension or generic directory attribute.
+pub fn load_shell_icon_by_ext(ext_lower: &str, is_dir: bool) -> Option<RawPremulBitmap> {
+    let dummy = if is_dir {
+        "folder".to_string()
+    } else if ext_lower.is_empty() {
+        "file".to_string()
+    } else {
+        format!("file.{}", ext_lower)
+    };
+    let wide: Vec<u16> = dummy.encode_utf16().chain(std::iter::once(0)).collect();
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let mut shfi = SHFILEINFOW::default();
+    unsafe {
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            attrs,
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if res == 0 || shfi.hIcon.is_invalid() {
+            return None;
+        }
+        let bmp = hicon_to_raw_premul(shfi.hIcon.0 as isize, 48);
+        let _ = DestroyIcon(shfi.hIcon);
+        bmp
+    }
+}
+
+/// Loads the native Windows 11 "This PC" (`Этот компьютер`) shell icon (`CLSID_MyComputer`).
+pub fn load_this_pc_shell_icon() -> Option<RawPremulBitmap> {
+    let clsid: Vec<u16> = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut shfi = SHFILEINFOW::default();
+    unsafe {
+        let res = SHGetFileInfoW(
+            PCWSTR(clsid.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if res == 0 || shfi.hIcon.is_invalid() {
+            return None;
+        }
+        let bmp = hicon_to_raw_premul(shfi.hIcon.0 as isize, 48);
+        let _ = DestroyIcon(shfi.hIcon);
+        bmp
+    }
+}
+
+fn load_real_path_shell_icon(path: &Path) -> Option<RawPremulBitmap> {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\") {
+        // Avoid blocking on UNC network paths
+        return None;
+    }
+    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut shfi = SHFILEINFOW::default();
+    unsafe {
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if res == 0 || shfi.hIcon.is_invalid() {
+            return None;
+        }
+        let bmp = hicon_to_raw_premul(shfi.hIcon.0 as isize, 48);
+        let _ = DestroyIcon(shfi.hIcon);
+        bmp
+    }
+}
+
+pub fn is_thumbnail_image_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico" | "tif" | "tiff"
+    )
+}
+
+pub fn needs_per_file_shell_icon(ext_lower: &str) -> bool {
+    matches!(ext_lower, "exe" | "lnk" | "ico" | "url" | "msi" | "scr")
+}
+
+fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPremulBitmap> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 45 * 1024 * 1024 {
+        return None;
+    }
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (tw, th) = if w <= max_side && h <= max_side {
+            (w, h)
+        } else if w >= h {
+            let nh = ((h as u64 * max_side as u64) / (w as u64)).max(1) as u32;
+            (max_side, nh)
+        } else {
+            let nw = ((w as u64 * max_side as u64) / (h as u64)).max(1) as u32;
+            (nw, max_side)
+        };
+
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+            .ok()?;
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+
+        let stride = tw * 4;
+        let mut pbgra = vec![0u8; (stride * th) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut pbgra).ok()?;
+
+        Some(RawPremulBitmap {
+            width: tw,
+            height: th,
+            pbgra,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaJobKind {
+    RealShellIcon,
+    ImageThumb,
+}
+
+struct MediaJob {
+    key: String,
+    path: PathBuf,
+    kind: MediaJobKind,
+    notify_hwnd: isize,
+}
+
+#[derive(Default)]
+struct AsyncMediaStore {
+    ready: HashMap<String, Option<Arc<RawPremulBitmap>>>,
+    in_flight: HashSet<String>,
+    queue: VecDeque<MediaJob>,
+}
+
+static MEDIA_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock::new();
+
+fn media_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
+    MEDIA_WORKER.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(AsyncMediaStore::default()), Condvar::new()));
+        let pair_bg = Arc::clone(&pair);
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let (lock, cvar) = &*pair_bg;
+            loop {
+                let job = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while guard.queue.is_empty() {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    // Pop from back (LIFO) so items currently scrolled into the user's viewport decode first!
+                    guard.queue.pop_back()
+                };
+
+                let Some(job) = job else {
+                    continue;
+                };
+
+                let decoded = match job.kind {
+                    MediaJobKind::ImageThumb => decode_wic_thumbnail(&job.path, 168).map(Arc::new),
+                    MediaJobKind::RealShellIcon => load_real_path_shell_icon(&job.path).map(Arc::new),
+                };
+
+                let should_notify = decoded.is_some();
+                {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.in_flight.remove(&job.key);
+                    if guard.ready.len() >= 640 {
+                        // Keep memory bounded while retaining recently added entries
+                        guard.ready.clear();
+                    }
+                    guard.ready.insert(job.key, decoded);
+                }
+
+                if should_notify && job.notify_hwnd != 0 {
+                    let h = HWND(job.notify_hwnd as *mut c_void);
+                    unsafe {
+                        if IsWindow(h).as_bool() {
+                            let _ = PostMessageW(h, WM_APP_THUMB_READY, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            }
+        });
+        pair
+    })
+}
+
+/// Non-blocking lookup/enqueue for a real-path Windows 11 shell icon (drives, known folders, `.exe`/`.lnk`)
+/// or a live WIC image thumbnail (`want_image_thumb == true`).
+pub fn query_or_enqueue_async_media(
+    path: &Path,
+    want_image_thumb: bool,
+    notify_hwnd: HWND,
+) -> Option<Arc<RawPremulBitmap>> {
+    let prefix = if want_image_thumb { "thumb:" } else { "icon:" };
+    let key = format!("{}{}", prefix, path.to_string_lossy().to_lowercase());
+    let (lock, cvar) = &**media_worker();
+    let mut guard = lock.lock().ok()?;
+    if let Some(cached) = guard.ready.get(&key) {
+        return cached.clone();
+    }
+    if !guard.in_flight.contains(&key) {
+        if guard.queue.len() >= 240 {
+            if let Some(dropped) = guard.queue.pop_front() {
+                guard.in_flight.remove(&dropped.key);
+            }
+        }
+        guard.in_flight.insert(key.clone());
+        guard.queue.push_back(MediaJob {
+            key,
+            path: path.to_path_buf(),
+            kind: if want_image_thumb {
+                MediaJobKind::ImageThumb
+            } else {
+                MediaJobKind::RealShellIcon
+            },
+            notify_hwnd: notify_hwnd.0 as isize,
+        });
+        cvar.notify_one();
+    }
+    None
+}
+
+/// Clears negative/cached media entries on manual F5 refresh so newly modified images re-decode cleanly.
+pub fn clear_async_media_cache() {
+    if let Some(pair) = MEDIA_WORKER.get() {
+        if let Ok(mut g) = pair.0.lock() {
+            g.ready.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +1167,18 @@ mod tests {
         let mut away_yellow = base;
         paint_circle(&mut away_yellow, 25, 25, 4, 0xF5, 0xC4, 0x28);
         assert!(!detect_bgra32_badge_vs_bases(&away_yellow, &[&base]));
+    }
+
+    #[test]
+    fn shell_icons_and_thumbnail_extensions_resolve_cleanly() {
+        assert!(is_thumbnail_image_ext("png"));
+        assert!(is_thumbnail_image_ext("jpg"));
+        assert!(!is_thumbnail_image_ext("pdf"));
+        assert!(needs_per_file_shell_icon("exe"));
+        assert!(!needs_per_file_shell_icon("txt"));
+
+        let folder_raw = load_shell_icon_by_ext("", true).expect("folder shell icon");
+        assert_eq!((folder_raw.width, folder_raw.height), (48, 48));
+        assert_eq!(folder_raw.pbgra.len(), 48 * 48 * 4);
     }
 }

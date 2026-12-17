@@ -351,7 +351,7 @@ impl Default for AppSettings {
             theme: ThemeId::CosmicGlass,
             backdrop: BackdropMode::Acrylic,
             view_mode: ViewMode::List,
-            show_inspector: true,
+            show_inspector: false,
             taskbar_style: TaskbarStyle::FullWidth,
             taskbar_compact: true,
             taskbar_enabled: true,

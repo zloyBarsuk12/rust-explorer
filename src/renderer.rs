@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -12,28 +12,33 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::icons::*;
 use crate::listing::{
-    classify_entry, format_date, format_size, DirListing, DriveInfo, FavoriteItem, SortColumn,
+    classify_entry, format_date, format_size, is_this_pc_path, DirListing, DriveInfo, FavoriteItem,
+    SortColumn, THIS_PC_SENTINEL,
 };
 use crate::settings::{
     format_hotkey_label, AppSettings, BackdropMode, TaskbarStyle, ThemeId, ThemePalette, ViewMode,
 };
 
-pub const TITLEBAR_H: f32 = 42.0;
-pub const NAVBAR_H: f32 = 46.0;
-pub const HEADER_TOTAL_H: f32 = TITLEBAR_H + NAVBAR_H;
+pub const TITLEBAR_H: f32 = 38.0;
+pub const ADDRBAR_H: f32 = 42.0;
+pub const CMDBAR_H: f32 = 38.0;
+pub const HEADER_TOTAL_H: f32 = TITLEBAR_H + ADDRBAR_H + CMDBAR_H;
 pub const COL_HEADER_H: f32 = 30.0;
-pub const STATUS_H: f32 = 28.0;
-pub const SIDEBAR_W: f32 = 232.0;
-pub const INSPECTOR_W: f32 = 248.0;
-pub const ROW_H: f32 = 33.0;
+pub const STATUS_H: f32 = 26.0;
+pub const SIDEBAR_W: f32 = 206.0;
+pub const INSPECTOR_W: f32 = 256.0;
+pub const ROW_H: f32 = 32.0;
+
 pub fn row_h_for_scale(font_scale: f32, icon_scale: f32) -> f32 {
-    let s = font_scale.max(icon_scale * 0.92).clamp(0.85, 1.55);
-    (ROW_H * s).round().max(30.0)
+    let s = font_scale.max(icon_scale * 0.90).clamp(0.85, 1.55);
+    (ROW_H * s).round().max(29.0)
 }
+
 pub fn grid_card_dims(icon_scale: f32) -> (f32, f32) {
     let s = icon_scale.clamp(0.85, 1.65);
-    ((124.0 * s).round(), (98.0 * s).round())
+    ((142.0 * s).round(), (122.0 * s).round())
 }
+
 pub const GRID_GAP: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,7 +99,11 @@ pub enum ClickAction {
     NavBack,
     NavForward,
     NavUp,
+    RefreshBtn,
     NavPath(PathBuf),
+    SelectThisPcPath { pane: usize, path: PathBuf },
+    ToggleSidebar,
+    CycleSort,
     FocusSearch,
     ClearSearch,
     SetViewMode(ViewMode),
@@ -152,6 +161,7 @@ impl HitRegion {
 
 pub struct TabViewInfo {
     pub title: String,
+    pub path: PathBuf,
     pub active: bool,
 }
 
@@ -166,6 +176,7 @@ pub struct PaneRenderData<'a> {
 }
 
 pub struct InspectorData<'a> {
+    pub full_path: &'a Path,
     pub name: &'a str,
     pub kind_label: &'a str,
     pub is_dir: bool,
@@ -190,17 +201,19 @@ pub struct RenderFrame<'a> {
     pub can_back: bool,
     pub can_forward: bool,
     pub settings_open: bool,
-    pub recording_hotkey: Option<u8>, // 1 = layout switch, 2 = punto convert
+    pub recording_hotkey: Option<u8>,
     pub hover_close_btn: bool,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
     pub update_btn_label: &'a str,
     pub update_available: bool,
+    pub notify_hwnd: HWND,
+    pub sidebar_collapsed: bool,
+    pub dual_split: f32,
 }
 
 pub struct Renderer {
     factory: ID2D1Factory,
-    #[allow(dead_code)]
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
@@ -213,6 +226,7 @@ pub struct Renderer {
     center_small_format: IDWriteTextFormat,
     right_format: IDWriteTextFormat,
     preview_format: IDWriteTextFormat,
+    section_format: IDWriteTextFormat,
     brush_text: Option<ID2D1SolidColorBrush>,
     brush_muted: Option<ID2D1SolidColorBrush>,
     brush_accent: Option<ID2D1SolidColorBrush>,
@@ -229,9 +243,10 @@ pub struct Renderer {
     brush_border: Option<ID2D1SolidColorBrush>,
     brush_border_strong: Option<ID2D1SolidColorBrush>,
     brush_on_accent: Option<ID2D1SolidColorBrush>,
-    brush_folder_dim: Option<ID2D1SolidColorBrush>,
     brush_danger: Option<ID2D1SolidColorBrush>,
     brush_success: Option<ID2D1SolidColorBrush>,
+    shell_ext_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    async_bmp_cache: HashMap<String, ID2D1Bitmap>,
     utf16_buf: Vec<u16>,
     size_buf: String,
     date_buf: String,
@@ -273,12 +288,13 @@ impl Renderer {
             factory,
             text_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             bold_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
-            small_format: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
-            tiny_upper_format: mk_fmt(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
+            small_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
+            tiny_upper_format: mk_fmt(10.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             center_format: mk_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
-            center_small_format: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
-            right_format: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
+            center_small_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
+            right_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             preview_format: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP)?,
+            section_format: mk_fmt(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             dwrite,
             target: None,
             loaded_theme: None,
@@ -299,9 +315,10 @@ impl Renderer {
             brush_border: None,
             brush_border_strong: None,
             brush_on_accent: None,
-            brush_folder_dim: None,
             brush_danger: None,
             brush_success: None,
+            shell_ext_cache: HashMap::with_capacity(64),
+            async_bmp_cache: HashMap::with_capacity(128),
             utf16_buf: Vec::with_capacity(256),
             size_buf: String::with_capacity(32),
             date_buf: String::with_capacity(32),
@@ -337,17 +354,26 @@ impl Renderer {
 
         self.text_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.bold_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.small_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.tiny_upper_format = mk_fmt(10.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.small_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.tiny_upper_format = mk_fmt(10.8 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.center_format = mk_fmt(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.center_small_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.right_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.center_small_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.right_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.preview_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP)?;
+        self.section_format = mk_fmt(14.2 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.loaded_font_scale = s;
         Ok(())
     }
 
-    fn ensure_target(&mut self, hwnd: HWND, width: u32, height: u32, dpi: f32, theme: ThemeId, font_scale: f32) -> Result<()> {
+    fn ensure_target(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        theme: ThemeId,
+        font_scale: f32,
+    ) -> Result<()> {
         if (self.loaded_font_scale - font_scale).abs() > 0.005 {
             self.rebuild_fonts(font_scale)?;
         }
@@ -365,11 +391,16 @@ impl Renderer {
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
-                pixelSize: D2D_SIZE_U { width: width.max(1), height: height.max(1) },
+                pixelSize: D2D_SIZE_U {
+                    width: width.max(1),
+                    height: height.max(1),
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
             self.loaded_theme = None;
+            self.shell_ext_cache.clear();
+            self.async_bmp_cache.clear();
         }
 
         if self.loaded_theme != Some(theme) {
@@ -388,16 +419,18 @@ impl Renderer {
             self.brush_bar = Some(mk(p.bar)?);
             self.brush_sidebar = Some(mk(p.sidebar)?);
             let mut surf = p.card;
-            surf.a = if theme.is_light() { 0.88 } else { 0.72 };
+            surf.a = if theme.is_light() { 0.90 } else { 0.78 };
             self.brush_surface = Some(mk(surf)?);
             let mut surf_alt = p.card;
-            surf_alt.a = if theme.is_light() { 0.96 } else { 0.86 };
+            surf_alt.a = if theme.is_light() { 0.97 } else { 0.89 };
             self.brush_surface_alt = Some(mk(surf_alt)?);
             self.brush_card = Some(mk(p.card)?);
             self.brush_pill = Some(mk(p.pill)?);
-            self.brush_border = Some(mk(p.border)?);
+            let mut hair = p.border;
+            hair.a = if theme.is_light() { 0.08 } else { 0.08 };
+            self.brush_border = Some(mk(hair)?);
             let mut b_strong = p.accent;
-            b_strong.a = if theme.is_light() { 0.36 } else { 0.42 };
+            b_strong.a = if theme.is_light() { 0.30 } else { 0.36 };
             self.brush_border_strong = Some(mk(b_strong)?);
             let accent_lum = 0.299 * p.accent.r + 0.587 * p.accent.g + 0.114 * p.accent.b;
             let on_acc = if accent_lum > 0.52 {
@@ -406,9 +439,6 @@ impl Renderer {
                 D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
             };
             self.brush_on_accent = Some(mk(on_acc)?);
-            let mut f_dim = p.muted;
-            f_dim.a = 0.62;
-            self.brush_folder_dim = Some(mk(f_dim)?);
             self.brush_danger = Some(mk(p.danger)?);
             self.brush_success = Some(mk(p.success)?);
             self.loaded_theme = Some(theme);
@@ -420,7 +450,10 @@ impl Renderer {
         if let Some(ref target) = self.target {
             unsafe {
                 target.SetDpi(dpi, dpi);
-                let _ = target.Resize(&D2D_SIZE_U { width: width.max(1), height: height.max(1) });
+                let _ = target.Resize(&D2D_SIZE_U {
+                    width: width.max(1),
+                    height: height.max(1),
+                });
             }
         }
     }
@@ -433,6 +466,9 @@ impl Renderer {
         rect: D2D_RECT_F,
         brush: &ID2D1SolidColorBrush,
     ) {
+        if rect.right <= rect.left + 2.0 {
+            return;
+        }
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -447,6 +483,121 @@ impl Renderer {
         }
     }
 
+    fn get_this_pc_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.shell_ext_cache.get("__this_pc__") {
+            return cached.clone();
+        }
+        let bmp = load_this_pc_shell_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        self.shell_ext_cache.insert("__this_pc__".to_string(), bmp.clone());
+        bmp
+    }
+
+    fn get_ext_shell_bitmap(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        ext_low: &str,
+        is_dir: bool,
+    ) -> Option<ID2D1Bitmap> {
+        let key = if is_dir {
+            "__dir__".to_string()
+        } else {
+            format!("ext:{}", ext_low)
+        };
+        if let Some(cached) = self.shell_ext_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.shell_ext_cache.len() >= 192 {
+            self.shell_ext_cache.clear();
+        }
+        let bmp = load_shell_icon_by_ext(ext_low, is_dir).and_then(|raw| raw_premul_to_d2d(target, &raw));
+        self.shell_ext_cache.insert(key, bmp.clone());
+        bmp
+    }
+
+    fn get_async_path_bitmap(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        path: &Path,
+        want_thumb: bool,
+        notify_hwnd: HWND,
+    ) -> Option<ID2D1Bitmap> {
+        let prefix = if want_thumb { "thumb:" } else { "icon:" };
+        let key = format!("{}{}", prefix, path.to_string_lossy().to_lowercase());
+        if let Some(existing) = self.async_bmp_cache.get(&key) {
+            return Some(existing.clone());
+        }
+        let raw_arc = query_or_enqueue_async_media(path, want_thumb, notify_hwnd)?;
+        let bmp = raw_premul_to_d2d(target, &raw_arc)?;
+        if self.async_bmp_cache.len() >= 384 {
+            self.async_bmp_cache.clear();
+        }
+        self.async_bmp_cache.insert(key, bmp.clone());
+        Some(bmp)
+    }
+
+    /// Draws either a real Windows 11 shell icon (`SHGetFileInfoW`) or a clean vector fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_entry_shell_icon(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        full_path: Option<&Path>,
+        name: &str,
+        is_dir: bool,
+        x: f32,
+        y: f32,
+        size: f32,
+        opacity: f32,
+        notify_hwnd: HWND,
+    ) {
+        let ext_low = if is_dir {
+            String::new()
+        } else {
+            name.rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+
+        let bmp_opt = if let Some(p) = full_path {
+            if is_this_pc_path(p) {
+                self.get_this_pc_bitmap(target)
+            } else if is_dir || needs_per_file_shell_icon(&ext_low) {
+                self.get_async_path_bitmap(target, p, false, notify_hwnd)
+                    .or_else(|| self.get_ext_shell_bitmap(target, &ext_low, is_dir))
+            } else {
+                self.get_ext_shell_bitmap(target, &ext_low, false)
+            }
+        } else {
+            self.get_ext_shell_bitmap(target, &ext_low, is_dir)
+        };
+
+        let dst = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + size,
+            bottom: y + size,
+        };
+        if let Some(bmp) = bmp_opt {
+            unsafe {
+                target.DrawBitmap(
+                    &bmp,
+                    Some(&dst),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        } else if is_dir {
+            let b_fb = self.brush_folder_back.as_ref().unwrap().clone();
+            let b_ff = self.brush_folder_front.as_ref().unwrap().clone();
+            draw_folder_icon(target, x, y + size * 0.10, size / 20.0, &b_fb, &b_ff);
+        } else {
+            let b_acc = self.brush_accent.as_ref().unwrap().clone();
+            let b_soft = self.brush_accent_soft.as_ref().unwrap().clone();
+            let b_mut = self.brush_muted.as_ref().unwrap().clone();
+            draw_file_icon(target, x + size * 0.10, y + size * 0.05, size / 19.0, &b_acc, &b_soft, &b_mut);
+        }
+    }
+
     pub fn render(
         &mut self,
         hwnd: HWND,
@@ -457,7 +608,14 @@ impl Renderer {
         hits: &mut Vec<HitRegion>,
     ) -> Result<()> {
         hits.clear();
-        self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme, frame.settings.font_scale)?;
+        self.ensure_target(
+            hwnd,
+            phys_w,
+            phys_h,
+            dpi,
+            frame.settings.theme,
+            frame.settings.font_scale,
+        )?;
         let target = self.target.as_ref().unwrap().clone();
 
         let scale = dpi / 96.0;
@@ -468,8 +626,6 @@ impl Renderer {
         let b_muted = self.brush_muted.as_ref().unwrap().clone();
         let b_accent = self.brush_accent.as_ref().unwrap().clone();
         let b_soft = self.brush_accent_soft.as_ref().unwrap().clone();
-        let b_ffront = self.brush_folder_front.as_ref().unwrap().clone();
-        let b_fback = self.brush_folder_back.as_ref().unwrap().clone();
         let b_bar = self.brush_bar.as_ref().unwrap().clone();
         let b_sidebar = self.brush_sidebar.as_ref().unwrap().clone();
         let b_surface = self.brush_surface.as_ref().unwrap().clone();
@@ -480,10 +636,10 @@ impl Renderer {
         let b_border_strong = self.brush_border_strong.as_ref().unwrap().clone();
         let b_on_accent = self.brush_on_accent.as_ref().unwrap().clone();
         let b_danger = self.brush_danger.as_ref().unwrap().clone();
+        let b_success = self.brush_success.as_ref().unwrap().clone();
 
         let f_bold = self.bold_format.clone();
         let f_small = self.small_format.clone();
-        let f_tiny = self.tiny_upper_format.clone();
         let f_center = self.center_format.clone();
         let f_csmall = self.center_small_format.clone();
         let f_right = self.right_format.clone();
@@ -494,434 +650,1002 @@ impl Renderer {
             clear_col.a = 0.10;
         }
 
+        let addr_bot = TITLEBAR_H + ADDRBAR_H;
+
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&clear_col));
 
-            // Layered Fluent Header: deeper translucent tab strip + elevated command bar strip
+            // Row 1: Translucent Win11 Tab Strip (`0..TITLEBAR_H`)
             target.FillRectangle(
                 &D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: TITLEBAR_H },
                 &b_bar,
             );
+            // Row 2 + Row 3: Elevated Win11 Address & Command Bar (`TITLEBAR_H..HEADER_TOTAL_H`)
             target.FillRectangle(
                 &D2D_RECT_F { left: 0.0, top: TITLEBAR_H, right: w, bottom: HEADER_TOTAL_H },
-                &b_sidebar,
+                &b_surface,
             );
-            target.DrawLine(D2D_POINT_2F { x: 0.0, y: TITLEBAR_H }, D2D_POINT_2F { x: w, y: TITLEBAR_H }, &b_border, 1.0, None);
-            target.DrawLine(D2D_POINT_2F { x: 0.0, y: HEADER_TOTAL_H }, D2D_POINT_2F { x: w, y: HEADER_TOTAL_H }, &b_border, 1.0, None);
+            target.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: TITLEBAR_H },
+                D2D_POINT_2F { x: w, y: TITLEBAR_H },
+                &b_border,
+                1.0,
+                None,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: addr_bot },
+                D2D_POINT_2F { x: w, y: addr_bot },
+                &b_border,
+                1.0,
+                None,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: HEADER_TOTAL_H },
+                D2D_POINT_2F { x: w, y: HEADER_TOTAL_H },
+                &b_border,
+                1.0,
+                None,
+            );
         }
 
-        // 1. INTEGRATED FLUENT TITLEBAR + CONNECTED TABS
-        let brand_r = D2D_RECT_F { left: 12.0, top: 9.0, right: 36.0, bottom: 33.0 };
+        // ====================================================================
+        // 1. ROW 1: WINDOWS 11 BROWSER-STYLE TAB STRIP + CAPTION CONTROLS
+        // ====================================================================
+        let sb_btn_r = D2D_RECT_F { left: 8.0, top: 6.0, right: 36.0, bottom: TITLEBAR_H - 4.0 };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: brand_r, radiusX: 7.5, radiusY: 7.5 }, &b_soft);
+            if frame.sidebar_collapsed {
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: sb_btn_r, radiusX: 6.0, radiusY: 6.0 },
+                    &b_pill,
+                );
+            }
+            let scx = (sb_btn_r.left + sb_btn_r.right) * 0.5;
+            let scy = (sb_btn_r.top + sb_btn_r.bottom) * 0.5;
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: scx - 6.5, top: scy - 5.0, right: scx + 6.5, bottom: scy + 5.0 },
+                    radiusX: 1.8,
+                    radiusY: 1.8,
+                },
+                if frame.sidebar_collapsed { &b_accent } else { &b_muted },
+                1.3,
+                None,
+            );
+            target.DrawLine(
+                D2D_POINT_2F { x: scx - 2.2, y: scy - 5.0 },
+                D2D_POINT_2F { x: scx - 2.2, y: scy + 5.0 },
+                if frame.sidebar_collapsed { &b_accent } else { &b_muted },
+                1.3,
+                None,
+            );
         }
-        draw_folder_icon(&target, 16.0, 14.5, 0.78, &b_soft, &b_accent);
+        hits.push(HitRegion {
+            left: sb_btn_r.left,
+            top: sb_btn_r.top,
+            right: sb_btn_r.right,
+            bottom: sb_btn_r.bottom,
+            is_titlebar_control: true,
+            action: ClickAction::ToggleSidebar,
+        });
 
-        let mut tx = 44.0;
-        let max_tabs_x = (w - 252.0).max(160.0);
+        let mut tx = 42.0;
+        let max_tabs_x = (w - 260.0).max(168.0);
         for (idx, t) in frame.tabs.iter().enumerate() {
-            let tab_w = (t.title.chars().count() as f32 * 7.2 + 62.0).clamp(116.0, 196.0);
+            let tab_w = (t.title.chars().count() as f32 * 7.2 + 64.0).clamp(124.0, 212.0);
             if tx + tab_w > max_tabs_x {
                 break;
             }
             if t.active {
-                let conn_r = D2D_RECT_F { left: tx, top: 6.0, right: tx + tab_w, bottom: TITLEBAR_H + 5.0 };
+                // Connected Windows 11 tab merging seamlessly into Row 2 (`b_surface`)
+                let conn_r = D2D_RECT_F { left: tx, top: 6.0, right: tx + tab_w, bottom: TITLEBAR_H + 6.0 };
                 let clip_r = D2D_RECT_F { left: tx - 2.0, top: 4.0, right: tx + tab_w + 2.0, bottom: TITLEBAR_H + 1.0 };
                 unsafe {
                     target.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: conn_r, radiusX: 9.5, radiusY: 9.5 }, &b_surface);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: conn_r, radiusX: 9.5, radiusY: 9.5 }, &b_border_strong, 1.1, None);
-                    target.PopAxisAlignedClip();
-                    // Top accent glow line on active tab
                     target.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: tx + 12.0, top: 6.0, right: tx + tab_w - 12.0, bottom: 8.0 },
-                            radiusX: 1.0,
-                            radiusY: 1.0,
-                        },
-                        &b_accent,
+                        &D2D1_ROUNDED_RECT { rect: conn_r, radiusX: 8.0, radiusY: 8.0 },
+                        &b_surface,
+                    );
+                    target.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: conn_r, radiusX: 8.0, radiusY: 8.0 },
+                        &b_border,
+                        1.0,
+                        None,
+                    );
+                    target.PopAxisAlignedClip();
+                }
+            } else if idx > 0 {
+                // Subtle vertical tab divider between inactive tabs
+                unsafe {
+                    target.DrawLine(
+                        D2D_POINT_2F { x: tx - 2.0, y: 12.0 },
+                        D2D_POINT_2F { x: tx - 2.0, y: TITLEBAR_H - 8.0 },
+                        &b_border,
+                        1.0,
+                        None,
                     );
                 }
-                draw_folder_icon(&target, tx + 11.0, 14.5, 0.72, &b_soft, &b_accent);
-            } else {
-                let rect = D2D_RECT_F { left: tx, top: 7.0, right: tx + tab_w, bottom: TITLEBAR_H - 5.0 };
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 8.5, radiusY: 8.5 }, &b_pill);
-                }
-                draw_folder_icon(&target, tx + 11.0, 14.5, 0.70, &b_fback, &b_ffront);
             }
+
+            let tab_is_dir = !is_this_pc_path(&t.path);
+            self.draw_entry_shell_icon(
+                &target,
+                Some(&t.path),
+                &t.title,
+                tab_is_dir,
+                tx + 11.0,
+                12.5,
+                16.0,
+                if t.active { 1.0 } else { 0.80 },
+                frame.notify_hwnd,
+            );
+
             self.draw_str(
                 &target,
                 &t.title,
                 if t.active { &f_bold } else { &f_small },
-                D2D_RECT_F { left: tx + 31.0, top: 6.0, right: tx + tab_w - 24.0, bottom: TITLEBAR_H - 4.0 },
+                D2D_RECT_F { left: tx + 33.0, top: 6.0, right: tx + tab_w - 26.0, bottom: TITLEBAR_H },
                 if t.active { &b_text } else { &b_muted },
             );
 
             if frame.tabs.len() > 1 {
-                let close_l = tx + tab_w - 24.0;
-                self.draw_str(&target, "✕", &f_csmall, D2D_RECT_F { left: close_l, top: 6.0, right: tx + tab_w - 4.0, bottom: TITLEBAR_H - 4.0 }, &b_muted);
-                hits.push(HitRegion { left: close_l, top: 6.0, right: tx + tab_w, bottom: TITLEBAR_H, is_titlebar_control: true, action: ClickAction::CloseTab(idx) });
-                hits.push(HitRegion { left: tx, top: 6.0, right: close_l, bottom: TITLEBAR_H, is_titlebar_control: true, action: ClickAction::SelectTab(idx) });
+                let close_l = tx + tab_w - 25.0;
+                self.draw_str(
+                    &target,
+                    "✕",
+                    &f_csmall,
+                    D2D_RECT_F { left: close_l, top: 6.0, right: tx + tab_w - 5.0, bottom: TITLEBAR_H },
+                    &b_muted,
+                );
+                hits.push(HitRegion {
+                    left: close_l,
+                    top: 6.0,
+                    right: tx + tab_w,
+                    bottom: TITLEBAR_H,
+                    is_titlebar_control: true,
+                    action: ClickAction::CloseTab(idx),
+                });
+                hits.push(HitRegion {
+                    left: tx,
+                    top: 6.0,
+                    right: close_l,
+                    bottom: TITLEBAR_H,
+                    is_titlebar_control: true,
+                    action: ClickAction::SelectTab(idx),
+                });
             } else {
-                hits.push(HitRegion { left: tx, top: 6.0, right: tx + tab_w, bottom: TITLEBAR_H, is_titlebar_control: true, action: ClickAction::SelectTab(idx) });
+                hits.push(HitRegion {
+                    left: tx,
+                    top: 6.0,
+                    right: tx + tab_w,
+                    bottom: TITLEBAR_H,
+                    is_titlebar_control: true,
+                    action: ClickAction::SelectTab(idx),
+                });
             }
-            tx += tab_w + 6.0;
+            tx += tab_w + 4.0;
         }
 
-        let plus_r = D2D_RECT_F { left: tx, top: 8.0, right: tx + 28.0, bottom: TITLEBAR_H - 6.0 };
+        let plus_r = D2D_RECT_F { left: tx + 2.0, top: 8.0, right: tx + 30.0, bottom: TITLEBAR_H - 4.0 };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: plus_r, radiusX: 8.0, radiusY: 8.0 }, &b_pill);
-            let cx = tx + 14.0;
+            let cx = (plus_r.left + plus_r.right) * 0.5;
             let cy = (plus_r.top + plus_r.bottom) * 0.5;
-            target.DrawLine(D2D_POINT_2F { x: cx - 4.2, y: cy }, D2D_POINT_2F { x: cx + 4.2, y: cy }, &b_muted, 1.5, None);
-            target.DrawLine(D2D_POINT_2F { x: cx, y: cy - 4.2 }, D2D_POINT_2F { x: cx, y: cy + 4.2 }, &b_muted, 1.5, None);
+            target.DrawLine(D2D_POINT_2F { x: cx - 4.2, y: cy }, D2D_POINT_2F { x: cx + 4.2, y: cy }, &b_muted, 1.4, None);
+            target.DrawLine(D2D_POINT_2F { x: cx, y: cy - 4.2 }, D2D_POINT_2F { x: cx, y: cy + 4.2 }, &b_muted, 1.4, None);
         }
-        hits.push(HitRegion { left: plus_r.left, top: plus_r.top, right: plus_r.right, bottom: plus_r.bottom, is_titlebar_control: true, action: ClickAction::NewTab });
+        hits.push(HitRegion {
+            left: plus_r.left,
+            top: plus_r.top,
+            right: plus_r.right,
+            bottom: plus_r.bottom,
+            is_titlebar_control: true,
+            action: ClickAction::NewTab,
+        });
 
-        let cap_btn_w = 38.0;
-        let close_rect = D2D_RECT_F { left: w - cap_btn_w - 4.0, top: 5.0, right: w - 4.0, bottom: TITLEBAR_H - 5.0 };
-        let max_rect = D2D_RECT_F { left: close_rect.left - cap_btn_w, top: 5.0, right: close_rect.left, bottom: TITLEBAR_H - 5.0 };
-        let min_rect = D2D_RECT_F { left: max_rect.left - cap_btn_w, top: 5.0, right: max_rect.left, bottom: TITLEBAR_H - 5.0 };
-        let set_rect = D2D_RECT_F { left: min_rect.left - 110.0, top: 6.0, right: min_rect.left - 8.0, bottom: TITLEBAR_H - 6.0 };
+        let cap_btn_w = 42.0;
+        let close_rect = D2D_RECT_F { left: w - cap_btn_w, top: 0.0, right: w, bottom: TITLEBAR_H };
+        let max_rect = D2D_RECT_F { left: close_rect.left - cap_btn_w, top: 0.0, right: close_rect.left, bottom: TITLEBAR_H };
+        let min_rect = D2D_RECT_F { left: max_rect.left - cap_btn_w, top: 0.0, right: max_rect.left, bottom: TITLEBAR_H };
+        let set_rect = D2D_RECT_F { left: min_rect.left - 106.0, top: 6.0, right: min_rect.left - 6.0, bottom: TITLEBAR_H - 6.0 };
 
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: set_rect, radiusX: 8.0, radiusY: 8.0 }, if frame.settings_open { &b_soft } else { &b_pill });
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: set_rect, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+            if frame.settings_open {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: set_rect, radiusX: 6.5, radiusY: 6.5 }, &b_soft);
+            }
             if frame.hover_close_btn {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close_rect, radiusX: 7.0, radiusY: 7.0 }, &b_danger);
+                target.FillRectangle(&close_rect, &b_danger);
             }
             let cy = TITLEBAR_H * 0.5;
             let mcx = (min_rect.left + min_rect.right) * 0.5;
-            target.DrawLine(D2D_POINT_2F { x: mcx - 5.0, y: cy }, D2D_POINT_2F { x: mcx + 5.0, y: cy }, &b_muted, 1.3, None);
+            target.DrawLine(D2D_POINT_2F { x: mcx - 5.0, y: cy }, D2D_POINT_2F { x: mcx + 5.0, y: cy }, &b_muted, 1.2, None);
             let xcx = (max_rect.left + max_rect.right) * 0.5;
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: xcx - 4.5, top: cy - 4.5, right: xcx + 4.5, bottom: cy + 4.5 }, radiusX: 1.2, radiusY: 1.2 }, &b_muted, 1.3, None);
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: xcx - 4.5, top: cy - 4.5, right: xcx + 4.5, bottom: cy + 4.5 },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                &b_muted,
+                1.2,
+                None,
+            );
             let ccx = (close_rect.left + close_rect.right) * 0.5;
             let c_brush = if frame.hover_close_btn { &b_text } else { &b_muted };
-            target.DrawLine(D2D_POINT_2F { x: ccx - 4.5, y: cy - 4.5 }, D2D_POINT_2F { x: ccx + 4.5, y: cy + 4.5 }, c_brush, 1.4, None);
-            target.DrawLine(D2D_POINT_2F { x: ccx + 4.5, y: cy - 4.5 }, D2D_POINT_2F { x: ccx - 4.5, y: cy + 4.5 }, c_brush, 1.4, None);
+            target.DrawLine(D2D_POINT_2F { x: ccx - 4.5, y: cy - 4.5 }, D2D_POINT_2F { x: ccx + 4.5, y: cy + 4.5 }, c_brush, 1.3, None);
+            target.DrawLine(D2D_POINT_2F { x: ccx + 4.5, y: cy - 4.5 }, D2D_POINT_2F { x: ccx - 4.5, y: cy + 4.5 }, c_brush, 1.3, None);
         }
-        draw_gear_icon(&target, set_rect.left + 16.0, TITLEBAR_H * 0.5, &b_accent);
-        self.draw_str(&target, "Настройки", &f_small, D2D_RECT_F { left: set_rect.left + 28.0, top: set_rect.top, right: set_rect.right - 4.0, bottom: set_rect.bottom }, &b_text);
+        draw_gear_icon(&target, set_rect.left + 14.0, TITLEBAR_H * 0.5, &b_muted);
+        self.draw_str(
+            &target,
+            "Настройки",
+            &f_small,
+            D2D_RECT_F { left: set_rect.left + 26.0, top: set_rect.top, right: set_rect.right - 4.0, bottom: set_rect.bottom },
+            &b_muted,
+        );
+        if frame.update_available {
+            unsafe {
+                target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: set_rect.left + 19.0, y: set_rect.top + 6.0 },
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    &b_success,
+                );
+            }
+        }
 
         hits.push(HitRegion { left: set_rect.left, top: set_rect.top, right: set_rect.right, bottom: set_rect.bottom, is_titlebar_control: true, action: ClickAction::ToggleSettings });
         hits.push(HitRegion { left: min_rect.left, top: min_rect.top, right: min_rect.right, bottom: min_rect.bottom, is_titlebar_control: true, action: ClickAction::WinMinimize });
         hits.push(HitRegion { left: max_rect.left, top: max_rect.top, right: max_rect.right, bottom: max_rect.bottom, is_titlebar_control: true, action: ClickAction::WinMaximize });
         hits.push(HitRegion { left: close_rect.left, top: close_rect.top, right: close_rect.right, bottom: close_rect.bottom, is_titlebar_control: true, action: ClickAction::WinClose });
 
-        // 2. FLUENT NAVIGATION + BREADCRUMB CHIPS + ACTION COMMAND BAR
-        let nav_y0 = TITLEBAR_H + 7.0;
-        let nav_y1 = HEADER_TOTAL_H - 7.0;
-        let nav_cy = (nav_y0 + nav_y1) * 0.5;
+        // ====================================================================
+        // 2. ROW 2: WINDOWS 11 ADDRESS BREADCRUMB BAR + SEARCH INPUT
+        // ====================================================================
+        let active_pane = if let Some(ref sec) = frame.secondary {
+            if sec.active_pane { sec } else { &frame.primary }
+        } else {
+            &frame.primary
+        };
+        let active_listing = active_pane.listing;
+        let on_this_pc = is_this_pc_path(&active_listing.current_path);
 
+        let addr_y0 = TITLEBAR_H + 5.0;
+        let addr_y1 = addr_bot - 5.0;
+        let addr_cy = (addr_y0 + addr_y1) * 0.5;
+
+        // Clean borderless Win11 navigation glyphs: ← → ↑ ↻
         for (bx, sym, enabled, act) in [
-            (12.0, "←", frame.can_back, ClickAction::NavBack),
-            (44.0, "→", frame.can_forward, ClickAction::NavForward),
-            (76.0, "↑", true, ClickAction::NavUp),
+            (8.0, "←", frame.can_back, ClickAction::NavBack),
+            (40.0, "→", frame.can_forward, ClickAction::NavForward),
+            (72.0, "↑", !on_this_pc, ClickAction::NavUp),
+            (104.0, "↻", true, ClickAction::RefreshBtn),
         ] {
-            let r = D2D_RECT_F { left: bx, top: nav_y0, right: bx + 28.0, bottom: nav_y1 };
-            unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_surface);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
-            }
+            let r = D2D_RECT_F { left: bx, top: addr_y0, right: bx + 30.0, bottom: addr_y1 };
             self.draw_str(&target, sym, &f_center, r, if enabled { &b_text } else { &b_muted });
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action: act });
         }
 
-        // Right Fluent Command Bar: [+ Создать] [>_ Терминал] [ZIP] [Поиск...] [Вид] [i]
-        let compact_toolbar = w < 1060.0;
-        let insp_btn_r = D2D_RECT_F { left: w - 40.0, top: nav_y0, right: w - 12.0, bottom: nav_y1 };
-        let view_pill_r = D2D_RECT_F { left: insp_btn_r.left - 98.0, top: nav_y0, right: insp_btn_r.left - 6.0, bottom: nav_y1 };
-        let search_w = if compact_toolbar { 154.0 } else { 188.0 };
-        let search_r = D2D_RECT_F { left: view_pill_r.left - search_w - 6.0, top: nav_y0, right: view_pill_r.left - 6.0, bottom: nav_y1 };
-        let zip_w = if compact_toolbar { 44.0 } else { 54.0 };
-        let zip_btn_r = D2D_RECT_F { left: search_r.left - zip_w - 6.0, top: nav_y0, right: search_r.left - 6.0, bottom: nav_y1 };
-        let term_w = if compact_toolbar { 40.0 } else { 96.0 };
-        let term_btn_r = D2D_RECT_F { left: zip_btn_r.left - term_w - 6.0, top: nav_y0, right: zip_btn_r.left - 6.0, bottom: nav_y1 };
-        let newf_w = if compact_toolbar { 44.0 } else { 88.0 };
-        let newf_btn_r = D2D_RECT_F { left: term_btn_r.left - newf_w - 6.0, top: nav_y0, right: term_btn_r.left - 6.0, bottom: nav_y1 };
-        let crumb_pill_r = D2D_RECT_F { left: 112.0, top: nav_y0, right: (newf_btn_r.left - 8.0).max(168.0), bottom: nav_y1 };
+        let search_w = if w < 900.0 { 176.0 } else { 232.0 };
+        let search_r = D2D_RECT_F { left: w - search_w - 12.0, top: addr_y0, right: w - 12.0, bottom: addr_y1 };
+        let addr_box_r = D2D_RECT_F { left: 142.0, top: addr_y0, right: (search_r.left - 8.0).max(200.0), bottom: addr_y1 };
 
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: crumb_pill_r, radiusX: 9.0, radiusY: 9.0 }, &b_bar);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: crumb_pill_r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: addr_box_r, radiusX: 6.5, radiusY: 6.5 }, &b_bar);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: addr_box_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
 
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: newf_btn_r, radiusX: 8.5, radiusY: 8.5 }, &b_soft);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: newf_btn_r, radiusX: 8.5, radiusY: 8.5 }, &b_border_strong, 1.0, None);
-
-            for r in [term_btn_r, zip_btn_r, view_pill_r] {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.5, radiusY: 8.5 }, &b_surface);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.5, radiusY: 8.5 }, &b_border, 1.0, None);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: search_r, radiusX: 6.5, radiusY: 6.5 }, &b_bar);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: search_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
+            if frame.search_focused {
+                // Authentic Windows 11 Fluent 2px bottom accent underline on focused TextBox
+                target.DrawLine(
+                    D2D_POINT_2F { x: search_r.left + 6.0, y: search_r.bottom - 0.5 },
+                    D2D_POINT_2F { x: search_r.right - 6.0, y: search_r.bottom - 0.5 },
+                    &b_accent,
+                    2.0,
+                    None,
+                );
             }
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: search_r, radiusX: 8.5, radiusY: 8.5 }, &b_bar);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: search_r, radiusX: 8.5, radiusY: 8.5 }, if frame.search_focused { &b_accent } else { &b_border }, 1.1, None);
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: insp_btn_r, radiusX: 8.0, radiusY: 8.0 }, if frame.settings.show_inspector { &b_soft } else { &b_surface });
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: insp_btn_r, radiusX: 8.0, radiusY: 8.0 }, if frame.settings.show_inspector { &b_border_strong } else { &b_border }, 1.0, None);
         }
 
-        self.draw_str(&target, if compact_toolbar { "+П" } else { "+ Создать" }, &f_center, newf_btn_r, &b_accent);
-        self.draw_str(&target, if compact_toolbar { ">_" } else { ">_ Терминал" }, &f_csmall, term_btn_r, &b_text);
-        self.draw_str(&target, "ZIP", &f_csmall, zip_btn_r, &b_text);
-        hits.push(HitRegion { left: newf_btn_r.left, top: newf_btn_r.top, right: newf_btn_r.right, bottom: newf_btn_r.bottom, is_titlebar_control: false, action: ClickAction::NewFolderBtn });
-        hits.push(HitRegion { left: term_btn_r.left, top: term_btn_r.top, right: term_btn_r.right, bottom: term_btn_r.bottom, is_titlebar_control: false, action: ClickAction::OpenTerminalHere });
-        hits.push(HitRegion { left: zip_btn_r.left, top: zip_btn_r.top, right: zip_btn_r.right, bottom: zip_btn_r.bottom, is_titlebar_control: false, action: ClickAction::ContextItem(ContextAction::ZipArchive) });
-
-        let active_listing = if let Some(ref sec) = frame.secondary {
-            if sec.active_pane { sec.listing } else { frame.primary.listing }
-        } else {
-            frame.primary.listing
+        // Root breadcrumb: `💻 Этот компьютер`
+        let this_pc_p = PathBuf::from(THIS_PC_SENTINEL);
+        self.draw_entry_shell_icon(
+            &target,
+            Some(&this_pc_p),
+            "Этот компьютер",
+            false,
+            addr_box_r.left + 9.0,
+            addr_cy - 8.0,
+            16.0,
+            1.0,
+            frame.notify_hwnd,
+        );
+        let root_w = 112.0;
+        let root_r = D2D_RECT_F {
+            left: addr_box_r.left + 29.0,
+            top: addr_y0,
+            right: (addr_box_r.left + 29.0 + root_w).min(addr_box_r.right - 6.0),
+            bottom: addr_y1,
         };
-        let mut cx = crumb_pill_r.left + 6.0;
-        let mut acc_path = PathBuf::new();
-        let comps: Vec<_> = active_listing.current_path.components().collect();
-        let mut visible_segs: Vec<(String, PathBuf)> = Vec::with_capacity(comps.len());
-        for comp in &comps {
-            acc_path.push(comp);
-            let seg = comp.as_os_str().to_string_lossy();
-            if seg != "\\" && !seg.is_empty() {
-                visible_segs.push((seg.into_owned(), acc_path.clone()));
-            }
-        }
-        for (si, (display, seg_path)) in visible_segs.iter().enumerate() {
-            let is_first = si == 0;
-            let is_last = si + 1 == visible_segs.len();
-            let seg_w = (display.chars().count() as f32 * 7.4 + 18.0).clamp(34.0, 152.0);
-            if cx + seg_w > crumb_pill_r.right - 6.0 {
-                break;
-            }
-            let sr = D2D_RECT_F { left: cx, top: nav_y0 + 3.5, right: cx + seg_w, bottom: nav_y1 - 3.5 };
-            unsafe {
-                if is_last {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.5, radiusY: 6.5 }, &b_soft);
-                } else if is_first {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.5, radiusY: 6.5 }, &b_surface);
+        self.draw_str(
+            &target,
+            "Этот компьютер",
+            if on_this_pc { &f_bold } else { &f_small },
+            root_r,
+            if on_this_pc { &b_text } else { &b_muted },
+        );
+        hits.push(HitRegion {
+            left: addr_box_r.left + 4.0,
+            top: addr_y0,
+            right: root_r.right,
+            bottom: addr_y1,
+            is_titlebar_control: false,
+            action: ClickAction::NavPath(this_pc_p.clone()),
+        });
+
+        if !on_this_pc {
+            let mut cx = root_r.right + 2.0;
+            let mut acc_path = PathBuf::new();
+            let comps: Vec<_> = active_listing.current_path.components().collect();
+            let mut visible_segs: Vec<(String, PathBuf)> = Vec::with_capacity(comps.len());
+            for comp in &comps {
+                acc_path.push(comp);
+                let seg = comp.as_os_str().to_string_lossy();
+                if seg != "\\" && !seg.is_empty() {
+                    let display = if visible_segs.is_empty() {
+                        // Friendly Win11 drive breadcrumb e.g. `Локальный диск (C:)`
+                        frame
+                            .drives
+                            .iter()
+                            .find(|d| d.label.eq_ignore_ascii_case(&seg))
+                            .map(|d| format!("{} ({})", d.volume_name, d.label))
+                            .unwrap_or_else(|| seg.into_owned())
+                    } else {
+                        seg.into_owned()
+                    };
+                    visible_segs.push((display, acc_path.clone()));
                 }
             }
-            self.draw_str(
-                &target,
-                display,
-                if is_last || is_first { &f_center } else { &f_csmall },
-                sr,
-                if is_last || is_first { &b_accent } else { &b_muted },
-            );
-            hits.push(HitRegion { left: sr.left, top: sr.top, right: sr.right, bottom: sr.bottom, is_titlebar_control: false, action: ClickAction::NavPath(seg_path.clone()) });
-            cx += seg_w + 2.0;
-            if !is_last && cx + 13.0 < crumb_pill_r.right {
-                self.draw_str(&target, "›", &f_csmall, D2D_RECT_F { left: cx, top: nav_y0, right: cx + 11.0, bottom: nav_y1 }, &b_muted);
-                cx += 13.0;
+
+            // If deeply nested, skip early middle segments so the current folder at the end is always visible
+            let max_avail = (addr_box_r.right - cx - 10.0).max(0.0);
+            let total_est: f32 = visible_segs
+                .iter()
+                .map(|(s, _)| (s.chars().count() as f32 * 7.1 + 26.0).min(175.0))
+                .sum();
+            let skip_from = if total_est > max_avail && visible_segs.len() > 3 {
+                visible_segs.len().saturating_sub(3)
+            } else {
+                0
+            };
+
+            for (si, (display, seg_path)) in visible_segs.iter().enumerate() {
+                if si > 0 && si < skip_from {
+                    if si == 1 && cx + 22.0 < addr_box_r.right {
+                        self.draw_str(&target, "›  …", &f_csmall, D2D_RECT_F { left: cx, top: addr_y0, right: cx + 24.0, bottom: addr_y1 }, &b_muted);
+                        cx += 26.0;
+                    }
+                    continue;
+                }
+                if cx + 14.0 >= addr_box_r.right - 8.0 {
+                    break;
+                }
+                self.draw_str(&target, "›", &f_csmall, D2D_RECT_F { left: cx, top: addr_y0, right: cx + 12.0, bottom: addr_y1 }, &b_muted);
+                cx += 14.0;
+
+                let is_last = si + 1 == visible_segs.len();
+                let seg_w = (display.chars().count() as f32 * 7.1 + 12.0).clamp(28.0, 178.0);
+                let right_edge = (cx + seg_w).min(addr_box_r.right - 6.0);
+                if right_edge <= cx + 16.0 {
+                    break;
+                }
+                let sr = D2D_RECT_F { left: cx, top: addr_y0 + 2.0, right: right_edge, bottom: addr_y1 - 2.0 };
+                self.draw_str(
+                    &target,
+                    display,
+                    if is_last { &f_bold } else { &f_small },
+                    sr,
+                    if is_last { &b_text } else { &b_muted },
+                );
+                hits.push(HitRegion {
+                    left: sr.left,
+                    top: sr.top,
+                    right: sr.right,
+                    bottom: sr.bottom,
+                    is_titlebar_control: false,
+                    action: ClickAction::NavPath(seg_path.clone()),
+                });
+                cx = right_edge + 2.0;
             }
         }
 
-        draw_search_icon(&target, search_r.left + 14.0, nav_cy, if frame.search_focused { &b_accent } else { &b_muted });
+        draw_search_icon(&target, search_r.left + 14.0, addr_cy, if frame.search_focused { &b_accent } else { &b_muted });
         if frame.search_query.is_empty() {
-            let ph = if frame.search_focused { "Введите имя..." } else { "Поиск (Ctrl+F)..." };
-            self.draw_str(&target, ph, &f_small, D2D_RECT_F { left: search_r.left + 28.0, top: nav_y0, right: search_r.right - 8.0, bottom: nav_y1 }, &b_muted);
+            let ph = if on_this_pc {
+                "Поиск"
+            } else if frame.search_focused {
+                "Введите имя файла..."
+            } else {
+                "Поиск в папке (Ctrl+F)"
+            };
+            self.draw_str(
+                &target,
+                ph,
+                &f_small,
+                D2D_RECT_F { left: search_r.left + 28.0, top: addr_y0, right: search_r.right - 8.0, bottom: addr_y1 },
+                &b_muted,
+            );
         } else {
-            self.draw_str(&target, frame.search_query, &f_small, D2D_RECT_F { left: search_r.left + 28.0, top: nav_y0, right: search_r.right - 24.0, bottom: nav_y1 }, &b_text);
-            let clr_r = D2D_RECT_F { left: search_r.right - 24.0, top: nav_y0, right: search_r.right - 2.0, bottom: nav_y1 };
+            self.draw_str(
+                &target,
+                frame.search_query,
+                &f_small,
+                D2D_RECT_F { left: search_r.left + 28.0, top: addr_y0, right: search_r.right - 24.0, bottom: addr_y1 },
+                &b_text,
+            );
+            let clr_r = D2D_RECT_F { left: search_r.right - 24.0, top: addr_y0, right: search_r.right - 2.0, bottom: addr_y1 };
             self.draw_str(&target, "✕", &f_csmall, clr_r, &b_muted);
             hits.push(HitRegion { left: clr_r.left, top: clr_r.top, right: clr_r.right, bottom: clr_r.bottom, is_titlebar_control: false, action: ClickAction::ClearSearch });
         }
         hits.push(HitRegion { left: search_r.left, top: search_r.top, right: search_r.right - 24.0, bottom: search_r.bottom, is_titlebar_control: false, action: ClickAction::FocusSearch });
 
+        // ====================================================================
+        // 3. ROW 3: WINDOWS 11 BORDERLESS ICON COMMAND BAR
+        // ====================================================================
+        let cmd_y0 = addr_bot + 4.0;
+        let cmd_y1 = HEADER_TOTAL_H - 4.0;
+        let cmd_cy = (cmd_y0 + cmd_y1) * 0.5;
+        let has_sel = !on_this_pc && (!active_pane.selected_set.is_empty() || active_pane.selected_vis.is_some());
+        let compact_cmd = w < 1050.0;
+
+        // Right-side command controls: [⇅ Сортировка] | [☰ ⊞ ◫] | [>_] | [◨ Сведения]
+        let det_w = if w < 900.0 { 36.0 } else { 96.0 };
+        let det_r = D2D_RECT_F { left: w - det_w - 12.0, top: cmd_y0, right: w - 12.0, bottom: cmd_y1 };
+        let term_r = D2D_RECT_F { left: det_r.left - 40.0, top: cmd_y0, right: det_r.left - 6.0, bottom: cmd_y1 };
+        let view_r = D2D_RECT_F { left: term_r.left - 96.0, top: cmd_y0, right: term_r.left - 6.0, bottom: cmd_y1 };
+        let sort_lbl = match frame.sort_col {
+            SortColumn::Name => "⇅ Имя",
+            SortColumn::Date => "⇅ Дата",
+            SortColumn::Size => "⇅ Размер",
+        };
+        let sort_r = D2D_RECT_F { left: view_r.left - 82.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
+
+        // Left-side command controls: [⊕ Создать] | [Вырезать] [Копировать] [Вставить] [Имя] [В ZIP] [Удалить]
+        let mut lx = 12.0;
+        let new_w = if compact_cmd { 86.0 } else { 96.0 };
+        let new_r = D2D_RECT_F { left: lx, top: cmd_y0, right: lx + new_w, bottom: cmd_y1 };
+        if !on_this_pc {
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: new_r, radiusX: 6.0, radiusY: 6.0 }, &b_pill);
+            }
+        }
+        let n_brush = if on_this_pc { &b_muted } else { &b_accent };
+        draw_cmd_plus_circle(&target, new_r.left + 15.0, cmd_cy, n_brush);
+        self.draw_str(
+            &target,
+            "Создать",
+            &f_small,
+            D2D_RECT_F { left: new_r.left + 29.0, top: cmd_y0, right: new_r.right - 4.0, bottom: cmd_y1 },
+            if on_this_pc { &b_muted } else { &b_text },
+        );
+        hits.push(HitRegion { left: new_r.left, top: new_r.top, right: new_r.right, bottom: new_r.bottom, is_titlebar_control: false, action: ClickAction::NewFolderBtn });
+        lx = new_r.right + 8.0;
+
+        unsafe {
+            target.DrawLine(D2D_POINT_2F { x: lx, y: cmd_cy - 8.0 }, D2D_POINT_2F { x: lx, y: cmd_cy + 8.0 }, &b_border, 1.0, None);
+        }
+        lx += 8.0;
+
+        let cmd_actions: [(u8, &str, bool, ContextAction); 6] = [
+            (0, "Вырезать", has_sel, ContextAction::Cut),
+            (1, "Копировать", has_sel, ContextAction::Copy),
+            (2, "Вставить", !on_this_pc, ContextAction::Paste),
+            (3, "Имя", has_sel, ContextAction::Rename),
+            (4, "В ZIP", has_sel, ContextAction::ZipArchive),
+            (5, "Удалить", has_sel, ContextAction::Trash),
+        ];
+        for (glyph_id, lbl, enabled, c_act) in cmd_actions {
+            let bw = if compact_cmd {
+                34.0
+            } else {
+                (lbl.chars().count() as f32 * 6.8 + 34.0).clamp(58.0, 108.0)
+            };
+            if lx + bw > sort_r.left - 8.0 {
+                break;
+            }
+            let br = D2D_RECT_F { left: lx, top: cmd_y0, right: lx + bw, bottom: cmd_y1 };
+            let ic_x = if compact_cmd { (br.left + br.right) * 0.5 } else { br.left + 14.0 };
+            let ic_brush = if !enabled {
+                &b_muted
+            } else if glyph_id == 5 {
+                &b_danger
+            } else {
+                &b_accent
+            };
+            draw_win11_cmd_glyph(&target, glyph_id, ic_x, cmd_cy, ic_brush);
+            if !compact_cmd {
+                self.draw_str(
+                    &target,
+                    lbl,
+                    &f_small,
+                    D2D_RECT_F { left: br.left + 27.0, top: cmd_y0, right: br.right - 4.0, bottom: cmd_y1 },
+                    if enabled { &b_text } else { &b_muted },
+                );
+            }
+            if enabled {
+                hits.push(HitRegion {
+                    left: br.left,
+                    top: br.top,
+                    right: br.right,
+                    bottom: br.bottom,
+                    is_titlebar_control: false,
+                    action: ClickAction::ContextItem(c_act),
+                });
+            }
+            lx += bw + 4.0;
+        }
+
+        // Right Command Bar Controls
+        self.draw_str(&target, sort_lbl, &f_csmall, sort_r, if on_this_pc { &b_muted } else { &b_text });
+        if !on_this_pc {
+            hits.push(HitRegion { left: sort_r.left, top: sort_r.top, right: sort_r.right, bottom: sort_r.bottom, is_titlebar_control: false, action: ClickAction::CycleSort });
+        }
+
+        unsafe {
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: view_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
+        }
         for (dx, vm) in [(0.0, ViewMode::List), (30.0, ViewMode::Grid), (60.0, ViewMode::DualPane)] {
-            let vr = D2D_RECT_F { left: view_pill_r.left + 3.0 + dx, top: nav_y0 + 3.0, right: view_pill_r.left + 31.0 + dx, bottom: nav_y1 - 3.0 };
+            let vr = D2D_RECT_F { left: view_r.left + 3.0 + dx, top: cmd_y0 + 2.5, right: view_r.left + 30.0 + dx, bottom: cmd_y1 - 2.5 };
             let active = frame.settings.view_mode == vm;
             if active {
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: vr, radiusX: 6.5, radiusY: 6.5 }, &b_soft);
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: vr, radiusX: 5.0, radiusY: 5.0 }, &b_soft);
                 }
             }
             let icx = (vr.left + vr.right) * 0.5;
             let ibrush = if active { &b_accent } else { &b_muted };
             match vm {
-                ViewMode::List => draw_view_list_icon(&target, icx, nav_cy, ibrush),
-                ViewMode::Grid => draw_view_grid_icon(&target, icx, nav_cy, ibrush),
-                ViewMode::DualPane => draw_view_dual_icon(&target, icx, nav_cy, ibrush),
+                ViewMode::List => draw_view_list_icon(&target, icx, cmd_cy, ibrush),
+                ViewMode::Grid => draw_view_grid_icon(&target, icx, cmd_cy, ibrush),
+                ViewMode::DualPane => draw_view_dual_icon(&target, icx, cmd_cy, ibrush),
             }
             hits.push(HitRegion { left: vr.left, top: vr.top, right: vr.right, bottom: vr.bottom, is_titlebar_control: false, action: ClickAction::SetViewMode(vm) });
         }
 
-        self.draw_str(&target, "i", &f_center, insp_btn_r, if frame.settings.show_inspector { &b_accent } else { &b_muted });
-        hits.push(HitRegion { left: insp_btn_r.left, top: insp_btn_r.top, right: insp_btn_r.right, bottom: insp_btn_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleInspector });
+        self.draw_str(&target, ">_", &f_center, term_r, &b_text);
+        hits.push(HitRegion { left: term_r.left, top: term_r.top, right: term_r.right, bottom: term_r.bottom, is_titlebar_control: false, action: ClickAction::OpenTerminalHere });
 
-        // 3. LAYERED FLUENT THREE-COLUMN BODY (Frameless Mica Sidebar + Elevated Rounded Surface Cards)
+        unsafe {
+            target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: det_r, radiusX: 6.5, radiusY: 6.5 },
+                if frame.settings.show_inspector { &b_soft } else { &b_pill },
+            );
+            let dcx = if det_w < 50.0 { (det_r.left + det_r.right) * 0.5 } else { det_r.left + 15.0 };
+            let d_brush = if frame.settings.show_inspector { &b_accent } else { &b_muted };
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: dcx - 6.0, top: cmd_cy - 4.8, right: dcx + 6.0, bottom: cmd_cy + 4.8 },
+                    radiusX: 1.8,
+                    radiusY: 1.8,
+                },
+                d_brush,
+                1.3,
+                None,
+            );
+            target.DrawLine(D2D_POINT_2F { x: dcx + 1.8, y: cmd_cy - 4.8 }, D2D_POINT_2F { x: dcx + 1.8, y: cmd_cy + 4.8 }, d_brush, 1.3, None);
+        }
+        if det_w >= 50.0 {
+            self.draw_str(
+                &target,
+                "Сведения",
+                &f_small,
+                D2D_RECT_F { left: det_r.left + 26.0, top: cmd_y0, right: det_r.right - 4.0, bottom: cmd_y1 },
+                if frame.settings.show_inspector { &b_accent } else { &b_text },
+            );
+        }
+        hits.push(HitRegion { left: det_r.left, top: det_r.top, right: det_r.right, bottom: det_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleInspector });
+
+        // ====================================================================
+        // 4. SEAMLESS BORDERLESS WINDOWS 11 BODY (TREE | CANVAS | DETAILS)
+        // ====================================================================
         let body_top = HEADER_TOTAL_H;
         let body_bot = (h - STATUS_H).max(body_top + 40.0);
-        let show_sidebar = w >= 640.0;
-        let show_insp = frame.settings.show_inspector && w >= 860.0 && frame.inspector.is_some();
+        let show_sidebar = !frame.sidebar_collapsed && w >= 620.0;
+        let min_for_insp = if frame.settings.view_mode == ViewMode::DualPane { 1060.0 } else { 820.0 };
+        let show_insp = frame.settings.show_inspector && w >= min_for_insp && frame.inspector.is_some();
 
-        let pad = 8.0;
-        let content_left = if show_sidebar { SIDEBAR_W } else { pad };
-        let content_right = if show_insp { w - INSPECTOR_W - pad } else { w - pad };
+        let content_left = if show_sidebar { SIDEBAR_W } else { 0.0 };
+        let content_right = if show_insp { w - INSPECTOR_W } else { w };
 
+        // Left Navigation Tree (Borderless Mica Surface + 1px hairline)
         if show_sidebar {
-            let mut sy = body_top + 12.0;
-            self.draw_str(&target, "ИЗБРАННОЕ", &f_tiny, D2D_RECT_F { left: 18.0, top: sy, right: SIDEBAR_W - 10.0, bottom: sy + 16.0 }, &b_muted);
-            sy += 20.0;
+            unsafe {
+                target.FillRectangle(
+                    &D2D_RECT_F { left: 0.0, top: body_top, right: SIDEBAR_W, bottom: body_bot },
+                    &b_sidebar,
+                );
+                target.DrawLine(
+                    D2D_POINT_2F { x: SIDEBAR_W, y: body_top },
+                    D2D_POINT_2F { x: SIDEBAR_W, y: body_bot },
+                    &b_border,
+                    1.0,
+                    None,
+                );
+            }
 
+            let mut sy = body_top + 10.0;
+
+            // Top item: `💻 Этот компьютер`
+            let tpc_r = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 30.0 };
+            if on_this_pc {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tpc_r, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: tpc_r.left, top: sy + 7.0, right: tpc_r.left + 3.0, bottom: sy + 23.0 },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        },
+                        &b_accent,
+                    );
+                }
+            }
+            self.draw_entry_shell_icon(
+                &target,
+                Some(&this_pc_p),
+                "Этот компьютер",
+                false,
+                18.0,
+                sy + 6.0,
+                18.0,
+                1.0,
+                frame.notify_hwnd,
+            );
+            self.draw_str(
+                &target,
+                "Этот компьютер",
+                if on_this_pc { &f_bold } else { &f_small },
+                D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 30.0 },
+                &b_text,
+            );
+            hits.push(HitRegion {
+                left: tpc_r.left,
+                top: tpc_r.top,
+                right: tpc_r.right,
+                bottom: tpc_r.bottom,
+                is_titlebar_control: false,
+                action: ClickAction::NavPath(this_pc_p.clone()),
+            });
+            sy += 34.0;
+
+            // Pinned Favorites with real Windows 11 colorful folder icons
             for fav in frame.favorites {
-                if sy + 30.0 > body_bot - 150.0 {
+                if sy + 30.0 > body_bot - 140.0 {
                     break;
                 }
-                let is_cur = active_listing.current_path == fav.path;
-                let fr = D2D_RECT_F { left: 10.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 29.0 };
+                let is_cur = !on_this_pc && active_listing.current_path == fav.path;
+                let fr = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 29.0 };
                 if is_cur {
                     unsafe {
-                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
                         target.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: fr.left + 1.5, top: sy + 6.5, right: fr.left + 4.5, bottom: sy + 22.5 },
+                                rect: D2D_RECT_F { left: fr.left, top: sy + 7.0, right: fr.left + 3.0, bottom: sy + 22.0 },
                                 radiusX: 1.5,
                                 radiusY: 1.5,
                             },
                             &b_accent,
                         );
                     }
-                    draw_folder_icon(&target, 20.0, sy + 8.0, 0.72, &b_soft, &b_accent);
-                } else {
-                    draw_folder_icon(&target, 20.0, sy + 8.0, 0.72, &b_fback, &b_ffront);
                 }
-                self.draw_str(&target, fav.label, if is_cur { &f_bold } else { &f_small }, D2D_RECT_F { left: 42.0, top: sy, right: SIDEBAR_W - 14.0, bottom: sy + 29.0 }, if is_cur { &b_accent } else { &b_text });
-                hits.push(HitRegion { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom, is_titlebar_control: false, action: ClickAction::NavPath(fav.path.clone()) });
-                sy += 31.0;
+                self.draw_entry_shell_icon(
+                    &target,
+                    Some(&fav.path),
+                    fav.label,
+                    true,
+                    18.0,
+                    sy + 5.5,
+                    18.0,
+                    1.0,
+                    frame.notify_hwnd,
+                );
+                self.draw_str(
+                    &target,
+                    fav.label,
+                    if is_cur { &f_bold } else { &f_small },
+                    D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 29.0 },
+                    &b_text,
+                );
+                hits.push(HitRegion {
+                    left: fr.left,
+                    top: fr.top,
+                    right: fr.right,
+                    bottom: fr.bottom,
+                    is_titlebar_control: false,
+                    action: ClickAction::NavPath(fav.path.clone()),
+                });
+                sy += 30.0;
             }
 
-            sy += 12.0;
-            self.draw_str(&target, "НАКОПИТЕЛИ", &f_tiny, D2D_RECT_F { left: 18.0, top: sy, right: SIDEBAR_W - 10.0, bottom: sy + 16.0 }, &b_muted);
-            sy += 20.0;
+            // Hairline divider before compact borderless Drives
+            sy += 6.0;
+            unsafe {
+                target.DrawLine(
+                    D2D_POINT_2F { x: 16.0, y: sy },
+                    D2D_POINT_2F { x: SIDEBAR_W - 16.0, y: sy },
+                    &b_border,
+                    1.0,
+                    None,
+                );
+            }
+            sy += 8.0;
 
             for drv in frame.drives {
-                if sy + 42.0 > body_bot - 12.0 {
+                if sy + 32.0 > body_bot - 6.0 {
                     break;
                 }
-                let on_this_drive = active_listing.current_path.starts_with(&drv.path);
-                let dr = D2D_RECT_F { left: 10.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 38.0 };
+                let on_this_drive = !on_this_pc && active_listing.current_path.starts_with(&drv.path);
+                let dr = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 31.0 };
                 if on_this_drive {
                     unsafe {
-                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: 9.0, radiusY: 9.0 }, &b_pill);
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: dr.left, top: sy + 7.0, right: dr.left + 3.0, bottom: sy + 24.0 },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            &b_accent,
+                        );
                     }
                 }
-                draw_drive_icon(&target, 18.0, sy + 7.0, if on_this_drive { &b_accent } else { &b_muted });
-                self.draw_str(&target, &drv.label, &f_bold, D2D_RECT_F { left: 38.0, top: sy + 2.0, right: 76.0, bottom: sy + 20.0 }, &b_text);
-                self.draw_str(&target, &drv.stats, &f_small, D2D_RECT_F { left: 68.0, top: sy + 2.0, right: SIDEBAR_W - 48.0, bottom: sy + 20.0 }, &b_muted);
-                let pct_txt = format!("{:.0}%", (drv.used_ratio * 100.0).round());
+                self.draw_entry_shell_icon(
+                    &target,
+                    Some(&drv.path),
+                    &drv.label,
+                    true,
+                    18.0,
+                    sy + 5.5,
+                    18.0,
+                    1.0,
+                    frame.notify_hwnd,
+                );
+                let nav_title = format!("{} ({})", drv.volume_name, drv.label);
+                self.draw_str(
+                    &target,
+                    &nav_title,
+                    if on_this_drive { &f_bold } else { &f_small },
+                    D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 44.0, bottom: sy + 26.0 },
+                    &b_text,
+                );
                 let is_high = drv.used_ratio > 0.85;
-                self.draw_str(&target, &pct_txt, &f_right, D2D_RECT_F { left: SIDEBAR_W - 52.0, top: sy + 2.0, right: SIDEBAR_W - 16.0, bottom: sy + 20.0 }, if is_high { &b_danger } else { &b_accent });
+                let pct_txt = format!("{:.0}%", (drv.used_ratio * 100.0).round());
+                self.draw_str(
+                    &target,
+                    &pct_txt,
+                    &f_right,
+                    D2D_RECT_F { left: SIDEBAR_W - 46.0, top: sy, right: SIDEBAR_W - 14.0, bottom: sy + 26.0 },
+                    if is_high { &b_danger } else { &b_muted },
+                );
 
-                let bar_bg = D2D_RECT_F { left: 18.0, top: sy + 25.0, right: SIDEBAR_W - 16.0, bottom: sy + 30.0 };
+                // Subtle 2px micro-bar under drive label (zero heavy borders!)
+                let bar_bg = D2D_RECT_F { left: 44.0, top: sy + 25.5, right: SIDEBAR_W - 14.0, bottom: sy + 27.5 };
                 let fill_w = (bar_bg.right - bar_bg.left) * drv.used_ratio.clamp(0.03, 1.0);
-                let bar_fg = D2D_RECT_F { left: 18.0, top: sy + 25.0, right: 18.0 + fill_w, bottom: sy + 30.0 };
+                let bar_fg = D2D_RECT_F { left: 44.0, top: sy + 25.5, right: 44.0 + fill_w, bottom: sy + 27.5 };
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 2.5, radiusY: 2.5 }, &b_bar);
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 2.5, radiusY: 2.5 }, if is_high { &b_danger } else { &b_accent });
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 1.0, radiusY: 1.0 }, &b_pill);
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 1.0, radiusY: 1.0 }, if is_high { &b_danger } else { &b_accent });
                 }
-                hits.push(HitRegion { left: dr.left, top: dr.top, right: dr.right, bottom: dr.bottom, is_titlebar_control: false, action: ClickAction::NavPath(drv.path.clone()) });
-                sy += 42.0;
+
+                hits.push(HitRegion {
+                    left: dr.left,
+                    top: dr.top,
+                    right: dr.right,
+                    bottom: dr.bottom,
+                    is_titlebar_control: false,
+                    action: ClickAction::NavPath(drv.path.clone()),
+                });
+                sy += 33.0;
             }
         }
 
-        // Elevated Rounded File Surface Card
-        let card_top = body_top + pad;
-        let card_bot = (body_bot - pad).max(card_top + 32.0);
-        let center_card = D2D_RECT_F { left: content_left, top: card_top, right: content_right, bottom: card_bot };
+        // Main Seamless File Canvas (`content_left .. content_right`)
+        let canvas_r = D2D_RECT_F { left: content_left, top: body_top, right: content_right, bottom: body_bot };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: center_card, radiusX: 13.0, radiusY: 13.0 }, &b_surface);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: center_card, radiusX: 13.0, radiusY: 13.0 }, &b_border, 1.0, None);
+            target.FillRectangle(&canvas_r, &b_surface_alt);
         }
 
         if frame.settings.view_mode == ViewMode::DualPane && frame.secondary.is_some() {
-            let mid = (content_left + content_right) * 0.5;
-            self.draw_pane(&target, 0, &frame.primary, ViewMode::List, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, D2D_RECT_F { left: content_left, top: card_top, right: mid, bottom: card_bot }, true, hits);
+            let split = frame.dual_split.clamp(0.24, 0.76);
+            let mid = (content_left + (content_right - content_left) * split).round();
+            self.draw_pane(
+                &target,
+                0,
+                &frame.primary,
+                frame.favorites,
+                frame.drives,
+                ViewMode::List,
+                frame.settings.icon_scale,
+                frame.sort_col,
+                frame.sort_asc,
+                D2D_RECT_F { left: content_left, top: body_top, right: mid - 1.0, bottom: body_bot },
+                true,
+                frame.notify_hwnd,
+                hits,
+            );
             unsafe {
-                target.DrawLine(D2D_POINT_2F { x: mid, y: card_top + 4.0 }, D2D_POINT_2F { x: mid, y: card_bot - 4.0 }, &b_border, 1.0, None);
+                target.DrawLine(
+                    D2D_POINT_2F { x: mid, y: body_top },
+                    D2D_POINT_2F { x: mid, y: body_bot },
+                    &b_border,
+                    1.5,
+                    None,
+                );
+                // Draggable splitter pill grip in the middle
+                let mcy = (body_top + body_bot) * 0.5;
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: mid - 1.5, top: mcy - 16.0, right: mid + 1.5, bottom: mcy + 16.0 },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &b_muted,
+                );
             }
-            self.draw_pane(&target, 1, frame.secondary.as_ref().unwrap(), ViewMode::List, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, D2D_RECT_F { left: mid, top: card_top, right: content_right, bottom: card_bot }, true, hits);
+            self.draw_pane(
+                &target,
+                1,
+                frame.secondary.as_ref().unwrap(),
+                frame.favorites,
+                frame.drives,
+                ViewMode::List,
+                frame.settings.icon_scale,
+                frame.sort_col,
+                frame.sort_asc,
+                D2D_RECT_F { left: mid + 1.0, top: body_top, right: content_right, bottom: body_bot },
+                true,
+                frame.notify_hwnd,
+                hits,
+            );
         } else {
-            self.draw_pane(&target, 0, &frame.primary, frame.settings.view_mode, frame.settings.icon_scale, frame.sort_col, frame.sort_asc, center_card, false, hits);
+            self.draw_pane(
+                &target,
+                0,
+                &frame.primary,
+                frame.favorites,
+                frame.drives,
+                frame.settings.view_mode,
+                frame.settings.icon_scale,
+                frame.sort_col,
+                frame.sort_asc,
+                canvas_r,
+                false,
+                frame.notify_hwnd,
+                hits,
+            );
         }
 
-        // Elevated Rounded Rich Inspector Card
+        // Right Windows 11 Details Pane («Сведения» — clean borderless panel toggled by button!)
         if show_insp {
             let insp = frame.inspector.as_ref().unwrap();
-            let ix0 = content_right + pad;
-            let ix1 = w - pad;
-            let insp_card = D2D_RECT_F { left: ix0, top: card_top, right: ix1, bottom: card_bot };
-            let (badge_s, rich_kind, is_dimmed, is_special) = classify_entry(insp.name, insp.is_dir, false);
-            let kind_display = if insp.is_dir { rich_kind } else { insp.kind_label };
-
+            let ix0 = content_right;
+            let ix1 = w;
             unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: insp_card, radiusX: 13.0, radiusY: 13.0 }, &b_surface);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: insp_card, radiusX: 13.0, radiusY: 13.0 }, &b_border, 1.0, None);
+                target.FillRectangle(
+                    &D2D_RECT_F { left: ix0, top: body_top, right: ix1, bottom: body_bot },
+                    &b_sidebar,
+                );
+                target.DrawLine(
+                    D2D_POINT_2F { x: ix0, y: body_top },
+                    D2D_POINT_2F { x: ix0, y: body_bot },
+                    &b_border,
+                    1.0,
+                    None,
+                );
             }
 
-            // Hero Header Box
-            let hero_r = D2D_RECT_F { left: ix0 + 10.0, top: card_top + 10.0, right: ix1 - 10.0, bottom: card_top + 66.0 };
-            unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hero_r, radiusX: 10.0, radiusY: 10.0 }, &b_surface_alt);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hero_r, radiusX: 10.0, radiusY: 10.0 }, &b_border, 1.0, None);
-            }
-            if insp.is_dir {
-                let (fb, ff) = if is_special {
-                    (&b_soft, &b_accent)
-                } else if is_dimmed {
-                    (&b_pill, &b_muted)
-                } else {
-                    (&b_fback, &b_ffront)
-                };
-                draw_folder_icon(&target, hero_r.left + 12.0, hero_r.top + 15.0, 1.55, fb, ff);
+            let (_badge_s, rich_kind, _is_dimmed, _is_special) =
+                classify_entry(insp.name, insp.is_dir, false);
+            let ext_low = if insp.is_dir {
+                String::new()
             } else {
-                draw_file_icon(&target, hero_r.left + 15.0, hero_r.top + 13.0, 1.55, &b_accent, &b_soft, &b_muted);
-            }
-            self.draw_str(&target, insp.name, &f_bold, D2D_RECT_F { left: hero_r.left + 52.0, top: hero_r.top + 8.0, right: hero_r.right - 10.0, bottom: hero_r.top + 31.0 }, &b_text);
-            self.draw_str(&target, kind_display, &f_small, D2D_RECT_F { left: hero_r.left + 52.0, top: hero_r.top + 29.0, right: hero_r.right - 10.0, bottom: hero_r.bottom - 7.0 }, &b_muted);
+                insp.name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
 
-            // 2-Column Property Tiles
-            let mid_ix = (ix0 + ix1) * 0.5;
-            let t1_r = D2D_RECT_F { left: ix0 + 10.0, top: card_top + 74.0, right: mid_ix - 3.0, bottom: card_top + 120.0 };
-            let t2_r = D2D_RECT_F { left: mid_ix + 3.0, top: card_top + 74.0, right: ix1 - 10.0, bottom: card_top + 120.0 };
-            let t3_r = D2D_RECT_F { left: ix0 + 10.0, top: card_top + 126.0, right: ix1 - 10.0, bottom: card_top + 170.0 };
-            unsafe {
-                for tr in [t1_r, t2_r, t3_r] {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.5, radiusY: 8.5 }, &b_bar);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.5, radiusY: 8.5 }, &b_border, 1.0, None);
-                }
-            }
-            self.draw_str(&target, "ОБЪЁМ", &f_tiny, D2D_RECT_F { left: t1_r.left + 9.0, top: t1_r.top + 5.0, right: t1_r.right - 6.0, bottom: t1_r.top + 21.0 }, &b_muted);
-            self.draw_str(&target, insp.size_str, &f_bold, D2D_RECT_F { left: t1_r.left + 9.0, top: t1_r.top + 21.0, right: t1_r.right - 6.0, bottom: t1_r.bottom - 4.0 }, &b_text);
+            let thumb_opt = if !insp.is_dir && is_thumbnail_image_ext(&ext_low) {
+                self.get_async_path_bitmap(&target, insp.full_path, true, frame.notify_hwnd)
+            } else {
+                None
+            };
 
-            self.draw_str(&target, "КАТЕГОРИЯ", &f_tiny, D2D_RECT_F { left: t2_r.left + 9.0, top: t2_r.top + 5.0, right: t2_r.right - 6.0, bottom: t2_r.top + 21.0 }, &b_muted);
-            self.draw_str(&target, badge_s, &f_bold, D2D_RECT_F { left: t2_r.left + 9.0, top: t2_r.top + 21.0, right: t2_r.right - 6.0, bottom: t2_r.bottom - 4.0 }, &b_accent);
-
-            self.draw_str(&target, "ИЗМЕНЁН", &f_tiny, D2D_RECT_F { left: t3_r.left + 9.0, top: t3_r.top + 5.0, right: t3_r.right - 6.0, bottom: t3_r.top + 20.0 }, &b_muted);
-            self.draw_str(&target, insp.date_str, &f_bold, D2D_RECT_F { left: t3_r.left + 9.0, top: t3_r.top + 20.0, right: t3_r.right - 6.0, bottom: t3_r.bottom - 4.0 }, &b_text);
-
-            // Quick Preview Card
-            let prev_top = card_top + 178.0;
-            let prev_bot = (card_bot - 76.0).max(prev_top + 36.0);
-            if prev_bot <= card_bot - 70.0 {
-                let prev_r = D2D_RECT_F { left: ix0 + 10.0, top: prev_top, right: ix1 - 10.0, bottom: prev_bot };
+            let mut dy = body_top + 14.0;
+            if let Some(bmp) = thumb_opt {
+                let box_r = D2D_RECT_F { left: ix0 + 16.0, top: dy, right: ix1 - 16.0, bottom: dy + 132.0 };
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_r, radiusX: 9.0, radiusY: 9.0 }, &b_bar);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: box_r, radiusX: 8.0, radiusY: 8.0 }, &b_bar);
                 }
-                self.draw_str(&target, "БЫСТРОЕ ПРЕВЬЮ", &f_tiny, D2D_RECT_F { left: prev_r.left + 10.0, top: prev_r.top + 6.0, right: prev_r.right - 10.0, bottom: prev_r.top + 22.0 }, &b_accent);
-                self.draw_str(&target, insp.preview_text, &f_preview, D2D_RECT_F { left: prev_r.left + 10.0, top: prev_r.top + 24.0, right: prev_r.right - 10.0, bottom: prev_r.bottom - 8.0 }, &b_muted);
+                draw_bitmap_aspect_fit(&target, &bmp, D2D_RECT_F { left: box_r.left + 6.0, top: box_r.top + 6.0, right: box_r.right - 6.0, bottom: box_r.bottom - 6.0 }, 1.0);
+                dy += 142.0;
+            } else {
+                self.draw_entry_shell_icon(
+                    &target,
+                    Some(insp.full_path),
+                    insp.name,
+                    insp.is_dir,
+                    ix0 + 18.0,
+                    dy,
+                    44.0,
+                    1.0,
+                    frame.notify_hwnd,
+                );
+                dy += 54.0;
             }
 
-            // 3-Button Fluent Action Grid
-            let open_r = D2D_RECT_F { left: ix0 + 10.0, top: card_bot - 68.0, right: ix1 - 10.0, bottom: card_bot - 40.0 };
-            let act_l_r = D2D_RECT_F { left: ix0 + 10.0, top: card_bot - 34.0, right: mid_ix - 3.0, bottom: card_bot - 8.0 };
-            let act_r_r = D2D_RECT_F { left: mid_ix + 3.0, top: card_bot - 34.0, right: ix1 - 10.0, bottom: card_bot - 8.0 };
+            self.draw_str(
+                &target,
+                insp.name,
+                &f_bold,
+                D2D_RECT_F { left: ix0 + 18.0, top: dy, right: ix1 - 16.0, bottom: dy + 22.0 },
+                &b_text,
+            );
+            dy += 22.0;
+            let kind_display = if rich_kind == "Файл данных" && !insp.kind_label.is_empty() {
+                insp.kind_label
+            } else {
+                rich_kind
+            };
+            self.draw_str(
+                &target,
+                kind_display,
+                &f_small,
+                D2D_RECT_F { left: ix0 + 18.0, top: dy, right: ix1 - 16.0, bottom: dy + 19.0 },
+                &b_muted,
+            );
+            dy += 26.0;
+
             unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: open_r, radiusX: 8.0, radiusY: 8.0 }, &b_accent);
-                for ar in [act_l_r, act_r_r] {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ar, radiusX: 7.5, radiusY: 7.5 }, &b_surface_alt);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ar, radiusX: 7.5, radiusY: 7.5 }, &b_border, 1.0, None);
-                }
+                target.DrawLine(D2D_POINT_2F { x: ix0 + 18.0, y: dy }, D2D_POINT_2F { x: ix1 - 18.0, y: dy }, &b_border, 1.0, None);
             }
-            self.draw_str(&target, "Открыть (Enter)", &f_center, open_r, &b_on_accent);
+            dy += 10.0;
+
+            for (k, v) in [("Размер", insp.size_str), ("Изменён", insp.date_str)] {
+                self.draw_str(&target, k, &f_small, D2D_RECT_F { left: ix0 + 18.0, top: dy, right: ix0 + 96.0, bottom: dy + 22.0 }, &b_muted);
+                self.draw_str(&target, v, &f_small, D2D_RECT_F { left: ix0 + 98.0, top: dy, right: ix1 - 16.0, bottom: dy + 22.0 }, &b_text);
+                dy += 24.0;
+            }
+
+            dy += 6.0;
+            unsafe {
+                target.DrawLine(D2D_POINT_2F { x: ix0 + 18.0, y: dy }, D2D_POINT_2F { x: ix1 - 18.0, y: dy }, &b_border, 1.0, None);
+            }
+            dy += 10.0;
+
+            let prev_bot = (body_bot - 76.0).max(dy + 20.0);
+            if prev_bot > dy + 24.0 {
+                self.draw_str(
+                    &target,
+                    insp.preview_text,
+                    &f_preview,
+                    D2D_RECT_F { left: ix0 + 18.0, top: dy, right: ix1 - 16.0, bottom: prev_bot },
+                    &b_muted,
+                );
+            }
+
+            let mid_ix = (ix0 + ix1) * 0.5;
+            let open_r = D2D_RECT_F { left: ix0 + 16.0, top: body_bot - 68.0, right: ix1 - 16.0, bottom: body_bot - 40.0 };
+            let act_l_r = D2D_RECT_F { left: ix0 + 16.0, top: body_bot - 34.0, right: mid_ix - 3.0, bottom: body_bot - 8.0 };
+            let act_r_r = D2D_RECT_F { left: mid_ix + 3.0, top: body_bot - 34.0, right: ix1 - 16.0, bottom: body_bot - 8.0 };
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: open_r, radiusX: 6.5, radiusY: 6.5 }, &b_accent);
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: act_l_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: act_r_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
+            }
+            self.draw_str(&target, "Открыть", &f_center, open_r, &b_on_accent);
             self.draw_str(&target, ">_ Терминал", &f_csmall, act_l_r, &b_text);
             self.draw_str(&target, "Копия пути", &f_csmall, act_r_r, &b_text);
 
@@ -930,93 +1654,92 @@ impl Renderer {
             hits.push(HitRegion { left: act_r_r.left, top: act_r_r.top, right: act_r_r.right, bottom: act_r_r.bottom, is_titlebar_control: false, action: ClickAction::ContextItem(ContextAction::CopyPath) });
         }
 
-        // Toast Banner (above status bar)
+        // Toast Banner
         if let Some(toast_msg) = frame.toast {
             let tw = (toast_msg.chars().count() as f32 * 7.2 + 36.0).clamp(180.0, (w - 40.0).max(200.0));
             let tr = D2D_RECT_F {
                 left: (content_right - tw - 16.0).max(16.0),
-                top: body_bot - 46.0,
+                top: body_bot - 44.0,
                 right: (content_right - 16.0).max(200.0),
-                bottom: body_bot - 14.0,
+                bottom: body_bot - 12.0,
             };
             unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 10.0, radiusY: 10.0 }, &b_card);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 10.0, radiusY: 10.0 }, &b_accent, 1.2, None);
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_card);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_border_strong, 1.0, None);
             }
             self.draw_str(&target, toast_msg, &f_center, tr, &b_text);
         }
 
-        // 4. CLEAN FLUENT STATUS BAR
+        // ====================================================================
+        // 5. CLEAN WINDOWS 11 STATUS BAR
+        // ====================================================================
         unsafe {
-            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: h - STATUS_H, right: w, bottom: h }, &b_bar);
+            target.FillRectangle(&D2D_RECT_F { left: 0.0, top: h - STATUS_H, right: w, bottom: h }, &b_surface);
             target.DrawLine(D2D_POINT_2F { x: 0.0, y: h - STATUS_H }, D2D_POINT_2F { x: w, y: h - STATUS_H }, &b_border, 1.0, None);
         }
 
-        let active_pane = if let Some(ref sec) = frame.secondary {
-            if sec.active_pane {
-                sec
-            } else {
-                &frame.primary
-            }
-        } else {
-            &frame.primary
-        };
-        let vis_count = active_pane.visible_indices.len();
-        let dot_count = active_pane
-            .visible_indices
-            .iter()
-            .filter(|&&ei| {
-                active_pane
-                    .listing
-                    .entries
-                    .get(ei)
-                    .map(|e| e.is_hidden || active_pane.listing.name_of(e).starts_with('.'))
-                    .unwrap_or(false)
-            })
-            .count();
-        let sel_count = active_pane.selected_set.len();
-        let sel_name = active_pane
-            .selected_vis
-            .and_then(|vi| active_pane.visible_indices.get(vi))
-            .and_then(|&ei| active_pane.listing.entries.get(ei))
-            .map(|e| active_pane.listing.name_of(e))
-            .unwrap_or("нет");
-
         let mut st = std::mem::take(&mut self.status_buf);
         st.clear();
-        if sel_count > 1 {
-            let _ = write!(st, "{} объектов  •  Выбрано: {} шт.  •  Ctrl+C / Del / ПКМ", vis_count, sel_count);
-        } else if dot_count > 0 {
-            let _ = write!(st, "{} объектов (скрытых .dot: {})  •  Выбрано: {}", vis_count, dot_count, sel_name);
+        if on_this_pc {
+            let _ = write!(
+                st,
+                "Устройств и дисков: {}  |  Закреплённых папок: {}",
+                frame.drives.len(),
+                frame.favorites.len()
+            );
         } else {
-            let _ = write!(st, "{} объектов  •  Выбрано: {}", vis_count, sel_name);
+            let vis_count = active_pane.visible_indices.len();
+            let sel_count = active_pane.selected_set.len();
+            if sel_count > 1 {
+                let _ = write!(st, "Элементов: {}   |   Выбрано элементов: {}", vis_count, sel_count);
+            } else if let Some(sel_e) = active_pane
+                .selected_vis
+                .and_then(|vi| active_pane.visible_indices.get(vi))
+                .and_then(|&ei| active_pane.listing.entries.get(ei))
+            {
+                let sname = active_pane.listing.name_of(sel_e);
+                if sel_e.is_dir {
+                    let _ = write!(st, "Элементов: {}   |   Выбрано: {}", vis_count, sname);
+                } else {
+                    let mut sb = String::new();
+                    format_size(sel_e.size, false, &mut sb);
+                    let _ = write!(st, "Элементов: {}   |   Выбрано: {} ({})", vis_count, sname, sb);
+                }
+            } else {
+                let _ = write!(st, "Элементов: {}", vis_count);
+            }
         }
-        self.draw_str(&target, &st, &f_small, D2D_RECT_F { left: 16.0, top: h - STATUS_H, right: w * 0.58, bottom: h }, &b_muted);
+        self.draw_str(&target, &st, &f_small, D2D_RECT_F { left: 16.0, top: h - STATUS_H, right: w * 0.62, bottom: h }, &b_muted);
 
         st.clear();
         let arena_kb = active_pane.listing.arena_bytes() as f64 / 1024.0;
-        let _ = write!(
-            st,
-            "{} · {} · Arena {:.0} KB · RAM {:.1} MB",
-            frame.settings.theme.label(),
-            frame.settings.backdrop.label(),
-            arena_kb,
-            current_private_or_ws_mb()
-        );
-        self.draw_str(&target, &st, &f_right, D2D_RECT_F { left: w * 0.44, top: h - STATUS_H, right: w - 16.0, bottom: h }, &b_accent);
+        if on_this_pc {
+            let _ = write!(
+                st,
+                "{} · {} · RAM {:.1} MB",
+                frame.settings.theme.label(),
+                frame.settings.backdrop.label(),
+                current_private_or_ws_mb()
+            );
+        } else {
+            let _ = write!(
+                st,
+                "{} · {} · Arena {:.0} KB · RAM {:.1} MB",
+                frame.settings.theme.label(),
+                frame.settings.backdrop.label(),
+                arena_kb,
+                current_private_or_ws_mb()
+            );
+        }
+        self.draw_str(&target, &st, &f_right, D2D_RECT_F { left: w * 0.60, top: h - STATUS_H, right: w - 16.0, bottom: h }, &b_muted);
         self.status_buf = st;
 
-        // 5. RIGHT-CLICK CONTEXT MENU OVERLAY
         if let Some(ref cm) = frame.context_menu {
             self.draw_context_menu(&target, w, h, cm, &b_card, &b_soft, &b_border, &b_text, &b_muted, &b_danger, &f_small, &f_right, hits);
         }
-
-        // 6. RENAME / CREATE PROMPT DIALOG
         if let Some(ref pr) = frame.prompt {
             self.draw_prompt_modal(&target, w, h, pr, &b_card, &b_pill, &b_soft, &b_accent, &b_border, &b_text, &f_bold, &f_small, &f_center, hits);
         }
-
-        // 7. SETTINGS MODAL
         if frame.settings_open {
             self.draw_settings_modal(
                 &target, w, h, frame.settings, frame.recording_hotkey, frame.update_btn_label, frame.update_available,
@@ -1028,8 +1751,617 @@ impl Renderer {
         if hr.is_err() {
             self.target = None;
             self.loaded_theme = None;
+            self.shell_ext_cache.clear();
+            self.async_bmp_cache.clear();
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_this_pc_dashboard(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        pane_id: usize,
+        favorites: &[FavoriteItem],
+        drives: &[DriveInfo],
+        bounds: D2D_RECT_F,
+        notify_hwnd: HWND,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        let b_text = self.brush_text.as_ref().unwrap().clone();
+        let b_muted = self.brush_muted.as_ref().unwrap().clone();
+        let b_accent = self.brush_accent.as_ref().unwrap().clone();
+        let b_danger = self.brush_danger.as_ref().unwrap().clone();
+        let b_surface = self.brush_surface.as_ref().unwrap().clone();
+        let b_pill = self.brush_pill.as_ref().unwrap().clone();
+        let b_border = self.brush_border.as_ref().unwrap().clone();
+        let b_hover = self.brush_hover.as_ref().unwrap().clone();
+        let f_section = self.section_format.clone();
+        let f_bold = self.bold_format.clone();
+        let f_small = self.small_format.clone();
+
+        unsafe {
+            target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let pad_x = 22.0;
+        let avail_w = (bounds.right - bounds.left - pad_x * 2.0).max(160.0);
+        let mut cy = bounds.top + 16.0;
+
+        // Section 1: Устройства и диски (N)
+        let drv_hdr = format!("▾   Устройства и диски ({})", drives.len());
+        self.draw_str(
+            target,
+            &drv_hdr,
+            &f_section,
+            D2D_RECT_F { left: bounds.left + pad_x, top: cy, right: bounds.right - pad_x, bottom: cy + 26.0 },
+            &b_text,
+        );
+        cy += 34.0;
+
+        let drv_cols = if avail_w >= 820.0 {
+            3usize
+        } else if avail_w >= 500.0 {
+            2usize
+        } else {
+            1usize
+        };
+        let gap = 12.0;
+        let tile_w = ((avail_w - gap * (drv_cols.saturating_sub(1) as f32)) / (drv_cols as f32)).max(160.0);
+        let tile_h = 78.0;
+
+        for (i, drv) in drives.iter().enumerate() {
+            let row = i / drv_cols;
+            let col = i % drv_cols;
+            let tx = bounds.left + pad_x + (col as f32) * (tile_w + gap);
+            let ty = cy + (row as f32) * (tile_h + gap);
+            let tr = D2D_RECT_F { left: tx, top: ty, right: tx + tile_w, bottom: ty + tile_h };
+
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_surface);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+            }
+
+            self.draw_entry_shell_icon(
+                target,
+                Some(&drv.path),
+                &drv.label,
+                true,
+                tx + 14.0,
+                ty + 18.0,
+                40.0,
+                1.0,
+                notify_hwnd,
+            );
+
+            let title = format!("{} ({})", drv.volume_name, drv.label);
+            self.draw_str(
+                target,
+                &title,
+                &f_bold,
+                D2D_RECT_F { left: tx + 66.0, top: ty + 10.0, right: tr.right - 14.0, bottom: ty + 30.0 },
+                &b_text,
+            );
+
+            // Authentic Windows 11 Drive capacity bar
+            let bar_bg = D2D_RECT_F { left: tx + 66.0, top: ty + 35.0, right: (tr.right - 14.0).max(tx + 90.0), bottom: ty + 43.0 };
+            let fill_w = (bar_bg.right - bar_bg.left) * drv.used_ratio.clamp(0.03, 1.0);
+            let bar_fg = D2D_RECT_F { left: bar_bg.left, top: bar_bg.top, right: bar_bg.left + fill_w, bottom: bar_bg.bottom };
+            let is_high = drv.used_ratio > 0.85;
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 4.0, radiusY: 4.0 }, &b_pill);
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 4.0, radiusY: 4.0 }, if is_high { &b_danger } else { &b_accent });
+            }
+
+            self.draw_str(
+                target,
+                &drv.free_line,
+                &f_small,
+                D2D_RECT_F { left: tx + 66.0, top: ty + 47.0, right: tr.right - 14.0, bottom: ty + 68.0 },
+                &b_muted,
+            );
+
+            if tr.bottom > bounds.top && tr.top < bounds.bottom {
+                hits.push(HitRegion {
+                    left: tr.left,
+                    top: tr.top.max(bounds.top),
+                    right: tr.right,
+                    bottom: tr.bottom.min(bounds.bottom),
+                    is_titlebar_control: false,
+                    action: ClickAction::SelectThisPcPath {
+                        pane: pane_id,
+                        path: drv.path.clone(),
+                    },
+                });
+            }
+        }
+
+        let drv_rows = (drives.len() + drv_cols - 1) / drv_cols;
+        cy += (drv_rows as f32) * (tile_h + gap) + 18.0;
+
+        // Section 2: Быстрый доступ (Pinned Folders)
+        if !favorites.is_empty() && cy + 40.0 < bounds.bottom {
+            let fav_hdr = format!("▾   Быстрый доступ ({})", favorites.len());
+            self.draw_str(
+                target,
+                &fav_hdr,
+                &f_section,
+                D2D_RECT_F { left: bounds.left + pad_x, top: cy, right: bounds.right - pad_x, bottom: cy + 26.0 },
+                &b_text,
+            );
+            cy += 34.0;
+
+            let fav_cols = if avail_w >= 820.0 {
+                4usize
+            } else if avail_w >= 560.0 {
+                3usize
+            } else {
+                2usize
+            };
+            let f_w = ((avail_w - gap * (fav_cols.saturating_sub(1) as f32)) / (fav_cols as f32)).max(130.0);
+            let f_h = 58.0;
+
+            for (i, fav) in favorites.iter().enumerate() {
+                let row = i / fav_cols;
+                let col = i % fav_cols;
+                let fx = bounds.left + pad_x + (col as f32) * (f_w + gap);
+                let fy = cy + (row as f32) * (f_h + gap);
+                let fr = D2D_RECT_F { left: fx, top: fy, right: fx + f_w, bottom: fy + f_h };
+
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 }, &b_hover);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+                }
+
+                self.draw_entry_shell_icon(
+                    target,
+                    Some(&fav.path),
+                    fav.label,
+                    true,
+                    fx + 12.0,
+                    fy + 13.0,
+                    32.0,
+                    1.0,
+                    notify_hwnd,
+                );
+                self.draw_str(
+                    target,
+                    fav.label,
+                    &f_bold,
+                    D2D_RECT_F { left: fx + 54.0, top: fy + 9.0, right: fr.right - 10.0, bottom: fy + 30.0 },
+                    &b_text,
+                );
+                self.draw_str(
+                    target,
+                    "Закреплённая папка",
+                    &f_small,
+                    D2D_RECT_F { left: fx + 54.0, top: fy + 29.0, right: fr.right - 10.0, bottom: fy + 49.0 },
+                    &b_muted,
+                );
+
+                if fr.bottom > bounds.top && fr.top < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: fr.left,
+                        top: fr.top.max(bounds.top),
+                        right: fr.right,
+                        bottom: fr.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectThisPcPath {
+                            pane: pane_id,
+                            path: fav.path.clone(),
+                        },
+                    });
+                }
+            }
+        }
+
+        unsafe {
+            target.PopAxisAlignedClip();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pane(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        pane_id: usize,
+        pane: &PaneRenderData,
+        favorites: &[FavoriteItem],
+        drives: &[DriveInfo],
+        mode: ViewMode,
+        icon_scale: f32,
+        sort_col: SortColumn,
+        sort_asc: bool,
+        bounds: D2D_RECT_F,
+        show_pane_path_bar: bool,
+        notify_hwnd: HWND,
+        hits: &mut Vec<HitRegion>,
+    ) {
+        let b_text = self.brush_text.as_ref().unwrap().clone();
+        let b_muted = self.brush_muted.as_ref().unwrap().clone();
+        let b_accent = self.brush_accent.as_ref().unwrap().clone();
+        let b_soft = self.brush_accent_soft.as_ref().unwrap().clone();
+        let b_hover = self.brush_hover.as_ref().unwrap().clone();
+        let b_bar = self.brush_bar.as_ref().unwrap().clone();
+        let b_surface = self.brush_surface.as_ref().unwrap().clone();
+        let b_border = self.brush_border.as_ref().unwrap().clone();
+        let b_border_strong = self.brush_border_strong.as_ref().unwrap().clone();
+
+        let f_text = self.text_format.clone();
+        let f_bold = self.bold_format.clone();
+        let f_small = self.small_format.clone();
+        let f_tiny = self.tiny_upper_format.clone();
+        let f_right = self.right_format.clone();
+
+        let mut list_top = bounds.top;
+        let pw = (bounds.right - bounds.left).max(80.0);
+
+        if show_pane_path_bar {
+            let p_str = if is_this_pc_path(&pane.listing.current_path) {
+                "💻 Этот компьютер".to_string()
+            } else {
+                pane.listing.current_path.to_string_lossy().into_owned()
+            };
+            let hdr_r = D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: list_top + 28.0 };
+            unsafe {
+                target.FillRectangle(&hdr_r, if pane.active_pane { &b_soft } else { &b_surface });
+                target.DrawLine(
+                    D2D_POINT_2F { x: bounds.left, y: list_top + 28.0 },
+                    D2D_POINT_2F { x: bounds.right, y: list_top + 28.0 },
+                    &b_border,
+                    1.0,
+                    None,
+                );
+            }
+            self.draw_str(
+                target,
+                &p_str,
+                if pane.active_pane { &f_bold } else { &f_small },
+                D2D_RECT_F { left: bounds.left + 14.0, top: list_top, right: bounds.right - 14.0, bottom: list_top + 28.0 },
+                if pane.active_pane { &b_accent } else { &b_muted },
+            );
+            hits.push(HitRegion {
+                left: hdr_r.left,
+                top: hdr_r.top,
+                right: hdr_r.right,
+                bottom: hdr_r.bottom,
+                is_titlebar_control: false,
+                action: ClickAction::FocusPane(pane_id),
+            });
+            list_top += 28.0;
+        }
+
+        if is_this_pc_path(&pane.listing.current_path) {
+            self.draw_this_pc_dashboard(
+                target,
+                pane_id,
+                favorites,
+                drives,
+                D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom },
+                notify_hwnd,
+                hits,
+            );
+            return;
+        }
+
+        let is_bench = pane.listing.current_path.as_os_str() == "benchmark://50k-virtual-entries";
+
+        if mode == ViewMode::List {
+            let col_bot = list_top + COL_HEADER_H;
+            let show_date = pw >= 420.0;
+            let show_type = pw >= 600.0;
+            let arrow = if sort_asc { "  ˄" } else { "  ˅" };
+            let name_hdr = if sort_col == SortColumn::Name { format!("Имя{}", arrow) } else { "Имя".to_string() };
+            let date_hdr = if sort_col == SortColumn::Date { format!("Дата изменения{}", arrow) } else { "Дата изменения".to_string() };
+            let size_hdr = if sort_col == SortColumn::Size { format!("Размер{}", arrow) } else { "Размер".to_string() };
+
+            // Authentic Windows 11 Details column layout: Имя | Дата изменения | Тип | Размер
+            let size_l = bounds.right - 106.0;
+            let type_l = if show_type { size_l - 156.0 } else { size_l };
+            let date_l = if show_date { type_l - 144.0 } else { type_l };
+
+            let name_r = D2D_RECT_F { left: bounds.left + 44.0, top: list_top, right: (date_l - 12.0).max(bounds.left + 120.0), bottom: col_bot };
+            self.draw_str(target, &name_hdr, &f_small, name_r, if sort_col == SortColumn::Name { &b_text } else { &b_muted });
+            hits.push(HitRegion { left: bounds.left + 10.0, top: list_top, right: name_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Name) });
+
+            if show_date {
+                let date_r = D2D_RECT_F { left: date_l, top: list_top, right: type_l - 8.0, bottom: col_bot };
+                self.draw_str(target, &date_hdr, &f_small, date_r, if sort_col == SortColumn::Date { &b_text } else { &b_muted });
+                hits.push(HitRegion { left: date_r.left, top: list_top, right: date_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Date) });
+            }
+            if show_type {
+                self.draw_str(target, "Тип", &f_small, D2D_RECT_F { left: type_l, top: list_top, right: size_l - 8.0, bottom: col_bot }, &b_muted);
+            }
+            let size_r = D2D_RECT_F { left: size_l, top: list_top, right: bounds.right - 18.0, bottom: col_bot };
+            self.draw_str(target, &size_hdr, &f_right, size_r, if sort_col == SortColumn::Size { &b_text } else { &b_muted });
+            hits.push(HitRegion { left: size_r.left, top: list_top, right: bounds.right - 8.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Size) });
+
+            unsafe {
+                // Subtle Windows 11 column header dividers
+                for sep_x in [date_l - 6.0, type_l - 6.0, size_l - 6.0] {
+                    if sep_x > bounds.left + 120.0 && sep_x < bounds.right - 40.0 {
+                        target.DrawLine(
+                            D2D_POINT_2F { x: sep_x, y: list_top + 7.0 },
+                            D2D_POINT_2F { x: sep_x, y: col_bot - 7.0 },
+                            &b_border,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+                target.DrawLine(D2D_POINT_2F { x: bounds.left, y: col_bot }, D2D_POINT_2F { x: bounds.right, y: col_bot }, &b_border, 1.0, None);
+            }
+            list_top = col_bot + 2.0;
+
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom },
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+
+            let row_h = row_h_for_scale(self.loaded_font_scale, icon_scale);
+            let total = pane.visible_indices.len();
+            let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
+            let vis_rows = (((bounds.bottom - list_top) / row_h).ceil() as usize) + 2;
+            let end_vis = (first_vis + vis_rows).min(total);
+            let icon_px = (20.0 * icon_scale.clamp(0.85, 1.40)).round();
+            let text_left_off = 22.0 + icon_px + 10.0;
+
+            for vi in first_vis..end_vis {
+                let ei = pane.visible_indices[vi];
+                let entry = &pane.listing.entries[ei];
+                let ename = pane.listing.name_of(entry);
+                let (_badge_s, kind_s, is_dimmed, _is_special) =
+                    classify_entry(ename, entry.is_dir, entry.is_hidden);
+
+                let y = list_top + (vi as f32) * row_h - pane.scroll_y;
+                let row_r = D2D_RECT_F { left: bounds.left + 8.0, top: y + 1.0, right: bounds.right - 12.0, bottom: y + row_h - 1.0 };
+                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
+
+                unsafe {
+                    if is_sel {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 5.5, radiusY: 5.5 }, &b_soft);
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: row_r.left, top: row_r.top + 6.0, right: row_r.left + 3.0, bottom: row_r.bottom - 6.0 },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            &b_accent,
+                        );
+                    } else if pane.hover_vis == Some(vi) {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 5.5, radiusY: 5.5 }, &b_hover);
+                    }
+                }
+
+                let full_p_opt = if !is_bench && (entry.is_dir || ename.ends_with(".exe") || ename.ends_with(".lnk") || ename.ends_with(".ico")) {
+                    Some(pane.listing.current_path.join(ename))
+                } else {
+                    None
+                };
+                self.draw_entry_shell_icon(
+                    target,
+                    full_p_opt.as_deref(),
+                    ename,
+                    entry.is_dir,
+                    bounds.left + 16.0,
+                    y + (row_h - icon_px) * 0.5,
+                    icon_px,
+                    if is_dimmed && !is_sel { 0.58 } else { 1.0 },
+                    notify_hwnd,
+                );
+
+                let name_right = if show_date {
+                    date_l - 10.0
+                } else if show_type {
+                    type_l - 10.0
+                } else {
+                    size_l - 10.0
+                };
+                self.draw_str(
+                    target,
+                    ename,
+                    &f_text,
+                    D2D_RECT_F { left: bounds.left + text_left_off, top: y, right: name_right.max(bounds.left + 84.0), bottom: y + row_h },
+                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                );
+
+                if show_date {
+                    let mut dbuf = std::mem::take(&mut self.date_buf);
+                    format_date(entry.modified_secs, &mut dbuf);
+                    self.draw_str(target, &dbuf, &f_small, D2D_RECT_F { left: date_l, top: y, right: type_l - 8.0, bottom: y + row_h }, &b_muted);
+                    self.date_buf = dbuf;
+                }
+
+                if show_type {
+                    self.draw_str(target, kind_s, &f_small, D2D_RECT_F { left: type_l, top: y, right: size_l - 8.0, bottom: y + row_h }, &b_muted);
+                }
+
+                if !entry.is_dir {
+                    let mut sbuf = std::mem::take(&mut self.size_buf);
+                    format_size(entry.size, false, &mut sbuf);
+                    self.draw_str(target, &sbuf, &f_right, D2D_RECT_F { left: size_l, top: y, right: bounds.right - 18.0, bottom: y + row_h }, &b_muted);
+                    self.size_buf = sbuf;
+                }
+
+                if y + row_h > list_top && y < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: row_r.left,
+                        top: row_r.top.max(list_top),
+                        right: row_r.right,
+                        bottom: row_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+            }
+
+            // Thin Windows 11 Scrollbar Thumb
+            let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
+            let content_h = (total as f32) * row_h;
+            if content_h > avail_h + 2.0 {
+                let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
+                let max_sc = (content_h - avail_h).max(1.0);
+                let ratio = (pane.scroll_y / max_sc).clamp(0.0, 1.0);
+                let ty = list_top + 3.0 + ratio * (avail_h - thumb_h);
+                let sb_r = D2D_RECT_F { left: bounds.right - 6.5, top: ty, right: bounds.right - 3.0, bottom: ty + thumb_h };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sb_r, radiusX: 1.8, radiusY: 1.8 }, &b_muted);
+                }
+            }
+
+            unsafe {
+                target.PopAxisAlignedClip();
+            }
+        } else {
+            // ================================================================
+            // WINDOWS 11 TILES / GALLERY GRID WITH LIVE PHOTO THUMBNAILS
+            // ================================================================
+            list_top += 12.0;
+            unsafe {
+                target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            let (card_w, card_h) = grid_card_dims(icon_scale);
+            let cols = (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1);
+            let step_y = card_h + GRID_GAP;
+            let total = pane.visible_indices.len();
+            let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
+            let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
+            let start_vi = first_row * cols;
+            let end_vi = ((first_row + vis_rows) * cols).min(total);
+            let big_icon = (46.0 * icon_scale.clamp(0.85, 1.45)).round();
+
+            for vi in start_vi..end_vi {
+                let row = vi / cols;
+                let col = vi % cols;
+                let cx = bounds.left + 14.0 + (col as f32) * (card_w + GRID_GAP);
+                let cy = list_top + (row as f32) * step_y - pane.scroll_y;
+                let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
+                let is_sel = pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi);
+
+                let ei = pane.visible_indices[vi];
+                let entry = &pane.listing.entries[ei];
+                let ename = pane.listing.name_of(entry);
+                let (_badge_s, kind_s, is_dimmed, _is_special) =
+                    classify_entry(ename, entry.is_dir, entry.is_hidden);
+
+                unsafe {
+                    if is_sel {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 8.0, radiusY: 8.0 }, &b_border_strong, 1.2, None);
+                    } else if pane.hover_vis == Some(vi) {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 8.0, radiusY: 8.0 }, &b_hover);
+                    } else {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 8.0, radiusY: 8.0 }, &b_surface);
+                    }
+                }
+
+                let ext_low = if entry.is_dir {
+                    String::new()
+                } else {
+                    ename
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+
+                let preview_zone_h = card_h * 0.64;
+                let full_path_opt = if !is_bench {
+                    Some(pane.listing.current_path.join(ename))
+                } else {
+                    None
+                };
+
+                let live_thumb = if !entry.is_dir && is_thumbnail_image_ext(&ext_low) {
+                    full_path_opt
+                        .as_deref()
+                        .and_then(|p| self.get_async_path_bitmap(target, p, true, notify_hwnd))
+                } else {
+                    None
+                };
+
+                if let Some(bmp) = live_thumb {
+                    let frame_r = D2D_RECT_F {
+                        left: cx + 8.0,
+                        top: cy + 8.0,
+                        right: cx + card_w - 8.0,
+                        bottom: cy + preview_zone_h,
+                    };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: frame_r, radiusX: 6.0, radiusY: 6.0 }, &b_bar);
+                    }
+                    draw_bitmap_aspect_fit(
+                        target,
+                        &bmp,
+                        D2D_RECT_F {
+                            left: frame_r.left + 3.0,
+                            top: frame_r.top + 3.0,
+                            right: frame_r.right - 3.0,
+                            bottom: frame_r.bottom - 3.0,
+                        },
+                        if is_dimmed && !is_sel { 0.68 } else { 1.0 },
+                    );
+                } else {
+                    self.draw_entry_shell_icon(
+                        target,
+                        full_path_opt.as_deref(),
+                        ename,
+                        entry.is_dir,
+                        cx + (card_w - big_icon) * 0.5,
+                        cy + (preview_zone_h - big_icon) * 0.5 + 4.0,
+                        big_icon,
+                        if is_dimmed && !is_sel { 0.58 } else { 1.0 },
+                        notify_hwnd,
+                    );
+                }
+
+                self.draw_str(
+                    target,
+                    ename,
+                    &f_bold,
+                    D2D_RECT_F { left: cx + 10.0, top: cy + preview_zone_h + 2.0, right: cx + card_w - 10.0, bottom: cy + card_h - 20.0 },
+                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                );
+
+                if entry.is_dir {
+                    self.draw_str(
+                        target,
+                        kind_s,
+                        &f_tiny,
+                        D2D_RECT_F { left: cx + 10.0, top: cy + card_h - 21.0, right: cx + card_w - 10.0, bottom: cy + card_h - 5.0 },
+                        &b_muted,
+                    );
+                } else {
+                    let mut sbuf = std::mem::take(&mut self.size_buf);
+                    format_size(entry.size, false, &mut sbuf);
+                    self.draw_str(
+                        target,
+                        &sbuf,
+                        &f_tiny,
+                        D2D_RECT_F { left: cx + 10.0, top: cy + card_h - 21.0, right: cx + card_w - 10.0, bottom: cy + card_h - 5.0 },
+                        &b_muted,
+                    );
+                    self.size_buf = sbuf;
+                }
+
+                if cy + card_h > bounds.top && cy < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: card_r.left,
+                        top: card_r.top.max(bounds.top),
+                        right: card_r.right,
+                        bottom: card_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+            }
+
+            unsafe {
+                target.PopAxisAlignedClip();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1059,8 +2391,8 @@ impl Renderer {
 
         let card_r = D2D_RECT_F { left: mx, top: my, right: mx + mw, bottom: my + mh };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 12.0, radiusY: 12.0 }, b_card);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 12.0, radiusY: 12.0 }, b_border, 1.2, None);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_card);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_border, 1.0, None);
         }
 
         let mut cy = my + 6.0;
@@ -1080,7 +2412,7 @@ impl Renderer {
             let r = D2D_RECT_F { left: mx + 6.0, top: cy, right: mx + mw - 6.0, bottom: cy + item_h };
             if cm.hover_idx == Some(idx) {
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, b_soft);
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 }, b_soft);
                 }
             }
             self.draw_str(
@@ -1135,16 +2467,16 @@ impl Renderer {
         let my = (h - mh) * 0.45;
         let card_r = D2D_RECT_F { left: mx, top: my, right: mx + mw, bottom: my + mh };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 14.0, radiusY: 14.0 }, b_card);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 14.0, radiusY: 14.0 }, b_border, 1.2, None);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 12.0, radiusY: 12.0 }, b_card);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 12.0, radiusY: 12.0 }, b_border, 1.0, None);
         }
 
         self.draw_str(target, pr.title, f_bold, D2D_RECT_F { left: mx + 18.0, top: my + 12.0, right: mx + mw - 18.0, bottom: my + 38.0 }, b_text);
 
         let inp_r = D2D_RECT_F { left: mx + 18.0, top: my + 46.0, right: mx + mw - 18.0, bottom: my + 82.0 };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 8.0, radiusY: 8.0 }, b_accent, 1.2, None);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 6.5, radiusY: 6.5 }, b_pill);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 6.5, radiusY: 6.5 }, b_accent, 1.2, None);
         }
         let with_caret = format!("{}|", pr.input);
         self.draw_str(target, &with_caret, f_small, D2D_RECT_F { left: inp_r.left + 10.0, top: inp_r.top, right: inp_r.right - 10.0, bottom: inp_r.bottom }, b_text);
@@ -1152,322 +2484,14 @@ impl Renderer {
         let ok_r = D2D_RECT_F { left: mx + mw - 190.0, top: my + 98.0, right: mx + mw - 104.0, bottom: my + 130.0 };
         let cancel_r = D2D_RECT_F { left: mx + mw - 96.0, top: my + 98.0, right: mx + mw - 18.0, bottom: my + 130.0 };
         unsafe {
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ok_r, radiusX: 8.0, radiusY: 8.0 }, b_soft);
-            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cancel_r, radiusX: 8.0, radiusY: 8.0 }, b_pill);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ok_r, radiusX: 6.5, radiusY: 6.5 }, b_soft);
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cancel_r, radiusX: 6.5, radiusY: 6.5 }, b_pill);
         }
         self.draw_str(target, "Готово", f_center, ok_r, b_text);
         self.draw_str(target, "Отмена", f_center, cancel_r, b_text);
 
         hits.push(HitRegion { left: ok_r.left, top: ok_r.top, right: ok_r.right, bottom: ok_r.bottom, is_titlebar_control: false, action: ClickAction::PromptConfirm });
         hits.push(HitRegion { left: cancel_r.left, top: cancel_r.top, right: cancel_r.right, bottom: cancel_r.bottom, is_titlebar_control: false, action: ClickAction::PromptCancel });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_pane(
-        &mut self,
-        target: &ID2D1HwndRenderTarget,
-        pane_id: usize,
-        pane: &PaneRenderData,
-        mode: ViewMode,
-        icon_scale: f32,
-        sort_col: SortColumn,
-        sort_asc: bool,
-        bounds: D2D_RECT_F,
-        show_pane_path_bar: bool,
-        hits: &mut Vec<HitRegion>,
-    ) {
-        let b_text = self.brush_text.as_ref().unwrap().clone();
-        let b_muted = self.brush_muted.as_ref().unwrap().clone();
-        let b_accent = self.brush_accent.as_ref().unwrap().clone();
-        let b_soft = self.brush_accent_soft.as_ref().unwrap().clone();
-        let b_ffront = self.brush_folder_front.as_ref().unwrap().clone();
-        let b_fback = self.brush_folder_back.as_ref().unwrap().clone();
-        let b_fdim = self.brush_folder_dim.as_ref().unwrap().clone();
-        let b_hover = self.brush_hover.as_ref().unwrap().clone();
-        let b_bar = self.brush_bar.as_ref().unwrap().clone();
-        let b_surface_alt = self.brush_surface_alt.as_ref().unwrap().clone();
-        let b_pill = self.brush_pill.as_ref().unwrap().clone();
-        let b_border = self.brush_border.as_ref().unwrap().clone();
-        let b_border_strong = self.brush_border_strong.as_ref().unwrap().clone();
-
-        let f_text = self.text_format.clone();
-        let f_bold = self.bold_format.clone();
-        let f_small = self.small_format.clone();
-        let f_tiny = self.tiny_upper_format.clone();
-        let f_csmall = self.center_small_format.clone();
-        let f_right = self.right_format.clone();
-
-        let mut list_top = bounds.top;
-        let pw = (bounds.right - bounds.left).max(80.0);
-
-        if show_pane_path_bar {
-            let p_str = pane.listing.current_path.to_string_lossy();
-            let hdr_r = D2D_RECT_F { left: bounds.left + 2.0, top: list_top + 2.0, right: bounds.right - 2.0, bottom: list_top + 26.0 };
-            if pane.active_pane {
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hdr_r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
-                }
-            }
-            self.draw_str(target, &p_str, &f_small, D2D_RECT_F { left: bounds.left + 12.0, top: list_top, right: bounds.right - 12.0, bottom: list_top + 26.0 }, if pane.active_pane { &b_accent } else { &b_muted });
-            hits.push(HitRegion { left: hdr_r.left, top: hdr_r.top, right: hdr_r.right, bottom: hdr_r.bottom, is_titlebar_control: false, action: ClickAction::FocusPane(pane_id) });
-            list_top += 26.0;
-        }
-
-        if mode == ViewMode::List {
-            let col_bot = list_top + COL_HEADER_H;
-            let show_date = pw >= 400.0;
-            let show_type = pw >= 530.0;
-            let arrow = if sort_asc { " ▲" } else { " ▼" };
-            let name_hdr = if sort_col == SortColumn::Name { format!("Имя{}", arrow) } else { "Имя".to_string() };
-            let date_hdr = if sort_col == SortColumn::Date { format!("Изменён{}", arrow) } else { "Изменён".to_string() };
-            let size_hdr = if sort_col == SortColumn::Size { format!("Размер{}", arrow) } else { "Размер".to_string() };
-
-            // Balanced column positions eliminating the wide empty gap
-            let size_l = bounds.right - 108.0;
-            let date_l = bounds.right - 242.0;
-            let type_l = (bounds.left + pw * 0.48).min(date_l - 88.0).max(bounds.left + 190.0);
-
-            unsafe {
-                let hdr_bg = D2D_RECT_F { left: bounds.left + 1.0, top: list_top + 1.0, right: bounds.right - 1.0, bottom: col_bot };
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hdr_bg, radiusX: 11.0, radiusY: 11.0 }, &b_bar);
-            }
-
-            let name_r = D2D_RECT_F { left: bounds.left + 44.0, top: list_top, right: bounds.left + 210.0, bottom: col_bot };
-            self.draw_str(target, &name_hdr, &f_small, name_r, if sort_col == SortColumn::Name { &b_accent } else { &b_muted });
-            hits.push(HitRegion { left: bounds.left + 10.0, top: list_top, right: bounds.left + 210.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Name) });
-
-            if show_type {
-                self.draw_str(target, "Тип", &f_small, D2D_RECT_F { left: type_l, top: list_top, right: type_l + 80.0, bottom: col_bot }, &b_muted);
-            }
-            if show_date {
-                let date_r = D2D_RECT_F { left: date_l, top: list_top, right: size_l - 6.0, bottom: col_bot };
-                self.draw_str(target, &date_hdr, &f_small, date_r, if sort_col == SortColumn::Date { &b_accent } else { &b_muted });
-                hits.push(HitRegion { left: date_r.left, top: list_top, right: date_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Date) });
-            }
-            let size_r = D2D_RECT_F { left: size_l, top: list_top, right: bounds.right - 18.0, bottom: col_bot };
-            self.draw_str(target, &size_hdr, &f_right, size_r, if sort_col == SortColumn::Size { &b_accent } else { &b_muted });
-            hits.push(HitRegion { left: size_r.left, top: list_top, right: bounds.right - 8.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Size) });
-            unsafe {
-                target.DrawLine(D2D_POINT_2F { x: bounds.left + 6.0, y: col_bot }, D2D_POINT_2F { x: bounds.right - 6.0, y: col_bot }, &b_border, 1.0, None);
-            }
-            list_top = col_bot + 4.0;
-
-            unsafe {
-                target.PushAxisAlignedClip(&D2D_RECT_F { left: bounds.left + 1.0, top: list_top, right: bounds.right - 1.0, bottom: bounds.bottom - 2.0 }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
-
-            let row_h = row_h_for_scale(self.loaded_font_scale, icon_scale);
-            let total = pane.visible_indices.len();
-            let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
-            let vis_rows = (((bounds.bottom - list_top) / row_h).ceil() as usize) + 2;
-            let end_vis = (first_vis + vis_rows).min(total);
-            let list_icon_s = (0.94 * icon_scale).clamp(0.85, 1.45);
-            let text_left_off = 24.0 + 22.0 * list_icon_s;
-
-            for vi in first_vis..end_vis {
-                let ei = pane.visible_indices[vi];
-                let entry = &pane.listing.entries[ei];
-                let ename = pane.listing.name_of(entry);
-                let (badge_s, _kind_s, is_dimmed, is_special) = classify_entry(ename, entry.is_dir, entry.is_hidden);
-
-                let y = list_top + (vi as f32) * row_h - pane.scroll_y;
-                let row_r = D2D_RECT_F { left: bounds.left + 6.0, top: y + 1.5, right: bounds.right - 12.0, bottom: y + row_h - 1.5 };
-                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
-
-                unsafe {
-                    if is_sel {
-                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 7.5, radiusY: 7.5 }, &b_soft);
-                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 7.5, radiusY: 7.5 }, &b_border_strong, 1.0, None);
-                        // Fluent left vertical accent marker
-                        target.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: row_r.left + 1.5, top: row_r.top + 5.0, right: row_r.left + 4.5, bottom: row_r.bottom - 5.0 },
-                                radiusX: 1.5,
-                                radiusY: 1.5,
-                            },
-                            &b_accent,
-                        );
-                    } else if pane.hover_vis == Some(vi) {
-                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 7.5, radiusY: 7.5 }, &b_hover);
-                    } else if vi < total.saturating_sub(1) {
-                        target.DrawLine(
-                            D2D_POINT_2F { x: bounds.left + text_left_off, y: y + row_h },
-                            D2D_POINT_2F { x: bounds.right - 16.0, y: y + row_h },
-                            &b_pill,
-                            1.0,
-                            None,
-                        );
-                    }
-                }
-
-                let icon_y_off = (row_h - 16.0 * list_icon_s) * 0.5;
-                if entry.is_dir {
-                    let (fb, ff) = if is_special {
-                        (&b_soft, &b_accent)
-                    } else if is_dimmed && !is_sel {
-                        (&b_pill, &b_fdim)
-                    } else {
-                        (&b_fback, &b_ffront)
-                    };
-                    draw_folder_icon(target, bounds.left + 16.0, y + icon_y_off, list_icon_s, fb, ff);
-                } else {
-                    let file_b = if is_special { &b_accent } else { &b_muted };
-                    draw_file_icon(target, bounds.left + 18.0, y + icon_y_off - 1.0, list_icon_s, file_b, &b_soft, &b_muted);
-                }
-
-                let name_right = if show_type {
-                    type_l - 10.0
-                } else if show_date {
-                    date_l - 10.0
-                } else {
-                    size_l - 10.0
-                };
-                self.draw_str(
-                    target,
-                    ename,
-                    if is_sel { &f_bold } else { &f_text },
-                    D2D_RECT_F { left: bounds.left + text_left_off, top: y, right: name_right.max(bounds.left + 80.0), bottom: y + row_h },
-                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
-                );
-
-                if show_type {
-                    let bw = (badge_s.chars().count() as f32 * 6.4 + 14.0).clamp(36.0, 66.0);
-                    let by0 = y + (row_h - 19.0) * 0.5;
-                    let pill_r = D2D_RECT_F { left: type_l, top: by0, right: type_l + bw, bottom: by0 + 19.0 };
-                    unsafe {
-                        target.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: 5.5, radiusY: 5.5 },
-                            if is_special || is_sel { &b_soft } else { &b_surface_alt },
-                        );
-                    }
-                    self.draw_str(
-                        target,
-                        badge_s,
-                        &f_csmall,
-                        pill_r,
-                        if is_special || is_sel { &b_accent } else { &b_muted },
-                    );
-                }
-
-                if show_date {
-                    let mut dbuf = std::mem::take(&mut self.date_buf);
-                    format_date(entry.modified_secs, &mut dbuf);
-                    self.draw_str(target, &dbuf, &f_small, D2D_RECT_F { left: date_l, top: y, right: size_l - 6.0, bottom: y + row_h }, &b_muted);
-                    self.date_buf = dbuf;
-                }
-
-                let mut sbuf = std::mem::take(&mut self.size_buf);
-                format_size(entry.size, entry.is_dir, &mut sbuf);
-                self.draw_str(target, &sbuf, &f_right, D2D_RECT_F { left: size_l, top: y, right: bounds.right - 18.0, bottom: y + row_h }, &b_muted);
-                self.size_buf = sbuf;
-
-                if y + row_h > list_top && y < bounds.bottom {
-                    hits.push(HitRegion {
-                        left: row_r.left,
-                        top: row_r.top.max(list_top),
-                        right: row_r.right,
-                        bottom: row_r.bottom.min(bounds.bottom),
-                        is_titlebar_control: false,
-                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
-                    });
-                }
-            }
-
-            // Thin Fluent Scrollbar Thumb
-            let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
-            let content_h = (total as f32) * row_h;
-            if content_h > avail_h + 2.0 {
-                let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
-                let max_sc = (content_h - avail_h).max(1.0);
-                let ratio = (pane.scroll_y / max_sc).clamp(0.0, 1.0);
-                let ty = list_top + 3.0 + ratio * (avail_h - thumb_h);
-                let sb_r = D2D_RECT_F { left: bounds.right - 7.0, top: ty, right: bounds.right - 3.0, bottom: ty + thumb_h };
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sb_r, radiusX: 2.0, radiusY: 2.0 }, &b_muted);
-                }
-            }
-
-            unsafe {
-                target.PopAxisAlignedClip();
-            }
-        } else {
-            list_top += 10.0;
-            unsafe {
-                target.PushAxisAlignedClip(&D2D_RECT_F { left: bounds.left + 1.0, top: bounds.top + 1.0, right: bounds.right - 1.0, bottom: bounds.bottom - 2.0 }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
-
-            let (card_w, card_h) = grid_card_dims(icon_scale);
-            let cols = (((pw - 24.0) / (card_w + GRID_GAP)).floor() as usize).max(1);
-            let step_y = card_h + GRID_GAP;
-            let total = pane.visible_indices.len();
-            let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
-            let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
-            let start_vi = first_row * cols;
-            let end_vi = ((first_row + vis_rows) * cols).min(total);
-            let g_icon_s = (1.55 * icon_scale).clamp(1.25, 2.7);
-
-            for vi in start_vi..end_vi {
-                let row = vi / cols;
-                let col = vi % cols;
-                let cx = bounds.left + 12.0 + (col as f32) * (card_w + GRID_GAP);
-                let cy = list_top + (row as f32) * step_y - pane.scroll_y;
-                let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
-                let is_sel = pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi);
-
-                let ei = pane.visible_indices[vi];
-                let entry = &pane.listing.entries[ei];
-                let ename = pane.listing.name_of(entry);
-                let (badge_s, _kind_s, is_dimmed, is_special) = classify_entry(ename, entry.is_dir, entry.is_hidden);
-
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 11.0, radiusY: 11.0 }, if is_sel { &b_soft } else if pane.hover_vis == Some(vi) { &b_hover } else { &b_surface_alt });
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 11.0, radiusY: 11.0 }, if is_sel { &b_border_strong } else { &b_border }, 1.0, None);
-                }
-
-                if entry.is_dir {
-                    let (fb, ff) = if is_special {
-                        (&b_soft, &b_accent)
-                    } else if is_dimmed && !is_sel {
-                        (&b_pill, &b_fdim)
-                    } else {
-                        (&b_fback, &b_ffront)
-                    };
-                    draw_folder_icon(target, cx + 12.0, cy + 12.0, g_icon_s, fb, ff);
-                } else {
-                    draw_file_icon(target, cx + 14.0, cy + 11.0, g_icon_s * 0.92, if is_special { &b_accent } else { &b_muted }, &b_soft, &b_muted);
-                }
-
-                // Top-right badge chip inside grid card
-                let bw = (badge_s.chars().count() as f32 * 5.8 + 10.0).clamp(28.0, 52.0);
-                let br = D2D_RECT_F { left: cx + card_w - bw - 8.0, top: cy + 10.0, right: cx + card_w - 8.0, bottom: cy + 26.0 };
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 4.5, radiusY: 4.5 }, &b_bar);
-                }
-                self.draw_str(target, badge_s, &f_csmall, br, if is_special { &b_accent } else { &b_muted });
-
-                self.draw_str(target, ename, &f_bold, D2D_RECT_F { left: cx + 10.0, top: cy + card_h * 0.52, right: cx + card_w - 10.0, bottom: cy + card_h * 0.76 }, if is_dimmed && !is_sel { &b_muted } else { &b_text });
-
-                let mut sbuf = std::mem::take(&mut self.size_buf);
-                format_size(entry.size, entry.is_dir, &mut sbuf);
-                self.draw_str(target, &sbuf, &f_tiny, D2D_RECT_F { left: cx + 10.0, top: cy + card_h * 0.76, right: cx + card_w - 10.0, bottom: cy + card_h - 6.0 }, &b_muted);
-                self.size_buf = sbuf;
-
-                if cy + card_h > bounds.top && cy < bounds.bottom {
-                    hits.push(HitRegion {
-                        left: card_r.left,
-                        top: card_r.top.max(bounds.top),
-                        right: card_r.right,
-                        bottom: card_r.bottom.min(bounds.bottom),
-                        is_titlebar_control: false,
-                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
-                    });
-                }
-            }
-
-            unsafe {
-                target.PopAxisAlignedClip();
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1500,7 +2524,7 @@ impl Renderer {
         let card_r = D2D_RECT_F { left: mx, top: my, right: mx + mw, bottom: my + mh };
         unsafe {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 16.0, radiusY: 16.0 }, b_card);
-            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 16.0, radiusY: 16.0 }, b_border, 1.2, None);
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 16.0, radiusY: 16.0 }, b_border, 1.0, None);
         }
 
         self.draw_str(target, "Настройки Rust Shell & Explorer", f_bold, D2D_RECT_F { left: mx + 20.0, top: my + 12.0, right: mx + mw - 56.0, bottom: my + 38.0 }, b_text);
@@ -1546,7 +2570,6 @@ impl Renderer {
             bx += bw + 6.0;
         }
 
-        // Font Scale [ A- ]  115%  [ A+ ]
         let fm_r = D2D_RECT_F { left: mx + 350.0, top: cy, right: mx + 398.0, bottom: cy + 28.0 };
         let fv_r = D2D_RECT_F { left: mx + 404.0, top: cy, right: mx + 482.0, bottom: cy + 28.0 };
         let fp_r = D2D_RECT_F { left: mx + 488.0, top: cy, right: mx + 540.0, bottom: cy + 28.0 };
@@ -1564,7 +2587,6 @@ impl Renderer {
         hits.push(HitRegion { left: fp_r.left, top: fp_r.top, right: fp_r.right, bottom: fp_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleUp });
         cy += 36.0;
 
-        // Icon Scale + Taskbar Opacity + Show Hidden
         self.draw_str(target, "Иконки:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 76.0, bottom: cy + 28.0 }, b_muted);
         let im_r = D2D_RECT_F { left: mx + 78.0, top: cy, right: mx + 108.0, bottom: cy + 28.0 };
         let iv_r = D2D_RECT_F { left: mx + 110.0, top: cy, right: mx + 156.0, bottom: cy + 28.0 };
@@ -1613,7 +2635,6 @@ impl Renderer {
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action });
         };
 
-        // Widgets Section
         self.draw_str(target, "Виджеты на панели задач:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
         draw_btn(self, mx + 20.0, cy, 124.0, if settings.widget_cpu_ram { "✓ CPU / ОЗУ" } else { "CPU / ОЗУ" }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
@@ -1622,7 +2643,6 @@ impl Renderer {
         draw_btn(self, mx + 432.0, cy, 108.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
         cy += 38.0;
 
-        // Keyboard Layout, Punto & Screenshot Hotkeys Section
         self.draw_str(target, "Горячие клавиши (кликните чтобы задать свою клавишу, Esc = сброс):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
         let l_lbl = if recording_hotkey == Some(1) {
@@ -1646,7 +2666,6 @@ impl Renderer {
         draw_btn(self, mx + 424.0, cy, 116.0, if settings.punto_auto { "Авто: Вкл" } else { "Авто: Выкл" }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
         cy += 38.0;
 
-        // Taskbar Format Section
         self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
 
@@ -1672,6 +2691,161 @@ impl Renderer {
     }
 }
 
+fn draw_bitmap_aspect_fit(
+    target: &ID2D1HwndRenderTarget,
+    bmp: &ID2D1Bitmap,
+    box_r: D2D_RECT_F,
+    opacity: f32,
+) {
+    let sz = unsafe { bmp.GetPixelSize() };
+    let bw = (sz.width as f32).max(1.0);
+    let bh = (sz.height as f32).max(1.0);
+    let box_w = (box_r.right - box_r.left).max(1.0);
+    let box_h = (box_r.bottom - box_r.top).max(1.0);
+    let scale = (box_w / bw).min(box_h / bh);
+    let dw = (bw * scale).round();
+    let dh = (bh * scale).round();
+    let dx = box_r.left + (box_w - dw) * 0.5;
+    let dy = box_r.top + (box_h - dh) * 0.5;
+    let dst = D2D_RECT_F {
+        left: dx,
+        top: dy,
+        right: dx + dw,
+        bottom: dy + dh,
+    };
+    unsafe {
+        target.DrawBitmap(bmp, Some(&dst), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+}
+
+fn draw_cmd_plus_circle(
+    target: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        target.DrawEllipse(
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 6.2, radiusY: 6.2 },
+            brush,
+            1.35,
+            None,
+        );
+        target.DrawLine(D2D_POINT_2F { x: cx - 3.0, y: cy }, D2D_POINT_2F { x: cx + 3.0, y: cy }, brush, 1.4, None);
+        target.DrawLine(D2D_POINT_2F { x: cx, y: cy - 3.0 }, D2D_POINT_2F { x: cx, y: cy + 3.0 }, brush, 1.4, None);
+    }
+}
+
+/// Crisp vector Windows 11 Command Bar icons (`0=Cut`, `1=Copy`, `2=Paste`, `3=Rename`, `4=Zip`, `5=Delete`).
+fn draw_win11_cmd_glyph(
+    target: &ID2D1HwndRenderTarget,
+    kind: u8,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        match kind {
+            0 => {
+                // Scissors (Cut)
+                target.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.2, y: cy + 3.5 }, radiusX: 2.1, radiusY: 2.1 }, brush, 1.3, None);
+                target.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 3.2, y: cy + 3.5 }, radiusX: 2.1, radiusY: 2.1 }, brush, 1.3, None);
+                target.DrawLine(D2D_POINT_2F { x: cx - 2.0, y: cy + 1.8 }, D2D_POINT_2F { x: cx + 4.2, y: cy - 5.2 }, brush, 1.35, None);
+                target.DrawLine(D2D_POINT_2F { x: cx + 2.0, y: cy + 1.8 }, D2D_POINT_2F { x: cx - 4.2, y: cy - 5.2 }, brush, 1.35, None);
+            }
+            1 => {
+                // Overlapping sheets (Copy)
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 2.2, top: cy - 5.5, right: cx + 5.2, bottom: cy + 3.5 },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                    1.25,
+                    None,
+                );
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 5.2, top: cy - 2.8, right: cx + 2.2, bottom: cy + 5.8 },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                    1.25,
+                    None,
+                );
+            }
+            2 => {
+                // Clipboard (Paste)
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 4.8, top: cy - 4.2, right: cx + 4.8, bottom: cy + 5.8 },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 2.4, top: cy - 5.8, right: cx + 2.4, bottom: cy - 3.2 },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    brush,
+                    1.2,
+                    None,
+                );
+            }
+            3 => {
+                // Rename cursor / text box (F2)
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 6.0, top: cy - 3.8, right: cx + 6.0, bottom: cy + 3.8 },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    },
+                    brush,
+                    1.25,
+                    None,
+                );
+                target.DrawLine(D2D_POINT_2F { x: cx + 1.5, y: cy - 5.8 }, D2D_POINT_2F { x: cx + 1.5, y: cy + 5.8 }, brush, 1.4, None);
+            }
+            4 => {
+                // Archive box (ZIP)
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 5.4, top: cy - 4.8, right: cx + 5.4, bottom: cy + 5.4 },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+                target.DrawLine(D2D_POINT_2F { x: cx, y: cy - 4.8 }, D2D_POINT_2F { x: cx, y: cy + 2.5 }, brush, 1.4, None);
+            }
+            _ => {
+                // Trash can (Delete)
+                target.DrawLine(D2D_POINT_2F { x: cx - 5.5, y: cy - 3.6 }, D2D_POINT_2F { x: cx + 5.5, y: cy - 3.6 }, brush, 1.35, None);
+                target.DrawLine(D2D_POINT_2F { x: cx - 2.2, y: cy - 5.4 }, D2D_POINT_2F { x: cx + 2.2, y: cy - 5.4 }, brush, 1.35, None);
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cx - 4.2, top: cy - 3.4, right: cx + 4.2, bottom: cy + 5.6 },
+                        radiusX: 1.4,
+                        radiusY: 1.4,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+            }
+        }
+    }
+}
+
 pub fn current_private_or_ws_mb() -> f64 {
     let mut pmc = PROCESS_MEMORY_COUNTERS::default();
     pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -1683,7 +2857,11 @@ pub fn current_private_or_ws_mb() -> f64 {
         )
     };
     if ok.is_ok() {
-        let priv_bytes = if pmc.PagefileUsage > 0 { pmc.PagefileUsage } else { pmc.WorkingSetSize };
+        let priv_bytes = if pmc.PagefileUsage > 0 {
+            pmc.PagefileUsage
+        } else {
+            pmc.WorkingSetSize
+        };
         priv_bytes as f64 / (1024.0 * 1024.0)
     } else {
         0.0

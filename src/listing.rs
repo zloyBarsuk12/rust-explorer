@@ -4,8 +4,16 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+
+pub const THIS_PC_SENTINEL: &str = "this-pc://";
+
+pub fn is_this_pc_path(path: &Path) -> bool {
+    path.as_os_str() == THIS_PC_SENTINEL
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortColumn {
@@ -27,7 +35,9 @@ pub struct FileEntry {
 #[derive(Clone)]
 pub struct DriveInfo {
     pub label: String,
+    pub volume_name: String,
     pub stats: String,
+    pub free_line: String,
     pub path: PathBuf,
     pub used_ratio: f32,
 }
@@ -55,6 +65,9 @@ impl DirListing {
 
     pub fn load_dir(path: &Path) -> Self {
         let mut listing = Self::new_empty(path.to_path_buf());
+        if is_this_pc_path(path) {
+            return listing;
+        }
         let Ok(read_dir) = std::fs::read_dir(path) else {
             return listing;
         };
@@ -185,6 +198,37 @@ pub fn scan_drives() -> Vec<DriveInfo> {
     scan_drives_impl(true)
 }
 
+fn query_fast_volume_name(wide_root: &[u16], dtype: u32) -> String {
+    let default_lbl = match dtype {
+        DRIVE_REMOTE_U32 => "Сетевой диск",
+        DRIVE_REMOVABLE_U32 => "Съёмный диск",
+        DRIVE_CDROM_U32 => "Оптический привод",
+        _ => "Локальный диск",
+    };
+    if dtype == DRIVE_REMOTE_U32 || dtype == DRIVE_CDROM_U32 {
+        return default_lbl.to_string();
+    }
+    let mut vbuf = [0u16; 128];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(wide_root.as_ptr()),
+            Some(&mut vbuf),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    if ok.is_ok() {
+        let end = vbuf.iter().position(|&c| c == 0).unwrap_or(vbuf.len());
+        let name = String::from_utf16_lossy(&vbuf[..end]).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    default_lbl.to_string()
+}
+
 fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
@@ -203,13 +247,16 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                 if dtype == DRIVE_REMOTE_U32 {
                     out.push(DriveInfo {
                         label: format!("{}:", letter),
+                        volume_name: "Сетевой диск".to_string(),
                         stats: "Сетевой диск".to_string(),
+                        free_line: "Сетевое расположение".to_string(),
                         path: PathBuf::from(root_str),
                         used_ratio: 0.05,
                     });
                 }
                 continue;
             }
+            let volume_name = query_fast_volume_name(&wide, dtype);
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
@@ -225,10 +272,13 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                 let used = total.saturating_sub(total_free);
                 let total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
                 let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
+                let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                 let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                 out.push(DriveInfo {
                     label: format!("{}:", letter),
+                    volume_name,
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
+                    free_line: format!("Свободно {:.0} ГБ из {:.0} ГБ", free_gb, total_gb),
                     path: PathBuf::from(root_str),
                     used_ratio: ratio,
                 });
@@ -236,13 +286,16 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                 || dtype == DRIVE_FIXED_U32
                 || dtype == DRIVE_RAMDISK_U32
             {
+                let offline_txt = if dtype == DRIVE_REMOTE_U32 {
+                    "Сеть (нет связи)"
+                } else {
+                    "—"
+                };
                 out.push(DriveInfo {
                     label: format!("{}:", letter),
-                    stats: if dtype == DRIVE_REMOTE_U32 {
-                        "Сеть (нет связи)".to_string()
-                    } else {
-                        "—".to_string()
-                    },
+                    volume_name,
+                    stats: offline_txt.to_string(),
+                    free_line: offline_txt.to_string(),
                     path: PathBuf::from(root_str),
                     used_ratio: 0.05,
                 });
@@ -473,5 +526,14 @@ mod tests {
         let mut names = vec!["Яблоко", "абрикос", "Жук", "ёжик", "Ель", "белка"];
         names.sort_by(|a, b| cmp_name_case_insensitive(a, b));
         assert_eq!(names, vec!["абрикос", "белка", "Ель", "ёжик", "Жук", "Яблоко"]);
+    }
+
+    #[test]
+    fn this_pc_virtual_path_returns_empty_listing_cleanly() {
+        let p = Path::new(THIS_PC_SENTINEL);
+        assert!(is_this_pc_path(p));
+        assert!(!is_this_pc_path(Path::new("C:\\")));
+        let listing = DirListing::load_dir(p);
+        assert!(listing.entries.is_empty());
     }
 }
