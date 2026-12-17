@@ -498,6 +498,25 @@ pub fn draw_view_list_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, bru
     }
 }
 
+pub fn draw_view_tiles_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        for dy in [-3.4_f32, 3.0] {
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: cx - 6.0, top: cy + dy - 2.0, right: cx - 1.6, bottom: cy + dy + 2.2 },
+                    radiusX: 0.9,
+                    radiusY: 0.9,
+                },
+                brush,
+                1.25,
+                None,
+            );
+            target.DrawLine(D2D_POINT_2F { x: cx + 0.4, y: cy + dy - 1.1 }, D2D_POINT_2F { x: cx + 6.2, y: cy + dy - 1.1 }, brush, 1.3, None);
+            target.DrawLine(D2D_POINT_2F { x: cx + 0.4, y: cy + dy + 1.4 }, D2D_POINT_2F { x: cx + 4.4, y: cy + dy + 1.4 }, brush, 1.15, None);
+        }
+    }
+}
+
 pub fn draw_view_grid_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {

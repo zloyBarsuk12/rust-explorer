@@ -1,5 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+
+use crate::listing::SortColumn;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackdropMode {
@@ -240,26 +242,34 @@ pub enum TaskbarStyle {
     FloatingDock,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     List,
+    Tiles,
     Grid,
-    DualPane,
 }
 
 impl ViewMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::List => "list",
+            Self::Tiles => "tiles",
             Self::Grid => "grid",
-            Self::DualPane => "dual",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::List => "Таблица",
+            Self::Tiles => "Плитка",
+            Self::Grid => "Эскизы",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
+            "tiles" => Self::Tiles,
             "grid" => Self::Grid,
-            "dual" => Self::DualPane,
             _ => Self::List,
         }
     }
@@ -270,6 +280,9 @@ pub struct AppSettings {
     pub theme: ThemeId,
     pub backdrop: BackdropMode,
     pub view_mode: ViewMode,
+    pub dual_pane: bool,
+    pub drive_views: Vec<(char, ViewMode)>,
+    pub drive_sorts: Vec<(char, SortColumn, bool)>,
     pub show_inspector: bool,
     pub taskbar_style: TaskbarStyle,
     pub taskbar_compact: bool,
@@ -351,6 +364,9 @@ impl Default for AppSettings {
             theme: ThemeId::CosmicGlass,
             backdrop: BackdropMode::Acrylic,
             view_mode: ViewMode::List,
+            dual_pane: false,
+            drive_views: Vec::new(),
+            drive_sorts: Vec::new(),
             show_inspector: false,
             taskbar_style: TaskbarStyle::FullWidth,
             taskbar_compact: true,
@@ -414,7 +430,16 @@ impl AppSettings {
                 match k {
                     "theme" => s.theme = ThemeId::from_str(v),
                     "backdrop" => s.backdrop = BackdropMode::from_str(v),
-                    "view_mode" => s.view_mode = ViewMode::from_str(v),
+                    "view_mode" => {
+                        if v == "dual" {
+                            s.dual_pane = true;
+                        } else {
+                            s.view_mode = ViewMode::from_str(v);
+                        }
+                    }
+                    "dual_pane" => s.dual_pane = v == "true",
+                    "drive_views" => s.drive_views = parse_drive_views(v),
+                    "drive_sorts" => s.drive_sorts = parse_drive_sorts(v),
                     "show_inspector" => s.show_inspector = v == "true",
                     "taskbar_style" => {
                         s.taskbar_style = if v == "dock" {
@@ -588,8 +613,139 @@ impl AppSettings {
             data.push_str(p);
             data.push('\n');
         }
+        let _ = std::fmt::Write::write_fmt(&mut data, format_args!("dual_pane={}\n", self.dual_pane));
+        if !self.drive_views.is_empty() {
+            let encoded: Vec<String> = self
+                .drive_views
+                .iter()
+                .map(|(ch, vm)| format!("{}:{}", ch, vm.as_str()))
+                .collect();
+            data.push_str("drive_views=");
+            data.push_str(&encoded.join(","));
+            data.push('\n');
+        }
+        if !self.drive_sorts.is_empty() {
+            let encoded: Vec<String> = self
+                .drive_sorts
+                .iter()
+                .map(|(ch, col, asc)| {
+                    let cs = match col {
+                        SortColumn::Name => "name",
+                        SortColumn::Date => "date",
+                        SortColumn::Size => "size",
+                    };
+                    format!("{}:{}:{}", ch, cs, if *asc { 1 } else { 0 })
+                })
+                .collect();
+            data.push_str("drive_sorts=");
+            data.push_str(&encoded.join(","));
+            data.push('\n');
+        }
         let _ = std::fs::write(path, data);
     }
+
+    pub fn drive_letter_of(path: &Path) -> Option<char> {
+        let s = path.as_os_str().to_str().or_else(|| None);
+        let lossy;
+        let text = match s {
+            Some(t) => t,
+            None => {
+                lossy = path.to_string_lossy();
+                &lossy
+            }
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            Some((bytes[0] as char).to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    pub fn view_for_path(&self, path: &Path) -> ViewMode {
+        if let Some(ch) = Self::drive_letter_of(path) {
+            if let Some(&(_, vm)) = self.drive_views.iter().find(|(c, _)| *c == ch) {
+                return vm;
+            }
+        }
+        self.view_mode
+    }
+
+    pub fn set_view_for_path(&mut self, path: &Path, vm: ViewMode) {
+        self.view_mode = vm;
+        if let Some(ch) = Self::drive_letter_of(path) {
+            if let Some(entry) = self.drive_views.iter_mut().find(|(c, _)| *c == ch) {
+                entry.1 = vm;
+            } else {
+                self.drive_views.push((ch, vm));
+            }
+        }
+    }
+
+    pub fn sort_for_path(&self, path: &Path, default_col: SortColumn, default_asc: bool) -> (SortColumn, bool) {
+        if let Some(ch) = Self::drive_letter_of(path) {
+            if let Some(&(_, col, asc)) = self.drive_sorts.iter().find(|(c, _, _)| *c == ch) {
+                return (col, asc);
+            }
+        }
+        (default_col, default_asc)
+    }
+
+    pub fn set_sort_for_path(&mut self, path: &Path, col: SortColumn, asc: bool) {
+        if let Some(ch) = Self::drive_letter_of(path) {
+            if let Some(entry) = self.drive_sorts.iter_mut().find(|(c, _, _)| *c == ch) {
+                entry.1 = col;
+                entry.2 = asc;
+            } else {
+                self.drive_sorts.push((ch, col, asc));
+            }
+        }
+    }
+}
+
+fn parse_drive_views(raw: &str) -> Vec<(char, ViewMode)> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if let Some((d, m)) = part.trim().split_once(':') {
+            let mut chars = d.trim().chars();
+            if let Some(ch) = chars.next() {
+                if ch.is_ascii_alphabetic() {
+                    let up = ch.to_ascii_uppercase();
+                    if !out.iter().any(|(c, _)| *c == up) {
+                        out.push((up, ViewMode::from_str(m.trim())));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_drive_sorts(raw: &str) -> Vec<(char, SortColumn, bool)> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let mut sp = part.trim().split(':');
+        let (Some(d), Some(cs), Some(as_s)) = (sp.next(), sp.next(), sp.next()) else {
+            continue;
+        };
+        let Some(ch) = d.trim().chars().next() else {
+            continue;
+        };
+        if !ch.is_ascii_alphabetic() {
+            continue;
+        }
+        let col = match cs.trim() {
+            "date" => SortColumn::Date,
+            "size" => SortColumn::Size,
+            _ => SortColumn::Name,
+        };
+        let asc = as_s.trim() != "0";
+        let up = ch.to_ascii_uppercase();
+        if !out.iter().any(|(c, _, _)| *c == up) {
+            out.push((up, col, asc));
+        }
+    }
+    out
 }
 
 fn parse_xy(v: &str) -> Option<(i32, i32)> {
@@ -597,4 +753,34 @@ fn parse_xy(v: &str) -> Option<(i32, i32)> {
     let x = xs.trim().parse::<i32>().ok()?;
     let y = ys.trim().parse::<i32>().ok()?;
     Some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_drive_view_and_sort_preferences_persist_independently() {
+        let mut s = AppSettings::default();
+        s.set_view_for_path(Path::new("C:\\Users\\sysop"), ViewMode::List);
+        s.set_view_for_path(Path::new("H:\\Downloads"), ViewMode::Tiles);
+        s.set_view_for_path(Path::new("D:\\Photos\\2026"), ViewMode::Grid);
+
+        assert_eq!(s.view_for_path(Path::new("C:\\Windows")), ViewMode::List);
+        assert_eq!(s.view_for_path(Path::new("h:\\downloads\\sub")), ViewMode::Tiles);
+        assert_eq!(s.view_for_path(Path::new("D:\\")), ViewMode::Grid);
+
+        let parsed = parse_drive_views("C:list,H:tiles,D:grid");
+        assert_eq!(parsed, vec![('C', ViewMode::List), ('H', ViewMode::Tiles), ('D', ViewMode::Grid)]);
+
+        s.set_sort_for_path(Path::new("H:\\Downloads"), SortColumn::Date, false);
+        assert_eq!(
+            s.sort_for_path(Path::new("H:\\Any"), SortColumn::Name, true),
+            (SortColumn::Date, false)
+        );
+        assert_eq!(
+            s.sort_for_path(Path::new("C:\\Any"), SortColumn::Name, true),
+            (SortColumn::Name, true)
+        );
+    }
 }

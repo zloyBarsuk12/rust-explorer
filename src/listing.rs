@@ -1,12 +1,18 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fmt::Write;
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 
 pub const THIS_PC_SENTINEL: &str = "this-pc://";
@@ -38,6 +44,7 @@ pub struct DriveInfo {
     pub volume_name: String,
     pub stats: String,
     pub free_line: String,
+    pub hw_info: String,
     pub path: PathBuf,
     pub used_ratio: f32,
 }
@@ -198,7 +205,254 @@ pub fn scan_drives() -> Vec<DriveInfo> {
     scan_drives_impl(true)
 }
 
-fn query_fast_volume_name(wide_root: &[u16], dtype: u32) -> String {
+static DRIVE_HW_CACHE: OnceLock<Mutex<HashMap<char, String>>> = OnceLock::new();
+
+fn drive_hw_cache() -> &'static Mutex<HashMap<char, String>> {
+    DRIVE_HW_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 4],
+}
+
+fn read_cstr_at(buf: &[u8], offset: u32) -> String {
+    let off = offset as usize;
+    if off == 0 || off >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let raw = String::from_utf8_lossy(&slice[..end]);
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Queries physical storage model + bus type (`NVMe SSD`, `SATA SSD`, `SATA HDD`, `USB`, `RAID`)
+/// using zero-admin (`dwDesiredAccess = 0`) `IOCTL_STORAGE_QUERY_PROPERTY`.
+fn query_device_storage_desc(dev_path: &str) -> Option<(String, String)> {
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    let wide: Vec<u16> = dev_path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0, // Metadata-only access — succeeds without Administrator elevation!
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        if h.is_invalid() {
+            return None;
+        }
+
+        // 1. StorageDeviceProperty (PropertyId = 0)
+        let q_dev = StoragePropertyQuery {
+            property_id: 0,
+            query_type: 0,
+            additional_parameters: [0; 4],
+        };
+        let mut buf = [0u8; 512];
+        let mut ret = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&q_dev as *const _ as *const c_void),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            Some(&mut ret),
+            None,
+        )
+        .is_ok();
+
+        // 2. StorageDeviceSeekPenaltyProperty (PropertyId = 7) to distinguish SATA SSD vs HDD
+        let q_seek = StoragePropertyQuery {
+            property_id: 7,
+            query_type: 0,
+            additional_parameters: [0; 4],
+        };
+        let mut seek_buf = [0u8; 32];
+        let mut seek_ret = 0u32;
+        let seek_penalty: Option<bool> = if DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&q_seek as *const _ as *const c_void),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            Some(seek_buf.as_mut_ptr() as *mut c_void),
+            seek_buf.len() as u32,
+            Some(&mut seek_ret),
+            None,
+        )
+        .is_ok()
+            && seek_ret >= 9
+        {
+            Some(seek_buf[8] != 0)
+        } else {
+            None
+        };
+
+        let _ = CloseHandle(h);
+
+        if !ok || (ret as usize) < 32 {
+            return None;
+        }
+        let slice = &buf[..ret as usize];
+        let vendor_off = u32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
+        let product_off = u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]);
+        let bus_type = u32::from_le_bytes([slice[28], slice[29], slice[30], slice[31]]);
+
+        let vendor = read_cstr_at(slice, vendor_off);
+        let product = read_cstr_at(slice, product_off);
+
+        let model = if !vendor.is_empty()
+            && !vendor.eq_ignore_ascii_case("ATA")
+            && !vendor.eq_ignore_ascii_case("NVMe")
+            && !vendor.eq_ignore_ascii_case("MSFT")
+            && !product
+                .to_ascii_lowercase()
+                .starts_with(&vendor.to_ascii_lowercase())
+        {
+            if product.is_empty() {
+                vendor
+            } else {
+                format!("{} {}", vendor, product)
+            }
+        } else {
+            product
+        };
+
+        let bus_label = match bus_type {
+            0x11 => "NVMe SSD",
+            0x0B | 0x03 => match seek_penalty {
+                Some(false) => "SATA SSD",
+                Some(true) => "SATA HDD",
+                None => "SATA",
+            },
+            0x07 => "USB",
+            0x08 => "RAID",
+            0x09 => "iSCSI",
+            0x0A => "SAS",
+            0x0C | 0x0D => "SD/MMC",
+            0x0E | 0x0F => "Вирт. диск",
+            0x10 => "Storage Spaces",
+            0x01 => match seek_penalty {
+                Some(false) => "SSD",
+                Some(true) => "HDD",
+                None => "SCSI",
+            },
+            _ => match seek_penalty {
+                Some(false) => "SSD",
+                Some(true) => "HDD",
+                None => "",
+            },
+        };
+
+        if model.is_empty() && bus_label.is_empty() {
+            None
+        } else {
+            Some((model, bus_label.to_string()))
+        }
+    }
+}
+
+fn query_volume_first_disk_number(letter: char) -> Option<u32> {
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    let vol = format!(r"\\.\{}:", letter);
+    let wide: Vec<u16> = vol.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        if h.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        let mut ret = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            None,
+            0,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            Some(&mut ret),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if ok && ret >= 12 {
+            let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            if count >= 1 {
+                return Some(u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]));
+            }
+        }
+        None
+    }
+}
+
+fn resolve_drive_hw_summary(letter: char, dtype: u32, fs_name: &str, allow_ioctl: bool) -> String {
+    if let Ok(cache) = drive_hw_cache().lock() {
+        if let Some(existing) = cache.get(&letter) {
+            return existing.clone();
+        }
+    }
+    if dtype == DRIVE_REMOTE_U32 {
+        return if fs_name.is_empty() {
+            "Сетевой том SMB".to_string()
+        } else {
+            format!("Сетевой том · {}", fs_name)
+        };
+    }
+    if dtype == DRIVE_RAMDISK_U32 {
+        return if fs_name.is_empty() {
+            "RAM-диск".to_string()
+        } else {
+            format!("RAM-диск · {}", fs_name)
+        };
+    }
+    if !allow_ioctl {
+        return fs_name.to_string();
+    }
+
+    let vol_dev = format!(r"\\.\{}:", letter);
+    let hw_opt = query_device_storage_desc(&vol_dev).or_else(|| {
+        query_volume_first_disk_number(letter)
+            .and_then(|n| query_device_storage_desc(&format!(r"\\.\PhysicalDrive{}", n)))
+    });
+
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some((model, bus)) = hw_opt {
+        if !model.is_empty() {
+            parts.push(model);
+        }
+        if !bus.is_empty() {
+            parts.push(bus);
+        }
+    }
+    if !fs_name.is_empty() {
+        parts.push(fs_name.to_string());
+    }
+    let summary = parts.join(" · ");
+    if !summary.is_empty() {
+        if let Ok(mut cache) = drive_hw_cache().lock() {
+            cache.insert(letter, summary.clone());
+        }
+    }
+    summary
+}
+
+fn query_fast_volume_meta(wide_root: &[u16], dtype: u32) -> (String, String) {
     let default_lbl = match dtype {
         DRIVE_REMOTE_U32 => "Сетевой диск",
         DRIVE_REMOVABLE_U32 => "Съёмный диск",
@@ -206,9 +460,10 @@ fn query_fast_volume_name(wide_root: &[u16], dtype: u32) -> String {
         _ => "Локальный диск",
     };
     if dtype == DRIVE_REMOTE_U32 || dtype == DRIVE_CDROM_U32 {
-        return default_lbl.to_string();
+        return (default_lbl.to_string(), String::new());
     }
     let mut vbuf = [0u16; 128];
+    let mut fsbuf = [0u16; 64];
     let ok = unsafe {
         GetVolumeInformationW(
             PCWSTR(wide_root.as_ptr()),
@@ -216,17 +471,22 @@ fn query_fast_volume_name(wide_root: &[u16], dtype: u32) -> String {
             None,
             None,
             None,
-            None,
+            Some(&mut fsbuf),
         )
     };
     if ok.is_ok() {
-        let end = vbuf.iter().position(|&c| c == 0).unwrap_or(vbuf.len());
-        let name = String::from_utf16_lossy(&vbuf[..end]).trim().to_string();
-        if !name.is_empty() {
-            return name;
-        }
+        let vend = vbuf.iter().position(|&c| c == 0).unwrap_or(vbuf.len());
+        let fsend = fsbuf.iter().position(|&c| c == 0).unwrap_or(fsbuf.len());
+        let vname = String::from_utf16_lossy(&vbuf[..vend]).trim().to_string();
+        let fsname = String::from_utf16_lossy(&fsbuf[..fsend]).trim().to_string();
+        let final_v = if vname.is_empty() {
+            default_lbl.to_string()
+        } else {
+            vname
+        };
+        return (final_v, fsname);
     }
-    default_lbl.to_string()
+    (default_lbl.to_string(), String::new())
 }
 
 fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
@@ -250,13 +510,15 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                         volume_name: "Сетевой диск".to_string(),
                         stats: "Сетевой диск".to_string(),
                         free_line: "Сетевое расположение".to_string(),
+                        hw_info: "Сетевой том SMB".to_string(),
                         path: PathBuf::from(root_str),
                         used_ratio: 0.05,
                     });
                 }
                 continue;
             }
-            let volume_name = query_fast_volume_name(&wide, dtype);
+            let (volume_name, fs_name) = query_fast_volume_meta(&wide, dtype);
+            let hw_info = resolve_drive_hw_summary(letter, dtype, &fs_name, include_slow_volumes);
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
@@ -279,6 +541,7 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                     volume_name,
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
                     free_line: format!("Свободно {:.0} ГБ из {:.0} ГБ", free_gb, total_gb),
+                    hw_info,
                     path: PathBuf::from(root_str),
                     used_ratio: ratio,
                 });
@@ -296,6 +559,7 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                     volume_name,
                     stats: offline_txt.to_string(),
                     free_line: offline_txt.to_string(),
+                    hw_info,
                     path: PathBuf::from(root_str),
                     used_ratio: 0.05,
                 });
@@ -535,5 +799,13 @@ mod tests {
         assert!(!is_this_pc_path(Path::new("C:\\")));
         let listing = DirListing::load_dir(p);
         assert!(listing.entries.is_empty());
+    }
+
+    #[test]
+    fn queries_local_drive_hardware_model_and_filesystem_without_admin() {
+        let drives = scan_drives();
+        assert!(!drives.is_empty());
+        let c_drv = drives.iter().find(|d| d.label.eq_ignore_ascii_case("C:")).unwrap_or(&drives[0]);
+        assert!(!c_drv.hw_info.is_empty(), "Expected non-empty hw_info for {}", c_drv.label);
     }
 }

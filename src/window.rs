@@ -23,9 +23,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_MENU,
-    VK_N, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT,
-    VK_SNAPSHOT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
+    VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_LEFT,
+    VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SNAPSHOT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -147,11 +147,11 @@ impl PaneState {
         }
         self.scroll_y = 0.0;
         self.selected_set.clear();
-        if self.visible_indices.is_empty() {
-            self.selected_vis = None;
-        } else {
+        if is_this_pc_path(&self.listing.current_path) || !self.visible_indices.is_empty() {
             self.selected_vis = Some(0);
             self.selected_set.insert(0);
+        } else {
+            self.selected_vis = None;
         }
         self.hover_vis = None;
     }
@@ -462,10 +462,31 @@ impl AppState {
     }
 
     fn active_pane_idx(&self) -> usize {
-        if self.settings.view_mode == ViewMode::DualPane {
+        if self.settings.dual_pane {
             self.tab().active_pane
         } else {
             0
+        }
+    }
+
+    fn pane_view_mode(&self, pane_idx: usize) -> ViewMode {
+        let p = &self.tab().panes[pane_idx.min(1)];
+        self.settings.view_for_path(&p.listing.current_path)
+    }
+
+    fn active_view_mode(&self) -> ViewMode {
+        self.pane_view_mode(self.active_pane_idx())
+    }
+
+    fn this_pc_total_items(&self) -> usize {
+        self.drives.len() + self.favorites.len()
+    }
+
+    fn this_pc_path_at(&self, idx: usize) -> Option<PathBuf> {
+        if idx < self.drives.len() {
+            Some(self.drives[idx].path.clone())
+        } else {
+            self.favorites.get(idx - self.drives.len()).map(|f| f.path.clone())
         }
     }
 
@@ -491,6 +512,9 @@ impl AppState {
             return None;
         }
         let vi = p.selected_vis?;
+        if is_this_pc_path(&p.listing.current_path) {
+            return self.this_pc_path_at(vi).map(|path| (path, true));
+        }
         let &ei = p.visible_indices.get(vi)?;
         let entry = p.listing.entries.get(ei)?;
         let full = p.listing.current_path.join(p.listing.name_of(entry));
@@ -501,6 +525,13 @@ impl AppState {
         let p = self.pane();
         if p.in_benchmark {
             return Vec::new();
+        }
+        if is_this_pc_path(&p.listing.current_path) {
+            return p
+                .selected_vis
+                .and_then(|vi| self.this_pc_path_at(vi))
+                .into_iter()
+                .collect();
         }
         let mut vis: Vec<usize> = p.selected_set.iter().copied().collect();
         if vis.is_empty() {
@@ -520,13 +551,13 @@ impl AppState {
         out
     }
 
-    fn viewport_height(&self) -> f32 {
-        let extra = if self.settings.view_mode == ViewMode::DualPane {
-            28.0 + COL_HEADER_H + 6.0
-        } else if self.settings.view_mode == ViewMode::List {
-            COL_HEADER_H + 6.0
+    fn viewport_height_for_pane(&self, pane_idx: usize) -> f32 {
+        let vm = self.pane_view_mode(pane_idx);
+        let dual_hdr = if self.settings.dual_pane { 28.0 } else { 0.0 };
+        let extra = if vm == ViewMode::List {
+            dual_hdr + COL_HEADER_H + 6.0
         } else {
-            16.0
+            dual_hdr + 16.0
         };
         (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
     }
@@ -535,34 +566,80 @@ impl AppState {
         let w = self.logical_width();
         let show_sidebar = !self.sidebar_collapsed && w >= 620.0;
         let left = if show_sidebar { SIDEBAR_W } else { 0.0 };
-        let min_for_insp = if self.settings.view_mode == ViewMode::DualPane {
-            1060.0
-        } else {
-            820.0
-        };
+        let min_for_insp = if self.settings.dual_pane { 1060.0 } else { 820.0 };
         let show_insp = self.settings.show_inspector && w >= min_for_insp && self.inspector_cache.is_some();
         let right = if show_insp { w - INSPECTOR_W } else { w };
         (left, right.max(left + 80.0))
     }
 
-    fn grid_cols(&self) -> usize {
+    fn pane_width_for(&self, pane_idx: usize) -> f32 {
         let (left, right) = self.content_x_bounds();
-        let pw = (right - left).max(80.0);
-        let (card_w, _) = grid_card_dims(self.settings.icon_scale);
-        (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
+        let span = (right - left).max(80.0);
+        if self.settings.dual_pane {
+            let split = self.dual_split.clamp(0.24, 0.76);
+            if pane_idx == 0 {
+                (span * split).max(80.0)
+            } else {
+                (span * (1.0 - split)).max(80.0)
+            }
+        } else {
+            span
+        }
+    }
+
+    fn multi_cols_for_pane(&self, pane_idx: usize) -> usize {
+        let pw = self.pane_width_for(pane_idx);
+        let p = &self.tab().panes[pane_idx.min(1)];
+        if is_this_pc_path(&p.listing.current_path) {
+            let avail_w = (pw - 44.0).max(160.0);
+            return if avail_w >= 820.0 {
+                3
+            } else if avail_w >= 500.0 {
+                2
+            } else {
+                1
+            };
+        }
+        match self.pane_view_mode(pane_idx) {
+            ViewMode::List => 1,
+            ViewMode::Grid => {
+                let (card_w, _) = grid_card_dims(self.settings.icon_scale);
+                (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
+            }
+            ViewMode::Tiles => {
+                let (min_tw, _) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                (((pw - 28.0) / (min_tw + TILE_GAP)).floor() as usize).max(1)
+            }
+        }
     }
 
     fn max_scroll_for_pane(&self, pane_idx: usize) -> f32 {
-        let vh = self.viewport_height();
-        let count = self.tab().panes[pane_idx.min(1)].visible_indices.len();
+        let p_idx = pane_idx.min(1);
+        let p = &self.tab().panes[p_idx];
+        let vh = self.viewport_height_for_pane(p_idx);
+        if is_this_pc_path(&p.listing.current_path) {
+            let cols = self.multi_cols_for_pane(p_idx).max(1);
+            let drv_rows = (self.drives.len() + cols - 1) / cols;
+            let fav_rows = (self.favorites.len() + 2) / 3;
+            let est_h = 60.0 + (drv_rows as f32) * 108.0 + 50.0 + (fav_rows as f32) * 70.0;
+            return (est_h - vh).max(0.0);
+        }
+        let count = p.visible_indices.len();
         let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
-        let content_h = if self.settings.view_mode == ViewMode::Grid {
-            let cols = self.grid_cols();
-            let rows = (count + cols - 1) / cols;
-            let (_, card_h) = grid_card_dims(self.settings.icon_scale);
-            (rows as f32) * (card_h + GRID_GAP)
-        } else {
-            (count as f32) * row_h
+        let content_h = match self.pane_view_mode(p_idx) {
+            ViewMode::Grid => {
+                let cols = self.multi_cols_for_pane(p_idx);
+                let rows = (count + cols - 1) / cols;
+                let (_, card_h) = grid_card_dims(self.settings.icon_scale);
+                (rows as f32) * (card_h + GRID_GAP)
+            }
+            ViewMode::Tiles => {
+                let cols = self.multi_cols_for_pane(p_idx);
+                let rows = (count + cols - 1) / cols;
+                let (_, tile_h) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                (rows as f32) * (tile_h + TILE_GAP)
+            }
+            ViewMode::List => (count as f32) * row_h,
         };
         (content_h - vh).max(0.0)
     }
@@ -579,16 +656,28 @@ impl AppState {
     }
 
     fn ensure_visible(&mut self, vis_idx: usize) {
-        let vh = self.viewport_height();
+        let p_idx = self.active_pane_idx();
+        if is_this_pc_path(&self.pane().listing.current_path) {
+            return;
+        }
+        let vh = self.viewport_height_for_pane(p_idx);
         let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
-        let (top, bot) = if self.settings.view_mode == ViewMode::Grid {
-            let cols = self.grid_cols();
-            let row = vis_idx / cols;
-            let (_, card_h) = grid_card_dims(self.settings.icon_scale);
-            let step = card_h + GRID_GAP;
-            ((row as f32) * step, (row as f32 + 1.0) * step)
-        } else {
-            ((vis_idx as f32) * row_h, (vis_idx as f32 + 1.0) * row_h)
+        let (top, bot) = match self.pane_view_mode(p_idx) {
+            ViewMode::Grid => {
+                let cols = self.multi_cols_for_pane(p_idx);
+                let row = vis_idx / cols;
+                let (_, card_h) = grid_card_dims(self.settings.icon_scale);
+                let step = card_h + GRID_GAP;
+                ((row as f32) * step, (row as f32 + 1.0) * step)
+            }
+            ViewMode::Tiles => {
+                let cols = self.multi_cols_for_pane(p_idx);
+                let row = vis_idx / cols;
+                let (_, tile_h) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                let step = tile_h + TILE_GAP;
+                ((row as f32) * step, (row as f32 + 1.0) * step)
+            }
+            ViewMode::List => ((vis_idx as f32) * row_h, (vis_idx as f32 + 1.0) * row_h),
         };
         let cur = self.pane().scroll_y;
         if top < cur {
@@ -605,6 +694,47 @@ impl AppState {
             self.inspector_cache = None;
             return;
         };
+        if is_this_pc_path(&p.listing.current_path) {
+            if vi < self.drives.len() {
+                let drv = &self.drives[vi];
+                let saved_vm = self.settings.view_for_path(&drv.path);
+                let hw_line = if drv.hw_info.is_empty() {
+                    "Локальный накопитель".to_string()
+                } else {
+                    drv.hw_info.clone()
+                };
+                let preview_text = format!(
+                    "Оборудование и ФС:\n{}\n\n{}\nВид файлов для диска {}: {}\n\nДвойной клик или Enter для открытия.",
+                    hw_line,
+                    drv.free_line,
+                    drv.label,
+                    saved_vm.label_ru()
+                );
+                self.inspector_cache = Some(CachedInspector {
+                    full_path: drv.path.clone(),
+                    name: format!("{} ({})", drv.volume_name, drv.label),
+                    kind_label: hw_line,
+                    is_dir: true,
+                    size_str: drv.stats.clone(),
+                    date_str: format!("{:.0}% занято", (drv.used_ratio * 100.0).round()),
+                    preview_text,
+                });
+            } else if let Some(fav) = self.favorites.get(vi - self.drives.len()) {
+                let preview_text = load_quick_preview(&fav.path, true, 0);
+                self.inspector_cache = Some(CachedInspector {
+                    full_path: fav.path.clone(),
+                    name: fav.label.to_string(),
+                    kind_label: "Закреплённая папка".to_string(),
+                    is_dir: true,
+                    size_str: "Папка".to_string(),
+                    date_str: "Быстрый доступ".to_string(),
+                    preview_text,
+                });
+            } else {
+                self.inspector_cache = None;
+            }
+            return;
+        }
         let Some(&ei) = p.visible_indices.get(vi) else {
             self.inspector_cache = None;
             return;
@@ -701,13 +831,33 @@ impl AppState {
         self.refresh_inspector();
     }
 
+    fn sync_active_drive_prefs(&mut self) {
+        let cur = self.pane().listing.current_path.clone();
+        if !is_this_pc_path(&cur) {
+            self.settings.view_mode = self.settings.view_for_path(&cur);
+            let (sc, sa) = self.settings.sort_for_path(&cur, self.sort_col, self.sort_asc);
+            if sc != self.sort_col || sa != self.sort_asc {
+                self.sort_col = sc;
+                self.sort_asc = sa;
+                let q = self.search_query.clone();
+                let sh = self.settings.show_hidden;
+                self.pane_mut().listing.sort_by(sc, sa);
+                self.pane_mut().apply_filter(&q, sh);
+            }
+        }
+    }
+
     fn navigate_active(&mut self, path: PathBuf, push_history: bool) {
         self.search_query.clear();
         self.search_focused = false;
         self.context_menu = None;
+        let (sc, sa) = self.settings.sort_for_path(&path, self.sort_col, self.sort_asc);
+        self.sort_col = sc;
+        self.sort_asc = sa;
+        if !is_this_pc_path(&path) {
+            self.settings.view_mode = self.settings.view_for_path(&path);
+        }
         let sh = self.settings.show_hidden;
-        let sc = self.sort_col;
-        let sa = self.sort_asc;
         self.pane_mut().navigate_to(path.clone(), push_history, "", sh, sc, sa);
         self.refresh_inspector();
         self.start_dir_watcher(path);
@@ -1935,6 +2085,7 @@ unsafe extern "system" fn wnd_proc(
             if lparam.0 != 0 {
                 let drives = *Box::from_raw(lparam.0 as *mut Vec<DriveInfo>);
                 state.drives = drives;
+                state.refresh_inspector();
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -2219,9 +2370,11 @@ unsafe extern "system" fn wnd_proc(
                 .collect();
 
             let active_tab = &state.tabs[state.active_tab];
-            let dual = state.settings.view_mode == ViewMode::DualPane;
+            let dual = state.settings.dual_pane;
             let p0 = &active_tab.panes[0];
             let p1 = &active_tab.panes[1];
+            let p0_vm = state.settings.view_for_path(&p0.listing.current_path);
+            let p1_vm = state.settings.view_for_path(&p1.listing.current_path);
 
             let primary_data = PaneRenderData {
                 listing: &p0.listing,
@@ -2231,6 +2384,7 @@ unsafe extern "system" fn wnd_proc(
                 selected_set: &p0.selected_set,
                 hover_vis: p0.hover_vis,
                 active_pane: !dual || active_tab.active_pane == 0,
+                view_mode: p0_vm,
             };
             let secondary_data = if dual {
                 Some(PaneRenderData {
@@ -2241,6 +2395,7 @@ unsafe extern "system" fn wnd_proc(
                     selected_set: &p1.selected_set,
                     hover_vis: p1.hover_vis,
                     active_pane: active_tab.active_pane == 1,
+                    view_mode: p1_vm,
                 })
             } else {
                 None
@@ -2294,6 +2449,7 @@ unsafe extern "system" fn wnd_proc(
                 notify_hwnd: hwnd,
                 sidebar_collapsed: state.sidebar_collapsed,
                 dual_split: state.dual_split,
+                active_view_mode: state.active_view_mode(),
             };
 
             let _ = state.renderer.render(
@@ -2312,9 +2468,8 @@ unsafe extern "system" fn wnd_proc(
                 state.context_menu = None;
                 let delta = ((wparam.0 >> 16) as i16) as f32;
                 let row_h = row_h_for_scale(state.settings.font_scale, state.settings.icon_scale);
-                let step = if state.settings.view_mode == ViewMode::Grid { 96.0 } else { row_h * 3.0 };
                 let mut target_pane = state.active_pane_idx();
-                if state.settings.view_mode == ViewMode::DualPane {
+                if state.settings.dual_pane {
                     let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                     let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut pt = POINT { x: sx, y: sy };
@@ -2327,6 +2482,11 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                let step = match state.pane_view_mode(target_pane) {
+                    ViewMode::Grid => 96.0,
+                    ViewMode::Tiles => 72.0,
+                    ViewMode::List => row_h * 3.0,
+                };
                 state.tab_mut().panes[target_pane].scroll_y -= (delta / 120.0) * step;
                 state.clamp_scroll_for_pane(target_pane);
                 let _ = InvalidateRect(hwnd, None, false);
@@ -2453,7 +2613,7 @@ unsafe extern "system" fn wnd_proc(
             let lx = phys_x / state.scale();
             let ly = phys_y / state.scale();
 
-            if state.settings.view_mode == ViewMode::DualPane
+            if state.settings.dual_pane
                 && !state.settings_open
                 && state.context_menu.is_none()
                 && state.prompt.is_none()
@@ -2509,6 +2669,7 @@ unsafe extern "system" fn wnd_proc(
                             let q = state.search_query.clone();
                             let sh = state.settings.show_hidden;
                             state.pane_mut().apply_filter(&q, sh);
+                            state.sync_active_drive_prefs();
                             let p = state.pane().saved_path.clone();
                             state.start_dir_watcher(p);
                             state.refresh_inspector();
@@ -2520,6 +2681,7 @@ unsafe extern "system" fn wnd_proc(
                             if state.active_tab >= state.tabs.len() {
                                 state.active_tab = state.tabs.len() - 1;
                             }
+                            state.sync_active_drive_prefs();
                             let wp = state.pane().saved_path.clone();
                             state.start_dir_watcher(wp);
                             state.refresh_inspector();
@@ -2559,11 +2721,6 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::NavUp => state.go_up(),
                     ClickAction::RefreshBtn => state.execute_context_action(hwnd, ContextAction::Refresh),
                     ClickAction::NavPath(p) => state.navigate_active(p, true),
-                    ClickAction::SelectThisPcPath { pane, path } => {
-                        let p_idx = pane.min(1);
-                        state.tab_mut().active_pane = p_idx;
-                        state.navigate_active(path, true);
-                    }
                     ClickAction::ToggleSidebar => {
                         state.sidebar_collapsed = !state.sidebar_collapsed;
                         state.clamp_scroll();
@@ -2577,6 +2734,9 @@ unsafe extern "system" fn wnd_proc(
                         state.sort_asc = state.sort_col == SortColumn::Name;
                         let sc = state.sort_col;
                         let sa = state.sort_asc;
+                        let cur_p = state.pane().listing.current_path.clone();
+                        state.settings.set_sort_for_path(&cur_p, sc, sa);
+                        state.settings.save();
                         let q = state.search_query.clone();
                         let sh = state.settings.show_hidden;
                         state.pane_mut().listing.sort_by(sc, sa);
@@ -2599,8 +2759,32 @@ unsafe extern "system" fn wnd_proc(
                         state.refresh_inspector();
                     }
                     ClickAction::SetViewMode(vm) => {
-                        state.settings.view_mode = vm;
+                        let cur_p = state.pane().listing.current_path.clone();
+                        let target_p = if is_this_pc_path(&cur_p) {
+                            state
+                                .pane()
+                                .selected_vis
+                                .and_then(|vi| state.drives.get(vi))
+                                .map(|d| d.path.clone())
+                                .unwrap_or(cur_p)
+                        } else {
+                            cur_p
+                        };
+                        state.settings.set_view_for_path(&target_p, vm);
                         state.settings.save();
+                        state.clamp_scroll();
+                        state.refresh_inspector();
+                        if let Some(ch) = AppSettings::drive_letter_of(&target_p) {
+                            state.show_toast(
+                                hwnd,
+                                format!("Диск {}: — сохранён вид «{}»", ch, vm.label_ru()),
+                            );
+                        }
+                    }
+                    ClickAction::ToggleDualPane => {
+                        state.settings.dual_pane = !state.settings.dual_pane;
+                        state.settings.save();
+                        state.sync_active_drive_prefs();
                         state.clamp_scroll();
                         state.refresh_inspector();
                     }
@@ -2611,7 +2795,15 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::OpenSelected => state.activate_selected(hwnd),
                     ClickAction::OpenTerminalHere => {
                         let dir = state.pane().listing.current_path.clone();
-                        open_terminal_at(&dir);
+                        if is_this_pc_path(&dir) {
+                            if let Some((sel_p, _)) = state.selected_path_and_dir() {
+                                open_terminal_at(&sel_p);
+                            } else if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+                                open_terminal_at(&home);
+                            }
+                        } else {
+                            open_terminal_at(&dir);
+                        }
                     }
                     ClickAction::NewFolderBtn => {
                         state.execute_context_action(hwnd, ContextAction::NewFolder);
@@ -2620,6 +2812,7 @@ unsafe extern "system" fn wnd_proc(
                         let p_idx = p.min(1);
                         if state.tab().active_pane != p_idx {
                             state.tab_mut().active_pane = p_idx;
+                            state.sync_active_drive_prefs();
                             let wp = state.pane().saved_path.clone();
                             state.start_dir_watcher(wp);
                         }
@@ -2783,6 +2976,9 @@ unsafe extern "system" fn wnd_proc(
                         }
                         let sc = state.sort_col;
                         let sa = state.sort_asc;
+                        let cur_p = state.pane().listing.current_path.clone();
+                        state.settings.set_sort_for_path(&cur_p, sc, sa);
+                        state.settings.save();
                         let q = state.search_query.clone();
                         let sh = state.settings.show_hidden;
                         state.pane_mut().listing.sort_by(sc, sa);
@@ -3040,17 +3236,18 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if vk == VK_F5.0 {
-                if state.settings.view_mode == ViewMode::DualPane {
+                if state.settings.dual_pane {
                     let src_paths = state.selected_paths();
                     let other_idx = 1 - state.tab().active_pane;
                     let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                    let n = copy_or_move_paths(&src_paths, &dst_dir, false);
-                    if n > 0 {
-                        let sh = state.settings.show_hidden;
-                        let sc = state.sort_col;
-                        let sa = state.sort_asc;
-                        state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
-                        state.show_toast(hwnd, format!("F5: скопировано в соседнюю панель ({})", n));
+                    if !is_this_pc_path(&dst_dir) {
+                        let n = copy_or_move_paths(&src_paths, &dst_dir, false);
+                        if n > 0 {
+                            let sh = state.settings.show_hidden;
+                            let (sc, sa) = state.settings.sort_for_path(&dst_dir, state.sort_col, state.sort_asc);
+                            state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                            state.show_toast(hwnd, format!("F5: скопировано в соседнюю панель ({})", n));
+                        }
                     }
                 } else {
                     state.execute_context_action(hwnd, ContextAction::Refresh);
@@ -3058,18 +3255,19 @@ unsafe extern "system" fn wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
-            if vk == VK_F6.0 && state.settings.view_mode == ViewMode::DualPane {
+            if vk == VK_F6.0 && state.settings.dual_pane {
                 let src_paths = state.selected_paths();
                 let other_idx = 1 - state.tab().active_pane;
                 let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                let n = copy_or_move_paths(&src_paths, &dst_dir, true);
-                if n > 0 {
-                    let sh = state.settings.show_hidden;
-                    let sc = state.sort_col;
-                    let sa = state.sort_asc;
-                    state.reload_current();
-                    state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
-                    state.show_toast(hwnd, format!("F6: перемещено в соседнюю панель ({})", n));
+                if !is_this_pc_path(&dst_dir) {
+                    let n = copy_or_move_paths(&src_paths, &dst_dir, true);
+                    if n > 0 {
+                        let sh = state.settings.show_hidden;
+                        let (sc, sa) = state.settings.sort_for_path(&dst_dir, state.sort_col, state.sort_asc);
+                        state.reload_current();
+                        state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                        state.show_toast(hwnd, format!("F6: перемещено в соседнюю панель ({})", n));
+                    }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -3079,7 +3277,11 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
 
-            let total = state.pane().visible_indices.len();
+            let total = if is_this_pc_path(&state.pane().listing.current_path) {
+                state.this_pc_total_items()
+            } else {
+                state.pane().visible_indices.len()
+            };
 
             if ctrl && vk == VK_OEM_COMMA.0 {
                 state.settings_open = false;
@@ -3118,12 +3320,14 @@ unsafe extern "system" fn wnd_proc(
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;
                     }
+                    state.sync_active_drive_prefs();
                     let wp = state.pane().saved_path.clone();
                     state.start_dir_watcher(wp);
                     state.refresh_inspector();
                 }
-            } else if vk == VK_TAB.0 && state.settings.view_mode == ViewMode::DualPane {
+            } else if vk == VK_TAB.0 && state.settings.dual_pane {
                 state.tab_mut().active_pane = 1 - state.tab().active_pane;
+                state.sync_active_drive_prefs();
                 let wp = state.pane().saved_path.clone();
                 state.start_dir_watcher(wp);
                 state.refresh_inspector();
@@ -3150,9 +3354,10 @@ unsafe extern "system" fn wnd_proc(
                 state.search_focused = false;
                 state.activate_selected(hwnd);
             } else if vk == VK_DOWN.0 && total > 0 {
-                let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
+                let p_idx = state.active_pane_idx();
+                let step = state.multi_cols_for_pane(p_idx);
                 let next = state.pane().selected_vis.map(|i| (i + step).min(total - 1)).unwrap_or(0);
-                if shift {
+                if shift && !is_this_pc_path(&state.pane().listing.current_path) {
                     let cur = state.pane().selected_vis.unwrap_or(0);
                     let p = state.pane_mut();
                     for idx in cur.min(next)..=cur.max(next) {
@@ -3165,9 +3370,10 @@ unsafe extern "system" fn wnd_proc(
                 state.ensure_visible(next);
                 state.refresh_inspector();
             } else if vk == VK_UP.0 && total > 0 {
-                let step = if state.settings.view_mode == ViewMode::Grid { state.grid_cols() } else { 1 };
+                let p_idx = state.active_pane_idx();
+                let step = state.multi_cols_for_pane(p_idx);
                 let prev = state.pane().selected_vis.map(|i| i.saturating_sub(step)).unwrap_or(0);
-                if shift {
+                if shift && !is_this_pc_path(&state.pane().listing.current_path) {
                     let cur = state.pane().selected_vis.unwrap_or(0);
                     let p = state.pane_mut();
                     for idx in cur.min(prev)..=cur.max(prev) {
@@ -3177,6 +3383,16 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     state.pane_mut().select_single(prev);
                 }
+                state.ensure_visible(prev);
+                state.refresh_inspector();
+            } else if vk == VK_RIGHT.0 && total > 0 && state.multi_cols_for_pane(state.active_pane_idx()) > 1 {
+                let next = state.pane().selected_vis.map(|i| (i + 1).min(total - 1)).unwrap_or(0);
+                state.pane_mut().select_single(next);
+                state.ensure_visible(next);
+                state.refresh_inspector();
+            } else if vk == VK_LEFT.0 && total > 0 && state.multi_cols_for_pane(state.active_pane_idx()) > 1 {
+                let prev = state.pane().selected_vis.map(|i| i.saturating_sub(1)).unwrap_or(0);
+                state.pane_mut().select_single(prev);
                 state.ensure_visible(prev);
                 state.refresh_inspector();
             } else if vk == VK_NEXT.0 && total > 0 {

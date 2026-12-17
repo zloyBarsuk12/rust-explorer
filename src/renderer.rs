@@ -39,7 +39,13 @@ pub fn grid_card_dims(icon_scale: f32) -> (f32, f32) {
     ((142.0 * s).round(), (122.0 * s).round())
 }
 
+pub fn tile_card_dims(font_scale: f32, icon_scale: f32) -> (f32, f32) {
+    let s = font_scale.max(icon_scale * 0.90).clamp(0.85, 1.55);
+    ((246.0 * s).round(), (62.0 * s).round())
+}
+
 pub const GRID_GAP: f32 = 10.0;
+pub const TILE_GAP: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
@@ -101,12 +107,12 @@ pub enum ClickAction {
     NavUp,
     RefreshBtn,
     NavPath(PathBuf),
-    SelectThisPcPath { pane: usize, path: PathBuf },
     ToggleSidebar,
     CycleSort,
     FocusSearch,
     ClearSearch,
     SetViewMode(ViewMode),
+    ToggleDualPane,
     ToggleInspector,
     OpenSelected,
     OpenTerminalHere,
@@ -173,6 +179,7 @@ pub struct PaneRenderData<'a> {
     pub selected_set: &'a HashSet<usize>,
     pub hover_vis: Option<usize>,
     pub active_pane: bool,
+    pub view_mode: ViewMode,
 }
 
 pub struct InspectorData<'a> {
@@ -210,6 +217,7 @@ pub struct RenderFrame<'a> {
     pub notify_hwnd: HWND,
     pub sidebar_collapsed: bool,
     pub dual_split: f32,
+    pub active_view_mode: ViewMode,
 }
 
 pub struct Renderer {
@@ -1100,17 +1108,17 @@ impl Renderer {
         let has_sel = !on_this_pc && (!active_pane.selected_set.is_empty() || active_pane.selected_vis.is_some());
         let compact_cmd = w < 1050.0;
 
-        // Right-side command controls: [⇅ Сортировка] | [☰ ⊞ ◫] | [>_] | [◨ Сведения]
-        let det_w = if w < 900.0 { 36.0 } else { 96.0 };
+        // Right-side command controls: [⇅ Сортировка] | [☰ ▤ ⊞ | ◫] | [>_] | [◨ Сведения]
+        let det_w = if w < 940.0 { 36.0 } else { 96.0 };
         let det_r = D2D_RECT_F { left: w - det_w - 12.0, top: cmd_y0, right: w - 12.0, bottom: cmd_y1 };
-        let term_r = D2D_RECT_F { left: det_r.left - 40.0, top: cmd_y0, right: det_r.left - 6.0, bottom: cmd_y1 };
-        let view_r = D2D_RECT_F { left: term_r.left - 96.0, top: cmd_y0, right: term_r.left - 6.0, bottom: cmd_y1 };
+        let term_r = D2D_RECT_F { left: det_r.left - 38.0, top: cmd_y0, right: det_r.left - 6.0, bottom: cmd_y1 };
+        let view_r = D2D_RECT_F { left: term_r.left - 128.0, top: cmd_y0, right: term_r.left - 6.0, bottom: cmd_y1 };
         let sort_lbl = match frame.sort_col {
             SortColumn::Name => "⇅ Имя",
             SortColumn::Date => "⇅ Дата",
             SortColumn::Size => "⇅ Размер",
         };
-        let sort_r = D2D_RECT_F { left: view_r.left - 82.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
+        let sort_r = D2D_RECT_F { left: view_r.left - 80.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
 
         // Left-side command controls: [⊕ Создать] | [Вырезать] [Копировать] [Вставить] [Имя] [В ZIP] [Удалить]
         let mut lx = 12.0;
@@ -1193,12 +1201,23 @@ impl Renderer {
             hits.push(HitRegion { left: sort_r.left, top: sort_r.top, right: sort_r.right, bottom: sort_r.bottom, is_titlebar_control: false, action: ClickAction::CycleSort });
         }
 
+        // Determine highlighted ViewMode on Command Bar (for This PC, shows the selected drive's saved ViewMode!)
+        let highlighted_vm = if on_this_pc {
+            active_pane
+                .selected_vis
+                .and_then(|vi| frame.drives.get(vi))
+                .map(|d| frame.settings.view_for_path(&d.path))
+                .unwrap_or(frame.active_view_mode)
+        } else {
+            frame.active_view_mode
+        };
+
         unsafe {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: view_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
         }
-        for (dx, vm) in [(0.0, ViewMode::List), (30.0, ViewMode::Grid), (60.0, ViewMode::DualPane)] {
-            let vr = D2D_RECT_F { left: view_r.left + 3.0 + dx, top: cmd_y0 + 2.5, right: view_r.left + 30.0 + dx, bottom: cmd_y1 - 2.5 };
-            let active = frame.settings.view_mode == vm;
+        for (dx, vm) in [(0.0, ViewMode::List), (29.0, ViewMode::Tiles), (58.0, ViewMode::Grid)] {
+            let vr = D2D_RECT_F { left: view_r.left + 3.0 + dx, top: cmd_y0 + 2.5, right: view_r.left + 29.5 + dx, bottom: cmd_y1 - 2.5 };
+            let active = highlighted_vm == vm;
             if active {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: vr, radiusX: 5.0, radiusY: 5.0 }, &b_soft);
@@ -1208,11 +1227,34 @@ impl Renderer {
             let ibrush = if active { &b_accent } else { &b_muted };
             match vm {
                 ViewMode::List => draw_view_list_icon(&target, icx, cmd_cy, ibrush),
+                ViewMode::Tiles => draw_view_tiles_icon(&target, icx, cmd_cy, ibrush),
                 ViewMode::Grid => draw_view_grid_icon(&target, icx, cmd_cy, ibrush),
-                ViewMode::DualPane => draw_view_dual_icon(&target, icx, cmd_cy, ibrush),
             }
             hits.push(HitRegion { left: vr.left, top: vr.top, right: vr.right, bottom: vr.bottom, is_titlebar_control: false, action: ClickAction::SetViewMode(vm) });
         }
+        // Subtle separator + 2-pane toggle button `[◫]`
+        unsafe {
+            target.DrawLine(
+                D2D_POINT_2F { x: view_r.left + 92.5, y: cmd_cy - 7.0 },
+                D2D_POINT_2F { x: view_r.left + 92.5, y: cmd_cy + 7.0 },
+                &b_border,
+                1.0,
+                None,
+            );
+        }
+        let dual_vr = D2D_RECT_F { left: view_r.left + 96.0, top: cmd_y0 + 2.5, right: view_r.right - 3.0, bottom: cmd_y1 - 2.5 };
+        if frame.settings.dual_pane {
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dual_vr, radiusX: 5.0, radiusY: 5.0 }, &b_soft);
+            }
+        }
+        draw_view_dual_icon(
+            &target,
+            (dual_vr.left + dual_vr.right) * 0.5,
+            cmd_cy,
+            if frame.settings.dual_pane { &b_accent } else { &b_muted },
+        );
+        hits.push(HitRegion { left: dual_vr.left, top: dual_vr.top, right: dual_vr.right, bottom: dual_vr.bottom, is_titlebar_control: false, action: ClickAction::ToggleDualPane });
 
         self.draw_str(&target, ">_", &f_center, term_r, &b_text);
         hits.push(HitRegion { left: term_r.left, top: term_r.top, right: term_r.right, bottom: term_r.bottom, is_titlebar_control: false, action: ClickAction::OpenTerminalHere });
@@ -1253,7 +1295,7 @@ impl Renderer {
         let body_top = HEADER_TOTAL_H;
         let body_bot = (h - STATUS_H).max(body_top + 40.0);
         let show_sidebar = !frame.sidebar_collapsed && w >= 620.0;
-        let min_for_insp = if frame.settings.view_mode == ViewMode::DualPane { 1060.0 } else { 820.0 };
+        let min_for_insp = if frame.settings.dual_pane { 1060.0 } else { 820.0 };
         let show_insp = frame.settings.show_inspector && w >= min_for_insp && frame.inspector.is_some();
 
         let content_left = if show_sidebar { SIDEBAR_W } else { 0.0 };
@@ -1457,16 +1499,18 @@ impl Renderer {
             target.FillRectangle(&canvas_r, &b_surface_alt);
         }
 
-        if frame.settings.view_mode == ViewMode::DualPane && frame.secondary.is_some() {
+        if frame.settings.dual_pane && frame.secondary.is_some() {
             let split = frame.dual_split.clamp(0.24, 0.76);
             let mid = (content_left + (content_right - content_left) * split).round();
+            let sec_ref = frame.secondary.as_ref().unwrap();
             self.draw_pane(
                 &target,
                 0,
                 &frame.primary,
+                frame.settings,
                 frame.favorites,
                 frame.drives,
-                ViewMode::List,
+                frame.primary.view_mode,
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
@@ -1497,10 +1541,11 @@ impl Renderer {
             self.draw_pane(
                 &target,
                 1,
-                frame.secondary.as_ref().unwrap(),
+                sec_ref,
+                frame.settings,
                 frame.favorites,
                 frame.drives,
-                ViewMode::List,
+                sec_ref.view_mode,
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
@@ -1514,9 +1559,10 @@ impl Renderer {
                 &target,
                 0,
                 &frame.primary,
+                frame.settings,
                 frame.favorites,
                 frame.drives,
-                frame.settings.view_mode,
+                frame.primary.view_mode,
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
@@ -1681,12 +1727,37 @@ impl Renderer {
         let mut st = std::mem::take(&mut self.status_buf);
         st.clear();
         if on_this_pc {
-            let _ = write!(
-                st,
-                "Устройств и дисков: {}  |  Закреплённых папок: {}",
-                frame.drives.len(),
-                frame.favorites.len()
-            );
+            if let Some(vi) = active_pane.selected_vis {
+                if let Some(drv) = frame.drives.get(vi) {
+                    if drv.hw_info.is_empty() {
+                        let _ = write!(
+                            st,
+                            "Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть",
+                            drv.volume_name, drv.label, drv.free_line
+                        );
+                    } else {
+                        let _ = write!(
+                            st,
+                            "Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть",
+                            drv.volume_name, drv.label, drv.hw_info
+                        );
+                    }
+                } else if let Some(fav) = frame.favorites.get(vi.saturating_sub(frame.drives.len())) {
+                    let _ = write!(
+                        st,
+                        "Выбрано: {} (Быстрый доступ)  •  Двойной клик / Enter — открыть",
+                        fav.label
+                    );
+                } else {
+                    let _ = write!(st, "Устройств и дисков: {}", frame.drives.len());
+                }
+            } else {
+                let _ = write!(
+                    st,
+                    "Устройств и дисков: {}  |  Двойной клик — открыть диск",
+                    frame.drives.len()
+                );
+            }
         } else {
             let vis_count = active_pane.visible_indices.len();
             let sel_count = active_pane.selected_set.len();
@@ -1762,6 +1833,8 @@ impl Renderer {
         &mut self,
         target: &ID2D1HwndRenderTarget,
         pane_id: usize,
+        pane: &PaneRenderData,
+        settings: &AppSettings,
         favorites: &[FavoriteItem],
         drives: &[DriveInfo],
         bounds: D2D_RECT_F,
@@ -1771,14 +1844,18 @@ impl Renderer {
         let b_text = self.brush_text.as_ref().unwrap().clone();
         let b_muted = self.brush_muted.as_ref().unwrap().clone();
         let b_accent = self.brush_accent.as_ref().unwrap().clone();
+        let b_soft = self.brush_accent_soft.as_ref().unwrap().clone();
         let b_danger = self.brush_danger.as_ref().unwrap().clone();
         let b_surface = self.brush_surface.as_ref().unwrap().clone();
         let b_pill = self.brush_pill.as_ref().unwrap().clone();
         let b_border = self.brush_border.as_ref().unwrap().clone();
+        let b_border_strong = self.brush_border_strong.as_ref().unwrap().clone();
         let b_hover = self.brush_hover.as_ref().unwrap().clone();
         let f_section = self.section_format.clone();
         let f_bold = self.bold_format.clone();
         let f_small = self.small_format.clone();
+        let f_tiny = self.tiny_upper_format.clone();
+        let f_csmall = self.center_small_format.clone();
 
         unsafe {
             target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1786,7 +1863,7 @@ impl Renderer {
 
         let pad_x = 22.0;
         let avail_w = (bounds.right - bounds.left - pad_x * 2.0).max(160.0);
-        let mut cy = bounds.top + 16.0;
+        let mut cy = bounds.top + 16.0 - pane.scroll_y;
 
         // Section 1: Устройства и диски (N)
         let drv_hdr = format!("▾   Устройства и диски ({})", drives.len());
@@ -1807,8 +1884,8 @@ impl Renderer {
             1usize
         };
         let gap = 12.0;
-        let tile_w = ((avail_w - gap * (drv_cols.saturating_sub(1) as f32)) / (drv_cols as f32)).max(160.0);
-        let tile_h = 78.0;
+        let tile_w = ((avail_w - gap * (drv_cols.saturating_sub(1) as f32)) / (drv_cols as f32)).max(170.0);
+        let tile_h = 98.0;
 
         for (i, drv) in drives.iter().enumerate() {
             let row = i / drv_cols;
@@ -1816,10 +1893,36 @@ impl Renderer {
             let tx = bounds.left + pad_x + (col as f32) * (tile_w + gap);
             let ty = cy + (row as f32) * (tile_h + gap);
             let tr = D2D_RECT_F { left: tx, top: ty, right: tx + tile_w, bottom: ty + tile_h };
+            let is_sel = pane.active_pane && pane.selected_vis == Some(i);
+            let is_hov = pane.hover_vis == Some(i);
 
             unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_surface);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.5, radiusY: 8.5 },
+                    if is_sel {
+                        &b_soft
+                    } else if is_hov {
+                        &b_hover
+                    } else {
+                        &b_surface
+                    },
+                );
+                target.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.5, radiusY: 8.5 },
+                    if is_sel { &b_border_strong } else { &b_border },
+                    if is_sel { 1.3 } else { 1.0 },
+                    None,
+                );
+                if is_sel {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: tx + 1.0, top: ty + 16.0, right: tx + 4.0, bottom: tr.bottom - 16.0 },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        },
+                        &b_accent,
+                    );
+                }
             }
 
             self.draw_entry_shell_icon(
@@ -1828,38 +1931,62 @@ impl Renderer {
                 &drv.label,
                 true,
                 tx + 14.0,
-                ty + 18.0,
-                40.0,
+                ty + 24.0,
+                42.0,
                 1.0,
                 notify_hwnd,
             );
 
+            // Small per-drive view badge in top-right corner (`Таблица` / `Плитка` / `Эскизы`)
+            let d_vm = settings.view_for_path(&drv.path);
+            let vm_lbl = d_vm.label_ru();
+            let badge_w = 56.0;
+            let badge_r = D2D_RECT_F { left: tr.right - badge_w - 10.0, top: ty + 9.0, right: tr.right - 10.0, bottom: ty + 26.0 };
+            if tile_w >= 230.0 {
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 4.5, radiusY: 4.5 }, &b_pill);
+                }
+                self.draw_str(target, vm_lbl, &f_csmall, badge_r, if is_sel { &b_accent } else { &b_muted });
+            }
+
+            let title_right = if tile_w >= 230.0 { badge_r.left - 6.0 } else { tr.right - 12.0 };
             let title = format!("{} ({})", drv.volume_name, drv.label);
             self.draw_str(
                 target,
                 &title,
                 &f_bold,
-                D2D_RECT_F { left: tx + 66.0, top: ty + 10.0, right: tr.right - 14.0, bottom: ty + 30.0 },
+                D2D_RECT_F { left: tx + 66.0, top: ty + 8.0, right: title_right.max(tx + 90.0), bottom: ty + 28.0 },
                 &b_text,
             );
 
             // Authentic Windows 11 Drive capacity bar
-            let bar_bg = D2D_RECT_F { left: tx + 66.0, top: ty + 35.0, right: (tr.right - 14.0).max(tx + 90.0), bottom: ty + 43.0 };
+            let bar_bg = D2D_RECT_F { left: tx + 66.0, top: ty + 33.0, right: (tr.right - 12.0).max(tx + 90.0), bottom: ty + 40.5 };
             let fill_w = (bar_bg.right - bar_bg.left) * drv.used_ratio.clamp(0.03, 1.0);
             let bar_fg = D2D_RECT_F { left: bar_bg.left, top: bar_bg.top, right: bar_bg.left + fill_w, bottom: bar_bg.bottom };
             let is_high = drv.used_ratio > 0.85;
             unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 4.0, radiusY: 4.0 }, &b_pill);
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 4.0, radiusY: 4.0 }, if is_high { &b_danger } else { &b_accent });
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 3.8, radiusY: 3.8 }, &b_pill);
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 3.8, radiusY: 3.8 }, if is_high { &b_danger } else { &b_accent });
             }
 
             self.draw_str(
                 target,
                 &drv.free_line,
                 &f_small,
-                D2D_RECT_F { left: tx + 66.0, top: ty + 47.0, right: tr.right - 14.0, bottom: ty + 68.0 },
-                &b_muted,
+                D2D_RECT_F { left: tx + 66.0, top: ty + 44.0, right: tr.right - 12.0, bottom: ty + 64.0 },
+                &b_text,
             );
+
+            // Smaller muted hardware model / bus type / filesystem line (`Samsung SSD 980 PRO · NVMe SSD · NTFS`)
+            if !drv.hw_info.is_empty() {
+                self.draw_str(
+                    target,
+                    &drv.hw_info,
+                    &f_tiny,
+                    D2D_RECT_F { left: tx + 66.0, top: ty + 65.0, right: tr.right - 12.0, bottom: ty + 86.0 },
+                    &b_muted,
+                );
+            }
 
             if tr.bottom > bounds.top && tr.top < bounds.bottom {
                 hits.push(HitRegion {
@@ -1868,9 +1995,9 @@ impl Renderer {
                     right: tr.right,
                     bottom: tr.bottom.min(bounds.bottom),
                     is_titlebar_control: false,
-                    action: ClickAction::SelectThisPcPath {
+                    action: ClickAction::SelectEntry {
                         pane: pane_id,
-                        path: drv.path.clone(),
+                        visible_idx: i,
                     },
                 });
             }
@@ -1879,8 +2006,8 @@ impl Renderer {
         let drv_rows = (drives.len() + drv_cols - 1) / drv_cols;
         cy += (drv_rows as f32) * (tile_h + gap) + 18.0;
 
-        // Section 2: Быстрый доступ (Pinned Folders)
-        if !favorites.is_empty() && cy + 40.0 < bounds.bottom {
+        // Section 2: Быстрый доступ (Pinned Folders — single-click selects, double-click opens!)
+        if !favorites.is_empty() && cy + 30.0 < bounds.bottom {
             let fav_hdr = format!("▾   Быстрый доступ ({})", favorites.len());
             self.draw_str(
                 target,
@@ -1902,15 +2029,32 @@ impl Renderer {
             let f_h = 58.0;
 
             for (i, fav) in favorites.iter().enumerate() {
+                let vis_idx = drives.len() + i;
                 let row = i / fav_cols;
                 let col = i % fav_cols;
                 let fx = bounds.left + pad_x + (col as f32) * (f_w + gap);
                 let fy = cy + (row as f32) * (f_h + gap);
                 let fr = D2D_RECT_F { left: fx, top: fy, right: fx + f_w, bottom: fy + f_h };
+                let is_sel = pane.active_pane && pane.selected_vis == Some(vis_idx);
+                let is_hov = pane.hover_vis == Some(vis_idx);
 
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 }, &b_hover);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 }, &b_border, 1.0, None);
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 },
+                        if is_sel {
+                            &b_soft
+                        } else if is_hov {
+                            &b_hover
+                        } else {
+                            &b_surface
+                        },
+                    );
+                    target.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: fr, radiusX: 8.0, radiusY: 8.0 },
+                        if is_sel { &b_border_strong } else { &b_border },
+                        if is_sel { 1.3 } else { 1.0 },
+                        None,
+                    );
                 }
 
                 self.draw_entry_shell_icon(
@@ -1946,9 +2090,9 @@ impl Renderer {
                         right: fr.right,
                         bottom: fr.bottom.min(bounds.bottom),
                         is_titlebar_control: false,
-                        action: ClickAction::SelectThisPcPath {
+                        action: ClickAction::SelectEntry {
                             pane: pane_id,
-                            path: fav.path.clone(),
+                            visible_idx: vis_idx,
                         },
                     });
                 }
@@ -1966,6 +2110,7 @@ impl Renderer {
         target: &ID2D1HwndRenderTarget,
         pane_id: usize,
         pane: &PaneRenderData,
+        settings: &AppSettings,
         favorites: &[FavoriteItem],
         drives: &[DriveInfo],
         mode: ViewMode,
@@ -2035,6 +2180,8 @@ impl Renderer {
             self.draw_this_pc_dashboard(
                 target,
                 pane_id,
+                pane,
+                settings,
                 favorites,
                 drives,
                 D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom },
@@ -2200,6 +2347,180 @@ impl Renderer {
             // Thin Windows 11 Scrollbar Thumb
             let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
             let content_h = (total as f32) * row_h;
+            if content_h > avail_h + 2.0 {
+                let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
+                let max_sc = (content_h - avail_h).max(1.0);
+                let ratio = (pane.scroll_y / max_sc).clamp(0.0, 1.0);
+                let ty = list_top + 3.0 + ratio * (avail_h - thumb_h);
+                let sb_r = D2D_RECT_F { left: bounds.right - 6.5, top: ty, right: bounds.right - 3.0, bottom: ty + thumb_h };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sb_r, radiusX: 1.8, radiusY: 1.8 }, &b_muted);
+                }
+            }
+
+            unsafe {
+                target.PopAxisAlignedClip();
+            }
+        } else if mode == ViewMode::Tiles {
+            // ================================================================
+            // AUTHENTIC WINDOWS EXPLORER "ПЛИТКА" (HORIZONTAL MULTI-COLUMN TILES)
+            // ================================================================
+            list_top += 10.0;
+            unsafe {
+                target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            let (min_tw, tile_h) = tile_card_dims(self.loaded_font_scale, icon_scale);
+            let avail_w = (pw - 28.0).max(min_tw);
+            let cols = ((avail_w / (min_tw + TILE_GAP)).floor() as usize).max(1);
+            let tile_w = ((avail_w - TILE_GAP * (cols.saturating_sub(1) as f32)) / (cols as f32)).max(150.0);
+            let step_y = tile_h + TILE_GAP;
+            let total = pane.visible_indices.len();
+            let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
+            let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
+            let start_vi = first_row * cols;
+            let end_vi = ((first_row + vis_rows) * cols).min(total);
+            let icon_box = (tile_h - 18.0).clamp(32.0, 56.0);
+
+            for vi in start_vi..end_vi {
+                let row = vi / cols;
+                let col = vi % cols;
+                let cx = bounds.left + 14.0 + (col as f32) * (tile_w + TILE_GAP);
+                let cy = list_top + (row as f32) * step_y - pane.scroll_y;
+                let tile_r = D2D_RECT_F { left: cx, top: cy, right: cx + tile_w, bottom: cy + tile_h };
+                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
+
+                let ei = pane.visible_indices[vi];
+                let entry = &pane.listing.entries[ei];
+                let ename = pane.listing.name_of(entry);
+                let (_badge_s, kind_s, is_dimmed, _is_special) =
+                    classify_entry(ename, entry.is_dir, entry.is_hidden);
+
+                unsafe {
+                    if is_sel {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tile_r, radiusX: 7.0, radiusY: 7.0 }, &b_soft);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tile_r, radiusX: 7.0, radiusY: 7.0 }, &b_border_strong, 1.1, None);
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: cx + 1.0, top: cy + 10.0, right: cx + 3.8, bottom: cy + tile_h - 10.0 },
+                                radiusX: 1.4,
+                                radiusY: 1.4,
+                            },
+                            &b_accent,
+                        );
+                    } else if pane.hover_vis == Some(vi) {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tile_r, radiusX: 7.0, radiusY: 7.0 }, &b_hover);
+                    }
+                }
+
+                let ext_low = if entry.is_dir {
+                    String::new()
+                } else {
+                    ename
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+
+                let full_path_opt = if !is_bench {
+                    Some(pane.listing.current_path.join(ename))
+                } else {
+                    None
+                };
+
+                let live_thumb = if !entry.is_dir && is_thumbnail_image_ext(&ext_low) {
+                    full_path_opt
+                        .as_deref()
+                        .and_then(|p| self.get_async_path_bitmap(target, p, true, notify_hwnd))
+                } else {
+                    None
+                };
+
+                let iy = cy + (tile_h - icon_box) * 0.5;
+                if let Some(bmp) = live_thumb {
+                    let frame_r = D2D_RECT_F { left: cx + 10.0, top: iy, right: cx + 10.0 + icon_box, bottom: iy + icon_box };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: frame_r, radiusX: 5.0, radiusY: 5.0 }, &b_bar);
+                    }
+                    draw_bitmap_aspect_fit(
+                        target,
+                        &bmp,
+                        D2D_RECT_F { left: frame_r.left + 2.0, top: frame_r.top + 2.0, right: frame_r.right - 2.0, bottom: frame_r.bottom - 2.0 },
+                        if is_dimmed && !is_sel { 0.68 } else { 1.0 },
+                    );
+                } else {
+                    self.draw_entry_shell_icon(
+                        target,
+                        full_path_opt.as_deref(),
+                        ename,
+                        entry.is_dir,
+                        cx + 10.0,
+                        iy,
+                        icon_box,
+                        if is_dimmed && !is_sel { 0.58 } else { 1.0 },
+                        notify_hwnd,
+                    );
+                }
+
+                // 3-line Windows Tile text block: Name / File Type / Size · Date
+                let tx0 = cx + 18.0 + icon_box;
+                let tx1 = (cx + tile_w - 10.0).max(tx0 + 24.0);
+                let h3 = (tile_h - 10.0) / 3.0;
+                self.draw_str(
+                    target,
+                    ename,
+                    if is_sel { &f_bold } else { &f_text },
+                    D2D_RECT_F { left: tx0, top: cy + 5.0, right: tx1, bottom: cy + 5.0 + h3 + 2.0 },
+                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                );
+                self.draw_str(
+                    target,
+                    kind_s,
+                    &f_small,
+                    D2D_RECT_F { left: tx0, top: cy + 5.0 + h3, right: tx1, bottom: cy + 5.0 + h3 * 2.0 + 1.0 },
+                    &b_muted,
+                );
+
+                let mut dbuf = std::mem::take(&mut self.date_buf);
+                format_date(entry.modified_secs, &mut dbuf);
+                if entry.is_dir {
+                    self.draw_str(
+                        target,
+                        &dbuf,
+                        &f_tiny,
+                        D2D_RECT_F { left: tx0, top: cy + 5.0 + h3 * 2.0, right: tx1, bottom: cy + tile_h - 4.0 },
+                        &b_muted,
+                    );
+                } else {
+                    let mut sbuf = std::mem::take(&mut self.size_buf);
+                    format_size(entry.size, false, &mut sbuf);
+                    let meta_line = format!("{}  ·  {}", sbuf, dbuf);
+                    self.draw_str(
+                        target,
+                        &meta_line,
+                        &f_tiny,
+                        D2D_RECT_F { left: tx0, top: cy + 5.0 + h3 * 2.0, right: tx1, bottom: cy + tile_h - 4.0 },
+                        &b_muted,
+                    );
+                    self.size_buf = sbuf;
+                }
+                self.date_buf = dbuf;
+
+                if cy + tile_h > bounds.top && cy < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: tile_r.left,
+                        top: tile_r.top.max(bounds.top),
+                        right: tile_r.right,
+                        bottom: tile_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+            }
+
+            let total_rows = (total + cols - 1) / cols;
+            let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
+            let content_h = (total_rows as f32) * step_y;
             if content_h > avail_h + 2.0 {
                 let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
                 let max_sc = (content_h - avail_h).max(1.0);
