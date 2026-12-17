@@ -23,7 +23,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+    SHGetFileInfoW, SHGetStockIconInfo, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHSTOCKICONINFO, SIID_DRIVEFIXED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, GetIconInfo, IsWindow, PostMessageW, DI_NORMAL, HICON, ICONINFO,
@@ -875,11 +876,47 @@ pub fn load_this_pc_shell_icon() -> Option<RawPremulBitmap> {
     }
 }
 
+fn load_stock_fixed_drive_icon() -> Option<RawPremulBitmap> {
+    let mut sii = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if SHGetStockIconInfo(SIID_DRIVEFIXED, SHGSI_ICON, &mut sii).is_err()
+            || sii.hIcon.is_invalid()
+        {
+            return None;
+        }
+        let bmp = hicon_to_raw_premul(sii.hIcon.0 as isize, 48);
+        let _ = DestroyIcon(sii.hIcon);
+        bmp
+    }
+}
+
 fn load_real_path_shell_icon(path: &Path) -> Option<RawPremulBitmap> {
     let s = path.to_string_lossy();
     if s.starts_with(r"\\") {
         // Avoid blocking on UNC network paths
         return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        let is_drive_root = s.len() <= 3;
+        // Never touch a sleeping HDD (e.g. probing `autorun.inf` or `desktop.ini`) just to render an icon!
+        if crate::listing::is_volume_sleeping(letter) {
+            return if is_drive_root {
+                load_stock_fixed_drive_icon()
+            } else {
+                None
+            };
+        }
+        if is_drive_root && letter != 'C' {
+            // Stock Windows 11 3D drive icon from imageres.dll — instant, zero disk touch!
+            if let Some(stock) = load_stock_fixed_drive_icon() {
+                return Some(stock);
+            }
+        }
     }
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     let mut shfi = SHFILEINFOW::default();
@@ -1003,61 +1040,63 @@ static MEDIA_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock
 fn media_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
     MEDIA_WORKER.get_or_init(|| {
         let pair = Arc::new((Mutex::new(AsyncMediaStore::default()), Condvar::new()));
-        let pair_bg = Arc::clone(&pair);
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            let (lock, cvar) = &*pair_bg;
-            loop {
-                let job = {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    while guard.queue.is_empty() {
-                        guard = match cvar.wait(guard) {
+        // 3 worker threads ensure one slow/waking volume never stalls icon or thumbnail loading on fast SSDs!
+        for _ in 0..3 {
+            let pair_bg = Arc::clone(&pair);
+            std::thread::spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                let (lock, cvar) = &*pair_bg;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                    }
-                    // Pop from back (LIFO) so items currently scrolled into the user's viewport decode first!
-                    guard.queue.pop_back()
-                };
-
-                let Some(job) = job else {
-                    continue;
-                };
-
-                let decoded = match job.kind {
-                    MediaJobKind::ImageThumb => decode_wic_thumbnail(&job.path, 168).map(Arc::new),
-                    MediaJobKind::RealShellIcon => load_real_path_shell_icon(&job.path).map(Arc::new),
-                };
-
-                let should_notify = decoded.is_some();
-                {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
+                        while guard.queue.is_empty() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                        }
+                        // Pop from back (LIFO) so items currently scrolled into the user's viewport decode first!
+                        guard.queue.pop_back()
                     };
-                    guard.in_flight.remove(&job.key);
-                    if guard.ready.len() >= 640 {
-                        // Keep memory bounded while retaining recently added entries
-                        guard.ready.clear();
-                    }
-                    guard.ready.insert(job.key, decoded);
-                }
 
-                if should_notify && job.notify_hwnd != 0 {
-                    let h = HWND(job.notify_hwnd as *mut c_void);
-                    unsafe {
-                        if IsWindow(h).as_bool() {
-                            let _ = PostMessageW(h, WM_APP_THUMB_READY, WPARAM(0), LPARAM(0));
+                    let Some(job) = job else {
+                        continue;
+                    };
+
+                    let decoded = match job.kind {
+                        MediaJobKind::ImageThumb => decode_wic_thumbnail(&job.path, 168).map(Arc::new),
+                        MediaJobKind::RealShellIcon => load_real_path_shell_icon(&job.path).map(Arc::new),
+                    };
+
+                    let should_notify = decoded.is_some();
+                    {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.in_flight.remove(&job.key);
+                        if guard.ready.len() >= 640 {
+                            guard.ready.clear();
+                        }
+                        guard.ready.insert(job.key, decoded);
+                    }
+
+                    if should_notify && job.notify_hwnd != 0 {
+                        let h = HWND(job.notify_hwnd as *mut c_void);
+                        unsafe {
+                            if IsWindow(h).as_bool() {
+                                let _ = PostMessageW(h, WM_APP_THUMB_READY, WPARAM(0), LPARAM(0));
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
         pair
     })
 }
@@ -1199,5 +1238,8 @@ mod tests {
         let folder_raw = load_shell_icon_by_ext("", true).expect("folder shell icon");
         assert_eq!((folder_raw.width, folder_raw.height), (48, 48));
         assert_eq!(folder_raw.pbgra.len(), 48 * 48 * 4);
+
+        let stock_drv = load_stock_fixed_drive_icon().expect("stock fixed drive icon");
+        assert_eq!((stock_drv.width, stock_drv.height), (48, 48));
     }
 }

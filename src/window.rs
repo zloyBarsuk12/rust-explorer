@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -33,8 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
 use crate::icons::{clear_async_media_cache, WM_APP_THUMB_READY};
 use crate::listing::{
-    default_favorites, format_date, format_size, is_this_pc_path, load_quick_preview, scan_drives,
-    scan_drives_fast, DirListing, DriveInfo, FavoriteItem, SortColumn, THIS_PC_SENTINEL,
+    default_favorites, format_date, format_size, is_this_pc_path, load_quick_preview,
+    refresh_single_drive_awake, scan_drives, scan_drives_fast, DirListing, DriveInfo, FavoriteItem,
+    SortColumn, THIS_PC_SENTINEL,
 };
 use crate::ops::*;
 use crate::punto::{
@@ -96,6 +97,17 @@ struct ContextMenuState {
     hover_idx: Option<usize>,
 }
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+static DRIVES_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AsyncDirLoaded {
+    tab_id: u64,
+    pane_idx: usize,
+    req_id: u64,
+    listing: DirListing,
+    woke_drive: Option<DriveInfo>,
+}
+
 struct PaneState {
     listing: DirListing,
     visible_indices: Vec<usize>,
@@ -103,6 +115,10 @@ struct PaneState {
     back_stack: Vec<PathBuf>,
     forward_stack: Vec<PathBuf>,
     in_benchmark: bool,
+    loading: bool,
+    needs_initial_load: bool,
+    load_req_id: u64,
+    preserve_sel_on_load: Option<(Option<usize>, f32)>,
     scroll_y: f32,
     selected_vis: Option<usize>,
     selected_set: HashSet<usize>,
@@ -110,6 +126,7 @@ struct PaneState {
 }
 
 impl PaneState {
+    #[cfg(test)]
     fn new(path: PathBuf, show_hidden: bool) -> Self {
         let listing = DirListing::load_dir(&path);
         let mut p = Self {
@@ -119,12 +136,42 @@ impl PaneState {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             in_benchmark: false,
+            loading: false,
+            needs_initial_load: false,
+            load_req_id: 0,
+            preserve_sel_on_load: None,
             scroll_y: 0.0,
             selected_vis: None,
             selected_set: HashSet::new(),
             hover_vis: None,
         };
         p.apply_filter("", show_hidden);
+        p
+    }
+
+    /// Zero-disk-I/O constructor so creating tabs or starting on a sleeping HDD never blocks the UI thread!
+    fn new_placeholder(path: PathBuf, show_hidden: bool) -> Self {
+        let is_tpc = is_this_pc_path(&path);
+        let listing = DirListing::new_empty(path.clone());
+        let mut p = Self {
+            listing,
+            visible_indices: Vec::new(),
+            saved_path: path,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            in_benchmark: false,
+            loading: false,
+            needs_initial_load: !is_tpc,
+            load_req_id: 0,
+            preserve_sel_on_load: None,
+            scroll_y: 0.0,
+            selected_vis: None,
+            selected_set: HashSet::new(),
+            hover_vis: None,
+        };
+        if is_tpc {
+            p.apply_filter("", show_hidden);
+        }
         p
     }
 
@@ -156,6 +203,7 @@ impl PaneState {
         self.hover_vis = None;
     }
 
+    #[cfg(test)]
     fn reload(&mut self, query: &str, show_hidden: bool, sort_col: SortColumn, sort_asc: bool) {
         if self.in_benchmark {
             return;
@@ -173,21 +221,10 @@ impl PaneState {
             self.scroll_y = prev_scroll;
         }
     }
-
-    fn navigate_to(&mut self, path: PathBuf, push_history: bool, query: &str, show_hidden: bool, sort_col: SortColumn, sort_asc: bool) {
-        if push_history && !self.in_benchmark && self.listing.current_path != path {
-            self.back_stack.push(self.listing.current_path.clone());
-            self.forward_stack.clear();
-        }
-        self.in_benchmark = false;
-        self.saved_path = path.clone();
-        self.listing = DirListing::load_dir(&path);
-        self.listing.sort_by(sort_col, sort_asc);
-        self.apply_filter(query, show_hidden);
-    }
 }
 
 struct TabState {
+    id: u64,
     panes: [PaneState; 2],
     active_pane: usize,
 }
@@ -197,7 +234,6 @@ impl TabState {
         let secondary_path = if is_this_pc_path(&primary_path) {
             std::env::var_os("USERPROFILE")
                 .map(PathBuf::from)
-                .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("C:\\"))
         } else {
             std::env::var_os("USERPROFILE")
@@ -205,9 +241,10 @@ impl TabState {
                 .unwrap_or_else(|| primary_path.clone())
         };
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             panes: [
-                PaneState::new(primary_path, show_hidden),
-                PaneState::new(secondary_path, show_hidden),
+                PaneState::new_placeholder(primary_path, show_hidden),
+                PaneState::new_placeholder(secondary_path, show_hidden),
             ],
             active_pane: 0,
         }
@@ -278,6 +315,8 @@ struct AppState {
     sidebar_collapsed: bool,
     dual_split: f32,
     dragging_dual_split: bool,
+    loading_anim_tick: u32,
+    preview_req_id: u64,
     width: u32,
     height: u32,
     dpi: f32,
@@ -288,6 +327,7 @@ const TIMER_AUTO_UPDATE: usize = 78;
 const TIMER_DIR_RELOAD: usize = 79;
 const TIMER_HOTKEY_WATCHDOG: usize = 80;
 const TIMER_DESKTOP_ICONS_RESTORE: usize = 81;
+const TIMER_LOADING_ANIM: usize = 82;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
@@ -439,6 +479,8 @@ const WM_APP_DRIVES_READY: u32 = WM_APP + 13;
 const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
 // WM_APP + 15 and WM_APP + 16 are reserved for WM_APP_TRIGGER_SHOT / WM_APP_TRIGGER_FULL_SHOT in punto.rs
 pub const WM_APP_SCROLL_SHOT_DONE: u32 = WM_APP + 18;
+const WM_APP_DIR_LOADED: u32 = WM_APP + 20;
+const WM_APP_PREVIEW_READY: u32 = WM_APP + 21;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -688,7 +730,31 @@ impl AppState {
         self.clamp_scroll();
     }
 
+    fn spawn_async_preview(&mut self, full_path: PathBuf, is_dir: bool, size: u64) {
+        if !self.settings.show_inspector || self.main_hwnd.0.is_null() {
+            return;
+        }
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
+        let req_id = self.preview_req_id;
+        let hwnd_raw = self.main_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let text = load_quick_preview(&full_path, is_dir, size);
+            let boxed = Box::into_raw(Box::new((req_id, text)));
+            let h = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if !IsWindow(h).as_bool()
+                    || PostMessageW(h, WM_APP_PREVIEW_READY, WPARAM(0), LPARAM(boxed as isize))
+                        .is_err()
+                {
+                    let _ = Box::from_raw(boxed);
+                }
+            }
+        });
+    }
+
     fn refresh_inspector(&mut self) {
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
+        let show_insp = self.settings.show_inspector;
         let p = self.pane();
         let Some(vi) = p.selected_vis else {
             self.inspector_cache = None;
@@ -703,9 +769,15 @@ impl AppState {
                 } else {
                     drv.hw_info.clone()
                 };
+                let sleep_note = if drv.is_sleeping {
+                    "\nСтатус: Спящий режим (проснётся при открытии)"
+                } else {
+                    ""
+                };
                 let preview_text = format!(
-                    "Оборудование и ФС:\n{}\n\n{}\nВид файлов для диска {}: {}\n\nДвойной клик или Enter для открытия.",
+                    "Оборудование и ФС:\n{}{}\n\n{}\nВид файлов для диска {}: {}\n\nДвойной клик или Enter для открытия.",
                     hw_line,
+                    sleep_note,
                     drv.free_line,
                     drv.label,
                     saved_vm.label_ru()
@@ -716,11 +788,14 @@ impl AppState {
                     kind_label: hw_line,
                     is_dir: true,
                     size_str: drv.stats.clone(),
-                    date_str: format!("{:.0}% занято", (drv.used_ratio * 100.0).round()),
+                    date_str: if drv.is_sleeping {
+                        "Спящий режим".to_string()
+                    } else {
+                        format!("{:.0}% занято", (drv.used_ratio * 100.0).round())
+                    },
                     preview_text,
                 });
-            } else if let Some(fav) = self.favorites.get(vi - self.drives.len()) {
-                let preview_text = load_quick_preview(&fav.path, true, 0);
+            } else if let Some(fav) = self.favorites.get(vi - self.drives.len()).cloned() {
                 self.inspector_cache = Some(CachedInspector {
                     full_path: fav.path.clone(),
                     name: fav.label.to_string(),
@@ -728,8 +803,15 @@ impl AppState {
                     is_dir: true,
                     size_str: "Папка".to_string(),
                     date_str: "Быстрый доступ".to_string(),
-                    preview_text,
+                    preview_text: if show_insp {
+                        "Чтение папки…".to_string()
+                    } else {
+                        "Закреплённая папка.\nДвойной клик или Enter для открытия.".to_string()
+                    },
                 });
+                if show_insp {
+                    self.spawn_async_preview(fav.path, true, 0);
+                }
             } else {
                 self.inspector_cache = None;
             }
@@ -739,11 +821,12 @@ impl AppState {
             self.inspector_cache = None;
             return;
         };
-        let Some(entry) = p.listing.entries.get(ei) else {
+        let Some(entry) = p.listing.entries.get(ei).copied() else {
             self.inspector_cache = None;
             return;
         };
-        let name = p.listing.name_of(entry).to_string();
+        let in_bench = p.in_benchmark;
+        let name = p.listing.name_of(&entry).to_string();
         let full_path = p.listing.current_path.join(&name);
         let kind_label = if entry.is_dir {
             "Папка с файлами".to_string()
@@ -758,14 +841,16 @@ impl AppState {
         format_size(entry.size, entry.is_dir, &mut size_str);
         let mut date_str = String::new();
         format_date(entry.modified_secs, &mut date_str);
-        let preview_text = if p.in_benchmark {
+        let preview_text = if in_bench {
             "Синтетическая запись стресс-теста (50 000 элементов).".to_string()
+        } else if show_insp {
+            "Загрузка предпросмотра…".to_string()
         } else {
-            load_quick_preview(&full_path, entry.is_dir, entry.size)
+            String::new()
         };
 
         self.inspector_cache = Some(CachedInspector {
-            full_path,
+            full_path: full_path.clone(),
             name,
             kind_label,
             is_dir: entry.is_dir,
@@ -773,6 +858,9 @@ impl AppState {
             date_str,
             preview_text,
         });
+        if show_insp && !in_bench {
+            self.spawn_async_preview(full_path, entry.is_dir, entry.size);
+        }
     }
 
     fn start_dir_watcher(&self, dir: PathBuf) {
@@ -821,14 +909,140 @@ impl AppState {
         });
     }
 
-    fn reload_current(&mut self) {
-        let q = self.search_query.clone();
+    fn any_pane_loading(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.panes[0].loading || t.panes[1].loading)
+    }
+
+    fn ensure_visible_panes_started(&mut self) {
+        let tab_idx = self.active_tab;
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[tab_idx].panes[0].needs_initial_load {
+            let p0 = self.tabs[tab_idx].panes[0].saved_path.clone();
+            self.request_pane_load(tab_idx, 0, p0, false, false);
+        }
+        if self.settings.dual_pane && self.tabs[tab_idx].panes[1].needs_initial_load {
+            let p1 = self.tabs[tab_idx].panes[1].saved_path.clone();
+            self.request_pane_load(tab_idx, 1, p1, false, false);
+        }
+    }
+
+    /// Non-blocking directory loader: wakes up sleeping mechanical HDDs on an isolated background thread
+    /// while keeping the Explorer window, tabs, Back button, and Taskbar 100% responsive at 60 FPS!
+    fn request_pane_load(
+        &mut self,
+        tab_idx: usize,
+        pane_idx: usize,
+        path: PathBuf,
+        push_history: bool,
+        is_reload: bool,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let p_idx = pane_idx.min(1);
+        if is_reload && self.tabs[tab_idx].panes[p_idx].in_benchmark {
+            return;
+        }
+        let (sc, sa) = self.settings.sort_for_path(&path, self.sort_col, self.sort_asc);
+        let is_active_target = tab_idx == self.active_tab && p_idx == self.active_pane_idx();
+        if is_active_target {
+            self.sort_col = sc;
+            self.sort_asc = sa;
+            if !is_this_pc_path(&path) {
+                self.settings.view_mode = self.settings.view_for_path(&path);
+            }
+        }
+
         let sh = self.settings.show_hidden;
-        let sc = self.sort_col;
-        let sa = self.sort_asc;
-        self.pane_mut().reload(&q, sh, sc, sa);
-        self.clamp_scroll();
-        self.refresh_inspector();
+        let tab_id = self.tabs[tab_idx].id;
+        let req_id = {
+            let pane = &mut self.tabs[tab_idx].panes[p_idx];
+            if !is_reload && push_history && !pane.in_benchmark && pane.listing.current_path != path {
+                pane.back_stack.push(pane.listing.current_path.clone());
+                pane.forward_stack.clear();
+            }
+            pane.in_benchmark = false;
+            pane.needs_initial_load = false;
+            pane.saved_path = path.clone();
+            pane.load_req_id = pane.load_req_id.wrapping_add(1);
+            if is_this_pc_path(&path) {
+                pane.loading = false;
+                pane.preserve_sel_on_load = None;
+                pane.listing = DirListing::new_empty(path.clone());
+                pane.apply_filter("", sh);
+                0
+            } else {
+                if is_reload {
+                    pane.preserve_sel_on_load = Some((pane.selected_vis, pane.scroll_y));
+                } else {
+                    pane.preserve_sel_on_load = None;
+                    pane.listing = DirListing::new_empty(path.clone());
+                    pane.visible_indices.clear();
+                    pane.selected_vis = None;
+                    pane.selected_set.clear();
+                    pane.hover_vis = None;
+                    pane.scroll_y = 0.0;
+                }
+                pane.loading = true;
+                pane.load_req_id
+            }
+        };
+
+        if is_this_pc_path(&path) {
+            if is_active_target {
+                self.refresh_inspector();
+                self.start_dir_watcher(path);
+            }
+            return;
+        }
+
+        if is_active_target && !is_reload {
+            // Cancel previous directory watcher immediately; new watcher starts once load completes
+            self.watch_gen.fetch_add(1, Ordering::SeqCst);
+            self.refresh_inspector();
+        }
+
+        if !self.main_hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, TIMER_LOADING_ANIM, 85, None);
+            }
+        }
+
+        let hwnd_raw = self.main_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut listing = DirListing::load_dir(&path);
+            listing.sort_by(sc, sa);
+            let woke_drive = refresh_single_drive_awake(&path);
+            if hwnd_raw != 0 {
+                let boxed = Box::into_raw(Box::new(AsyncDirLoaded {
+                    tab_id,
+                    pane_idx: p_idx,
+                    req_id,
+                    listing,
+                    woke_drive,
+                }));
+                let h = HWND(hwnd_raw as *mut c_void);
+                unsafe {
+                    if !IsWindow(h).as_bool()
+                        || PostMessageW(h, WM_APP_DIR_LOADED, WPARAM(0), LPARAM(boxed as isize))
+                            .is_err()
+                    {
+                        let _ = Box::from_raw(boxed);
+                    }
+                }
+            }
+        });
+    }
+
+    fn reload_current(&mut self) {
+        let tab_idx = self.active_tab;
+        let p_idx = self.active_pane_idx();
+        let path = self.pane().saved_path.clone();
+        self.request_pane_load(tab_idx, p_idx, path, false, true);
     }
 
     fn sync_active_drive_prefs(&mut self) {
@@ -851,16 +1065,9 @@ impl AppState {
         self.search_query.clear();
         self.search_focused = false;
         self.context_menu = None;
-        let (sc, sa) = self.settings.sort_for_path(&path, self.sort_col, self.sort_asc);
-        self.sort_col = sc;
-        self.sort_asc = sa;
-        if !is_this_pc_path(&path) {
-            self.settings.view_mode = self.settings.view_for_path(&path);
-        }
-        let sh = self.settings.show_hidden;
-        self.pane_mut().navigate_to(path.clone(), push_history, "", sh, sc, sa);
-        self.refresh_inspector();
-        self.start_dir_watcher(path);
+        let tab_idx = self.active_tab;
+        let p_idx = self.active_pane_idx();
+        self.request_pane_load(tab_idx, p_idx, path, push_history, false);
     }
 
     fn activate_selected(&mut self, hwnd: HWND) {
@@ -868,10 +1075,28 @@ impl AppState {
         if is_dir {
             self.navigate_active(target, true);
         } else {
-            let wide: Vec<u16> = target.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                ShellExecuteW(hwnd, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
-            }
+            let hwnd_raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let wide: Vec<u16> = target
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                    );
+                    ShellExecuteW(
+                        HWND(hwnd_raw as *mut c_void),
+                        w!("open"),
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                }
+            });
         }
     }
 
@@ -990,9 +1215,9 @@ impl AppState {
             ContextAction::OpenNewTab => {
                 if let Some((p, true)) = cm_target {
                     let sh = self.settings.show_hidden;
-                    self.tabs.push(TabState::new(p.clone(), sh));
+                    self.tabs.push(TabState::new(p, sh));
                     self.active_tab = self.tabs.len() - 1;
-                    self.start_dir_watcher(p);
+                    self.ensure_visible_panes_started();
                     self.refresh_inspector();
                 }
             }
@@ -1418,6 +1643,8 @@ pub fn run(
         sidebar_collapsed: false,
         dual_split: 0.50,
         dragging_dual_split: false,
+        loading_anim_tick: 0,
+        preview_req_id: 0,
         width: 1180,
         height: 720,
         dpi: 96.0,
@@ -1477,6 +1704,7 @@ pub fn run(
             st.settings.explorer_watchdog,
             hide_native,
         );
+        st.ensure_visible_panes_started();
         st.start_dir_watcher(start_dir);
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();
@@ -1584,8 +1812,15 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
     if raw == 0 {
         return;
     }
+    if DRIVES_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     std::thread::spawn(move || {
         let drives = scan_drives();
+        DRIVES_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
         let boxed = Box::into_raw(Box::new(drives));
         let h = HWND(raw as *mut c_void);
         unsafe {
@@ -2043,6 +2278,13 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
                 state.reload_current();
                 let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == TIMER_LOADING_ANIM {
+                if state.any_pane_loading() {
+                    state.loading_anim_tick = state.loading_anim_tick.wrapping_add(1);
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+                }
             } else if wparam.0 == TIMER_HOTKEY_WATCHDOG {
                 state.hotkeys.watchdog_ticks = state.hotkeys.watchdog_ticks.wrapping_add(1);
                 if state.hotkeys.watchdog_ticks == 1 {
@@ -2127,6 +2369,76 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_THUMB_READY => {
             let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_APP_DIR_LOADED => {
+            if lparam.0 != 0 {
+                let payload = *Box::from_raw(lparam.0 as *mut AsyncDirLoaded);
+                if let Some(woke) = payload.woke_drive {
+                    if let Some(existing) = state
+                        .drives
+                        .iter_mut()
+                        .find(|d| d.label.eq_ignore_ascii_case(&woke.label))
+                    {
+                        *existing = woke;
+                    } else {
+                        state.drives.push(woke);
+                    }
+                }
+                if let Some(tab_pos) = state.tabs.iter().position(|t| t.id == payload.tab_id) {
+                    let p_idx = payload.pane_idx.min(1);
+                    if state.tabs[tab_pos].panes[p_idx].load_req_id == payload.req_id {
+                        let is_active =
+                            tab_pos == state.active_tab && p_idx == state.active_pane_idx();
+                        let q = if is_active {
+                            state.search_query.clone()
+                        } else {
+                            String::new()
+                        };
+                        let sh = state.settings.show_hidden;
+                        let loaded_path = payload.listing.current_path.clone();
+                        {
+                            let pane = &mut state.tabs[tab_pos].panes[p_idx];
+                            pane.loading = false;
+                            pane.listing = payload.listing;
+                            pane.apply_filter(&q, sh);
+                            if let Some((prev_sel, prev_scroll)) = pane.preserve_sel_on_load.take()
+                            {
+                                if !pane.visible_indices.is_empty() {
+                                    let restored = prev_sel
+                                        .map(|s| s.min(pane.visible_indices.len() - 1))
+                                        .unwrap_or(0);
+                                    pane.select_single(restored);
+                                    pane.scroll_y = prev_scroll;
+                                }
+                            }
+                        }
+                        if tab_pos == state.active_tab {
+                            state.clamp_scroll_for_pane(p_idx);
+                        }
+                        if is_active {
+                            state.refresh_inspector();
+                            state.start_dir_watcher(loaded_path);
+                        }
+                    }
+                }
+                if !state.any_pane_loading() {
+                    let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_PREVIEW_READY => {
+            if lparam.0 != 0 {
+                let (req_id, text) = *Box::from_raw(lparam.0 as *mut (u64, String));
+                if req_id == state.preview_req_id {
+                    if let Some(ref mut insp) = state.inspector_cache {
+                        insp.preview_text = text;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_APP_TRIGGER_SHOT => {
@@ -2385,6 +2697,7 @@ unsafe extern "system" fn wnd_proc(
                 hover_vis: p0.hover_vis,
                 active_pane: !dual || active_tab.active_pane == 0,
                 view_mode: p0_vm,
+                loading: p0.loading,
             };
             let secondary_data = if dual {
                 Some(PaneRenderData {
@@ -2396,6 +2709,7 @@ unsafe extern "system" fn wnd_proc(
                     hover_vis: p1.hover_vis,
                     active_pane: active_tab.active_pane == 1,
                     view_mode: p1_vm,
+                    loading: p1.loading,
                 })
             } else {
                 None
@@ -2450,6 +2764,7 @@ unsafe extern "system" fn wnd_proc(
                 sidebar_collapsed: state.sidebar_collapsed,
                 dual_split: state.dual_split,
                 active_view_mode: state.active_view_mode(),
+                loading_anim_tick: state.loading_anim_tick,
             };
 
             let _ = state.renderer.render(
@@ -2666,12 +2981,15 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::SelectTab(i) => {
                         if i < state.tabs.len() {
                             state.active_tab = i;
+                            state.ensure_visible_panes_started();
                             let q = state.search_query.clone();
                             let sh = state.settings.show_hidden;
                             state.pane_mut().apply_filter(&q, sh);
                             state.sync_active_drive_prefs();
-                            let p = state.pane().saved_path.clone();
-                            state.start_dir_watcher(p);
+                            if !state.pane().loading {
+                                let p = state.pane().saved_path.clone();
+                                state.start_dir_watcher(p);
+                            }
                             state.refresh_inspector();
                         }
                     }
@@ -2681,9 +2999,12 @@ unsafe extern "system" fn wnd_proc(
                             if state.active_tab >= state.tabs.len() {
                                 state.active_tab = state.tabs.len() - 1;
                             }
+                            state.ensure_visible_panes_started();
                             state.sync_active_drive_prefs();
-                            let wp = state.pane().saved_path.clone();
-                            state.start_dir_watcher(wp);
+                            if !state.pane().loading {
+                                let wp = state.pane().saved_path.clone();
+                                state.start_dir_watcher(wp);
+                            }
                             state.refresh_inspector();
                         }
                     }
@@ -2693,6 +3014,7 @@ unsafe extern "system" fn wnd_proc(
                         state.tabs.push(TabState::new(p.clone(), sh));
                         state.active_tab = state.tabs.len() - 1;
                         state.search_query.clear();
+                        state.ensure_visible_panes_started();
                         state.start_dir_watcher(p);
                         state.refresh_inspector();
                     }
@@ -2784,6 +3106,7 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::ToggleDualPane => {
                         state.settings.dual_pane = !state.settings.dual_pane;
                         state.settings.save();
+                        state.ensure_visible_panes_started();
                         state.sync_active_drive_prefs();
                         state.clamp_scroll();
                         state.refresh_inspector();
@@ -2791,6 +3114,7 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::ToggleInspector => {
                         state.settings.show_inspector = !state.settings.show_inspector;
                         state.settings.save();
+                        state.refresh_inspector();
                     }
                     ClickAction::OpenSelected => state.activate_selected(hwnd),
                     ClickAction::OpenTerminalHere => {
@@ -3243,9 +3567,8 @@ unsafe extern "system" fn wnd_proc(
                     if !is_this_pc_path(&dst_dir) {
                         let n = copy_or_move_paths(&src_paths, &dst_dir, false);
                         if n > 0 {
-                            let sh = state.settings.show_hidden;
-                            let (sc, sa) = state.settings.sort_for_path(&dst_dir, state.sort_col, state.sort_asc);
-                            state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                            let tab_idx = state.active_tab;
+                            state.request_pane_load(tab_idx, other_idx, dst_dir, false, true);
                             state.show_toast(hwnd, format!("F5: скопировано в соседнюю панель ({})", n));
                         }
                     }
@@ -3262,10 +3585,9 @@ unsafe extern "system" fn wnd_proc(
                 if !is_this_pc_path(&dst_dir) {
                     let n = copy_or_move_paths(&src_paths, &dst_dir, true);
                     if n > 0 {
-                        let sh = state.settings.show_hidden;
-                        let (sc, sa) = state.settings.sort_for_path(&dst_dir, state.sort_col, state.sort_asc);
+                        let tab_idx = state.active_tab;
                         state.reload_current();
-                        state.tab_mut().panes[other_idx].reload("", sh, sc, sa);
+                        state.request_pane_load(tab_idx, other_idx, dst_dir, false, true);
                         state.show_toast(hwnd, format!("F6: перемещено в соседнюю панель ({})", n));
                     }
                 }
@@ -3312,6 +3634,7 @@ unsafe extern "system" fn wnd_proc(
                 let sh = state.settings.show_hidden;
                 state.tabs.push(TabState::new(p.clone(), sh));
                 state.active_tab = state.tabs.len() - 1;
+                state.ensure_visible_panes_started();
                 state.start_dir_watcher(p);
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
@@ -3320,9 +3643,12 @@ unsafe extern "system" fn wnd_proc(
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;
                     }
+                    state.ensure_visible_panes_started();
                     state.sync_active_drive_prefs();
-                    let wp = state.pane().saved_path.clone();
-                    state.start_dir_watcher(wp);
+                    if !state.pane().loading {
+                        let wp = state.pane().saved_path.clone();
+                        state.start_dir_watcher(wp);
+                    }
                     state.refresh_inspector();
                 }
             } else if vk == VK_TAB.0 && state.settings.dual_pane {
@@ -3415,6 +3741,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
             let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
             let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
+            let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
             state.watch_gen.fetch_add(1, Ordering::SeqCst);
             set_hotkey_recording(false);
             uninstall_punto_hook();

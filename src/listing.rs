@@ -7,13 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDevicePowerState(hdevice: HANDLE, pfon: *mut BOOL) -> BOOL;
+}
 
 pub const THIS_PC_SENTINEL: &str = "this-pc://";
 
@@ -45,6 +50,7 @@ pub struct DriveInfo {
     pub stats: String,
     pub free_line: String,
     pub hw_info: String,
+    pub is_sleeping: bool,
     pub path: PathBuf,
     pub used_ratio: f32,
 }
@@ -206,9 +212,44 @@ pub fn scan_drives() -> Vec<DriveInfo> {
 }
 
 static DRIVE_HW_CACHE: OnceLock<Mutex<HashMap<char, String>>> = OnceLock::new();
+static LAST_DRIVE_CACHE: OnceLock<Mutex<HashMap<char, DriveInfo>>> = OnceLock::new();
 
 fn drive_hw_cache() -> &'static Mutex<HashMap<char, String>> {
     DRIVE_HW_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_drive_cache() -> &'static Mutex<HashMap<char, DriveInfo>> {
+    LAST_DRIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Checks whether a local block volume (`\\.\X:`) is currently spun down in power-saving standby
+/// WITHOUT waking up the mechanical HDD (`dwDesiredAccess = 0` + `GetDevicePowerState`).
+pub fn is_volume_sleeping(letter: char) -> bool {
+    if letter.eq_ignore_ascii_case(&'C') {
+        return false;
+    }
+    let dev = format!(r"\\.\{}:", letter);
+    let wide: Vec<u16> = dev.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) else {
+            return false;
+        };
+        if h.is_invalid() {
+            return false;
+        }
+        let mut is_on = BOOL(1);
+        let ok = GetDevicePowerState(h, &mut is_on).as_bool();
+        let _ = CloseHandle(h);
+        ok && !is_on.as_bool()
+    }
 }
 
 #[repr(C)]
@@ -502,23 +543,70 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                 continue;
             }
             let is_floppy = matches!(letter, 'A' | 'B') && dtype == DRIVE_REMOVABLE_U32;
-            let is_slow = dtype == DRIVE_REMOTE_U32 || dtype == DRIVE_CDROM_U32 || is_floppy;
-            if is_slow && !include_slow_volumes {
-                if dtype == DRIVE_REMOTE_U32 {
-                    out.push(DriveInfo {
-                        label: format!("{}:", letter),
-                        volume_name: "Сетевой диск".to_string(),
-                        stats: "Сетевой диск".to_string(),
-                        free_line: "Сетевое расположение".to_string(),
-                        hw_info: "Сетевой том SMB".to_string(),
-                        path: PathBuf::from(root_str),
-                        used_ratio: 0.05,
-                    });
-                }
+            if is_floppy {
                 continue;
             }
+
+            // Fast UI-thread startup mode: NEVER touch volume filesystems (prevents waking or waiting on sleeping HDDs / SMB)!
+            if !include_slow_volumes {
+                if let Ok(cache) = last_drive_cache().lock() {
+                    if let Some(cached) = cache.get(&letter) {
+                        out.push(cached.clone());
+                        continue;
+                    }
+                }
+                let def_vname = match dtype {
+                    DRIVE_REMOTE_U32 => "Сетевой диск",
+                    DRIVE_REMOVABLE_U32 => "Съёмный диск",
+                    DRIVE_CDROM_U32 => "Оптический привод",
+                    _ => "Локальный диск",
+                };
+                out.push(DriveInfo {
+                    label: format!("{}:", letter),
+                    volume_name: def_vname.to_string(),
+                    stats: "…".to_string(),
+                    free_line: "Обновление данных…".to_string(),
+                    hw_info: String::new(),
+                    is_sleeping: false,
+                    path: PathBuf::from(root_str),
+                    used_ratio: 0.05,
+                });
+                continue;
+            }
+
+            // Background scan: check if a mechanical HDD is currently spun down BEFORE calling GetVolumeInformationW / GetDiskFreeSpaceExW!
+            if dtype == DRIVE_FIXED_U32 && is_volume_sleeping(letter) {
+                let hw_only = resolve_drive_hw_summary(letter, dtype, "", true);
+                if let Ok(cache) = last_drive_cache().lock() {
+                    if let Some(prev) = cache.get(&letter) {
+                        let mut d = prev.clone();
+                        d.is_sleeping = true;
+                        if d.hw_info.is_empty() && !hw_only.is_empty() {
+                            d.hw_info = hw_only;
+                        }
+                        out.push(d);
+                        continue;
+                    }
+                }
+                out.push(DriveInfo {
+                    label: format!("{}:", letter),
+                    volume_name: "Локальный диск".to_string(),
+                    stats: "Спящий режим".to_string(),
+                    free_line: "Диск в режиме сна (откройте для пробуждения)".to_string(),
+                    hw_info: if hw_only.is_empty() {
+                        "Жёсткий диск (спящий режим)".to_string()
+                    } else {
+                        hw_only
+                    },
+                    is_sleeping: true,
+                    path: PathBuf::from(root_str),
+                    used_ratio: 0.05,
+                });
+                continue;
+            }
+
             let (volume_name, fs_name) = query_fast_volume_meta(&wide, dtype);
-            let hw_info = resolve_drive_hw_summary(letter, dtype, &fs_name, include_slow_volumes);
+            let hw_info = resolve_drive_hw_summary(letter, dtype, &fs_name, true);
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
@@ -536,15 +624,20 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                 let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
                 let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                 let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
-                out.push(DriveInfo {
+                let info = DriveInfo {
                     label: format!("{}:", letter),
                     volume_name,
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
                     free_line: format!("Свободно {:.0} ГБ из {:.0} ГБ", free_gb, total_gb),
                     hw_info,
+                    is_sleeping: false,
                     path: PathBuf::from(root_str),
                     used_ratio: ratio,
-                });
+                };
+                if let Ok(mut cache) = last_drive_cache().lock() {
+                    cache.insert(letter, info.clone());
+                }
+                out.push(info);
             } else if dtype == DRIVE_REMOTE_U32
                 || dtype == DRIVE_FIXED_U32
                 || dtype == DRIVE_RAMDISK_U32
@@ -560,6 +653,7 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
                     stats: offline_txt.to_string(),
                     free_line: offline_txt.to_string(),
                     hw_info,
+                    is_sleeping: false,
                     path: PathBuf::from(root_str),
                     used_ratio: 0.05,
                 });
@@ -567,6 +661,72 @@ fn scan_drives_impl(include_slow_volumes: bool) -> Vec<DriveInfo> {
         }
     }
     out
+}
+
+/// Refreshes capacity & volume metadata for a single drive right after a background directory load wakes it up.
+pub fn refresh_single_drive_awake(path: &Path) -> Option<DriveInfo> {
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let root_str = format!("{}:\\", letter);
+    let wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    if dtype <= 1 {
+        return None;
+    }
+    let (volume_name, fs_name) = query_fast_volume_meta(&wide, dtype);
+    if !fs_name.is_empty() {
+        // Re-enrich cached hw_info with filesystem name if it was previously queried while sleeping
+        if let Ok(mut hw_c) = drive_hw_cache().lock() {
+            if let Some(prev_hw) = hw_c.get(&letter).cloned() {
+                if !prev_hw.contains(&fs_name) {
+                    let merged = if prev_hw.is_empty() {
+                        fs_name.clone()
+                    } else {
+                        format!("{} · {}", prev_hw, fs_name)
+                    };
+                    hw_c.insert(letter, merged);
+                }
+            }
+        }
+    }
+    let hw_info = resolve_drive_hw_summary(letter, dtype, &fs_name, true);
+    let mut free_avail = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_avail),
+            Some(&mut total),
+            Some(&mut total_free),
+        )
+    };
+    if ok.is_ok() && total > 0 {
+        let used = total.saturating_sub(total_free);
+        let total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
+        let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
+        let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
+        let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
+        let info = DriveInfo {
+            label: format!("{}:", letter),
+            volume_name,
+            stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
+            free_line: format!("Свободно {:.0} ГБ из {:.0} ГБ", free_gb, total_gb),
+            hw_info,
+            is_sleeping: false,
+            path: PathBuf::from(root_str),
+            used_ratio: ratio,
+        };
+        if let Ok(mut cache) = last_drive_cache().lock() {
+            cache.insert(letter, info.clone());
+        }
+        return Some(info);
+    }
+    None
 }
 
 pub fn default_favorites() -> Vec<FavoriteItem> {
@@ -582,7 +742,14 @@ pub fn default_favorites() -> Vec<FavoriteItem> {
         ];
         for (lbl, sub) in candidates {
             let p = home.join(sub);
-            if p.exists() {
+            // Only call `exists()` on non-sleeping local paths during startup
+            let on_sleeping = p
+                .to_string_lossy()
+                .as_bytes()
+                .first()
+                .map(|&b| (b as char).to_ascii_uppercase())
+                .is_some_and(is_volume_sleeping);
+            if on_sleeping || p.exists() {
                 favs.push(FavoriteItem { label: lbl, path: p });
             }
         }
@@ -803,6 +970,10 @@ mod tests {
 
     #[test]
     fn queries_local_drive_hardware_model_and_filesystem_without_admin() {
+        assert!(!is_volume_sleeping('C'));
+        let fast = scan_drives_fast();
+        assert!(!fast.is_empty());
+
         let drives = scan_drives();
         assert!(!drives.is_empty());
         let c_drv = drives.iter().find(|d| d.label.eq_ignore_ascii_case("C:")).unwrap_or(&drives[0]);

@@ -342,62 +342,77 @@ pub fn trash_or_delete(hwnd: HWND, path: &Path, permanent: bool) -> bool {
     res == 0 && !op.fAnyOperationsAborted.as_bool()
 }
 
-/// Opens native Windows Properties dialog for a file or folder.
+/// Opens native Windows Properties dialog for a file or folder asynchronously so sleeping HDDs never freeze the UI.
 pub fn show_windows_properties(hwnd: HWND, path: &Path) {
-    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_INVOKEIDLIST,
-        hwnd,
-        lpVerb: w!("properties"),
-        lpFile: PCWSTR(wide.as_ptr()),
-        nShow: SW_SHOWNORMAL.0 as i32,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = ShellExecuteExW(&mut sei);
-    }
+    let hwnd_raw = hwnd.0 as isize;
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let wide: Vec<u16> = p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd: HWND(hwnd_raw as *mut std::ffi::c_void),
+            lpVerb: w!("properties"),
+            lpFile: PCWSTR(wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0 as i32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let _ = ShellExecuteExW(&mut sei);
+        }
+    });
 }
 
-/// Opens Windows Terminal or PowerShell in the specified directory.
+/// Opens Windows Terminal or PowerShell in the specified directory asynchronously off the UI thread.
 pub fn open_terminal_at(dir: &Path) {
-    let target_dir = if dir.is_dir() {
-        dir
-    } else {
-        dir.parent().unwrap_or(dir)
-    };
-    // Try Windows Terminal `wt.exe -d <dir>` first, fall back to PowerShell
-    if std::process::Command::new("wt.exe")
-        .arg("-d")
-        .arg(target_dir)
-        .spawn()
-        .is_err()
-    {
-        let _ = std::process::Command::new("powershell.exe")
-            .current_dir(target_dir)
-            .spawn();
-    }
+    let p = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let target_dir = if p.is_dir() {
+            p.as_path()
+        } else {
+            p.parent().unwrap_or(p.as_path())
+        };
+        if std::process::Command::new("wt.exe")
+            .arg("-d")
+            .arg(target_dir)
+            .spawn()
+            .is_err()
+        {
+            let _ = std::process::Command::new("powershell.exe")
+                .current_dir(target_dir)
+                .spawn();
+        }
+    });
 }
 
-/// Opens file in Notepad.
+/// Opens file in Notepad asynchronously.
 pub fn open_in_notepad(path: &Path) {
-    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("notepad.exe").arg(&p).spawn();
+    });
 }
 
-/// Opens standard Windows Explorer highlighting the target path.
+/// Opens standard Windows Explorer highlighting the target path asynchronously.
 pub fn reveal_in_win_explorer(path: &Path) {
     let arg = format!("/select,\"{}\"", path.to_string_lossy());
-    let wide_arg: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("explorer.exe"),
-            PCWSTR(wide_arg.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        );
-    }
+    std::thread::spawn(move || {
+        let wide_arg: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(wide_arg.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    });
 }
 
 const SHA256_K: [u32; 64] = [

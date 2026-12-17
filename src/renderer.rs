@@ -180,6 +180,7 @@ pub struct PaneRenderData<'a> {
     pub hover_vis: Option<usize>,
     pub active_pane: bool,
     pub view_mode: ViewMode,
+    pub loading: bool,
 }
 
 pub struct InspectorData<'a> {
@@ -218,6 +219,7 @@ pub struct RenderFrame<'a> {
     pub sidebar_collapsed: bool,
     pub dual_split: f32,
     pub active_view_mode: ViewMode,
+    pub loading_anim_tick: u32,
 }
 
 pub struct Renderer {
@@ -1463,13 +1465,17 @@ impl Renderer {
                     &b_text,
                 );
                 let is_high = drv.used_ratio > 0.85;
-                let pct_txt = format!("{:.0}%", (drv.used_ratio * 100.0).round());
+                let pct_txt = if drv.is_sleeping {
+                    "сон".to_string()
+                } else {
+                    format!("{:.0}%", (drv.used_ratio * 100.0).round())
+                };
                 self.draw_str(
                     &target,
                     &pct_txt,
                     &f_right,
                     D2D_RECT_F { left: SIDEBAR_W - 46.0, top: sy, right: SIDEBAR_W - 14.0, bottom: sy + 26.0 },
-                    if is_high { &b_danger } else { &b_muted },
+                    if is_high && !drv.is_sleeping { &b_danger } else { &b_muted },
                 );
 
                 // Subtle 2px micro-bar under drive label (zero heavy borders!)
@@ -1514,6 +1520,8 @@ impl Renderer {
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
+                frame.can_back,
+                frame.loading_anim_tick,
                 D2D_RECT_F { left: content_left, top: body_top, right: mid - 1.0, bottom: body_bot },
                 true,
                 frame.notify_hwnd,
@@ -1549,6 +1557,8 @@ impl Renderer {
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
+                frame.can_back,
+                frame.loading_anim_tick,
                 D2D_RECT_F { left: mid + 1.0, top: body_top, right: content_right, bottom: body_bot },
                 true,
                 frame.notify_hwnd,
@@ -1566,6 +1576,8 @@ impl Renderer {
                 frame.settings.icon_scale,
                 frame.sort_col,
                 frame.sort_asc,
+                frame.can_back,
+                frame.loading_anim_tick,
                 canvas_r,
                 false,
                 frame.notify_hwnd,
@@ -1937,16 +1949,20 @@ impl Renderer {
                 notify_hwnd,
             );
 
-            // Small per-drive view badge in top-right corner (`Таблица` / `Плитка` / `Эскизы`)
+            // Small per-drive view badge in top-right corner (`Таблица` / `Плитка` / `Эскизы` + `Сон`)
             let d_vm = settings.view_for_path(&drv.path);
-            let vm_lbl = d_vm.label_ru();
-            let badge_w = 56.0;
+            let vm_lbl = if drv.is_sleeping {
+                format!("Сон · {}", d_vm.label_ru())
+            } else {
+                d_vm.label_ru().to_string()
+            };
+            let badge_w = if drv.is_sleeping { 86.0 } else { 56.0 };
             let badge_r = D2D_RECT_F { left: tr.right - badge_w - 10.0, top: ty + 9.0, right: tr.right - 10.0, bottom: ty + 26.0 };
             if tile_w >= 230.0 {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 4.5, radiusY: 4.5 }, &b_pill);
                 }
-                self.draw_str(target, vm_lbl, &f_csmall, badge_r, if is_sel { &b_accent } else { &b_muted });
+                self.draw_str(target, &vm_lbl, &f_csmall, badge_r, if is_sel { &b_accent } else { &b_muted });
             }
 
             let title_right = if tile_w >= 230.0 { badge_r.left - 6.0 } else { tr.right - 12.0 };
@@ -2117,6 +2133,8 @@ impl Renderer {
         icon_scale: f32,
         sort_col: SortColumn,
         sort_asc: bool,
+        can_back: bool,
+        loading_anim_tick: u32,
         bounds: D2D_RECT_F,
         show_pane_path_bar: bool,
         notify_hwnd: HWND,
@@ -2129,6 +2147,7 @@ impl Renderer {
         let b_hover = self.brush_hover.as_ref().unwrap().clone();
         let b_bar = self.brush_bar.as_ref().unwrap().clone();
         let b_surface = self.brush_surface.as_ref().unwrap().clone();
+        let b_pill = self.brush_pill.as_ref().unwrap().clone();
         let b_border = self.brush_border.as_ref().unwrap().clone();
         let b_border_strong = self.brush_border_strong.as_ref().unwrap().clone();
 
@@ -2136,6 +2155,8 @@ impl Renderer {
         let f_bold = self.bold_format.clone();
         let f_small = self.small_format.clone();
         let f_tiny = self.tiny_upper_format.clone();
+        let f_center = self.center_format.clone();
+        let f_preview = self.preview_format.clone();
         let f_right = self.right_format.clone();
 
         let mut list_top = bounds.top;
@@ -2189,6 +2210,87 @@ impl Renderer {
                 hits,
             );
             return;
+        }
+
+        // Smooth Windows 11 indeterminate progress bar & wake-up card while a sleeping HDD spins up!
+        if pane.loading {
+            let phase = ((loading_anim_tick % 24) as f32) / 24.0;
+            let bar_w = (pw * 0.28).clamp(64.0, 220.0);
+            let travel = pw + bar_w;
+            let bx0 = (bounds.left - bar_w + travel * phase).clamp(bounds.left, bounds.right);
+            let bx1 = (bounds.left + travel * phase).clamp(bounds.left, bounds.right);
+            if bx1 > bx0 + 1.0 {
+                unsafe {
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: bx0, top: list_top, right: bx1, bottom: list_top + 2.8 },
+                            radiusX: 1.4,
+                            radiusY: 1.4,
+                        },
+                        &b_accent,
+                    );
+                }
+            }
+
+            if pane.visible_indices.is_empty() {
+                let card_w = 460.0_f32.min((pw - 32.0).max(200.0));
+                let card_h = 148.0;
+                let cx = bounds.left + (pw - card_w) * 0.5;
+                let cy = (list_top + (bounds.bottom - list_top - card_h) * 0.38).max(list_top + 16.0);
+                let cr = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_surface);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_border, 1.0, None);
+                }
+                let p_disp = pane.listing.current_path.to_string_lossy();
+                self.draw_entry_shell_icon(
+                    target,
+                    Some(&pane.listing.current_path),
+                    &p_disp,
+                    true,
+                    cx + 18.0,
+                    cy + 20.0,
+                    40.0,
+                    1.0,
+                    notify_hwnd,
+                );
+                let title = format!("Пробуждение и чтение «{}»…", p_disp);
+                self.draw_str(
+                    target,
+                    &title,
+                    &f_bold,
+                    D2D_RECT_F { left: cx + 70.0, top: cy + 16.0, right: cr.right - 16.0, bottom: cy + 38.0 },
+                    &b_text,
+                );
+                self.draw_str(
+                    target,
+                    "Если жёсткий диск (HDD) находился в спящем режиме, раскрутка шпинделя займёт несколько секунд. Окно и панель задач не зависают — можно вернуться назад.",
+                    &f_preview,
+                    D2D_RECT_F { left: cx + 70.0, top: cy + 40.0, right: cr.right - 16.0, bottom: cy + 98.0 },
+                    &b_muted,
+                );
+
+                let back_r = D2D_RECT_F { left: cx + 70.0, top: cy + 104.0, right: cx + 216.0, bottom: cy + 132.0 };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
+                }
+                self.draw_str(target, "← Вернуться назад", &f_center, back_r, &b_text);
+                let cancel_act = if can_back {
+                    ClickAction::NavBack
+                } else {
+                    ClickAction::NavPath(PathBuf::from(THIS_PC_SENTINEL))
+                };
+                hits.push(HitRegion {
+                    left: back_r.left,
+                    top: back_r.top,
+                    right: back_r.right,
+                    bottom: back_r.bottom,
+                    is_titlebar_control: false,
+                    action: cancel_act,
+                });
+                return;
+            }
         }
 
         let is_bench = pane.listing.current_path.as_os_str() == "benchmark://50k-virtual-entries";
