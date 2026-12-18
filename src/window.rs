@@ -28,7 +28,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SNAPSHOT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, ShellExecuteW, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
@@ -340,6 +342,7 @@ struct AppState {
     pending_release: Option<ReleaseInfo>,
     desktop_restore_retries: u8,
     sidebar_collapsed: bool,
+    sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
     loading_anim_tick: u32,
@@ -727,6 +730,16 @@ impl AppState {
 
     fn clamp_scroll(&mut self) {
         self.clamp_scroll_for_pane(self.active_pane_idx());
+        self.clamp_sidebar_scroll();
+    }
+
+    fn clamp_sidebar_scroll(&mut self) {
+        let body_h = (self.logical_height() - HEADER_TOTAL_H - STATUS_H).max(120.0);
+        let top_static_h = 10.0 + 34.0 + (self.favorites.len() as f32) * 30.0 + 14.0;
+        let drv_avail_h = (body_h - top_static_h - 6.0).max(32.0);
+        let drv_content_h = (self.drives.len() as f32) * 33.0;
+        let max_sb = (drv_content_h - drv_avail_h).max(0.0);
+        self.sidebar_scroll_y = self.sidebar_scroll_y.clamp(0.0, max_sb);
     }
 
     fn ensure_visible(&mut self, vis_idx: usize) {
@@ -1367,7 +1380,10 @@ impl AppState {
             items.push(ContextMenuItem { label: "Копировать", shortcut: "Ctrl+C", danger: false, separator_above: true, action: ContextAction::Copy });
             items.push(ContextMenuItem { label: "Вырезать", shortcut: "Ctrl+X", danger: false, separator_above: false, action: ContextAction::Cut });
             if has_clip {
-                items.push(ContextMenuItem { label: "Вставить в папку", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
+                if is_dir {
+                    items.push(ContextMenuItem { label: "Вставить в эту папку", shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
+                }
+                items.push(ContextMenuItem { label: "Вставить сюда", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
             }
             items.push(ContextMenuItem { label: "Дублировать", shortcut: "Ctrl+D", danger: false, separator_above: false, action: ContextAction::Duplicate });
             items.push(ContextMenuItem { label: "Сжать в .zip", shortcut: "", danger: false, separator_above: true, action: ContextAction::ZipArchive });
@@ -1488,31 +1504,45 @@ impl AppState {
                     }
                 }
             }
-            ContextAction::Paste => {
-                if is_this_pc_path(&cur_dir) {
+            ContextAction::Paste | ContextAction::PasteIntoFolder => {
+                let dst_dir = if act == ContextAction::PasteIntoFolder {
+                    match cm_target {
+                        Some((ref p, true)) if !is_this_pc_path(p) => p.clone(),
+                        _ => cur_dir.clone(),
+                    }
+                } else {
+                    cur_dir.clone()
+                };
+                if is_this_pc_path(&dst_dir) {
                     self.show_toast(hwnd, "Сначала откройте диск или папку для вставки");
                 } else {
                     let (clip_paths, is_move) = clipboard_read_drop_files(hwnd);
                     if clip_paths.is_empty() {
                         self.show_toast(hwnd, "В буфере обмена нет файлов");
                     } else {
-                        let dst_dir = cur_dir.clone();
                         let op_title = if is_move { "Перемещение" } else { "Копирование" };
                         self.launch_bg_file_op(hwnd, op_title, false, true, move |op_id, prog| {
-                            let (done, cancelled) = copy_or_move_paths_with_progress(
+                            let rep = copy_or_move_paths_with_progress(
                                 &clip_paths,
                                 &dst_dir,
                                 is_move,
                                 Some(&prog),
                             );
-                            let toast_msg = if cancelled {
-                                Some(format!("Операция отменена (выполнено: {})", done))
-                            } else if done > 0 {
+                            let toast_msg = if rep.cancelled {
+                                Some(format!("Операция отменена (выполнено: {})", rep.completed))
+                            } else if rep.completed > 0 && rep.partial_errors > 0 {
+                                Some(format!(
+                                    "Выполнено {} (пропущено с ошибками: {})",
+                                    rep.completed, rep.partial_errors
+                                ))
+                            } else if rep.completed > 0 {
                                 Some(if is_move {
-                                    format!("Перемещено объектов: {}", done)
+                                    format!("Перемещено объектов: {}", rep.completed)
                                 } else {
-                                    format!("Вставлено объектов: {}", done)
+                                    format!("Вставлено объектов: {}", rep.completed)
                                 })
+                            } else if let Some(err_txt) = rep.first_error {
+                                Some(format!("Ошибка: {}", err_txt))
                             } else {
                                 Some("Не удалось скопировать выбранные объекты".to_string())
                             };
@@ -1520,35 +1550,54 @@ impl AppState {
                                 op_id,
                                 toast_msg,
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: is_move && done > 0 && !cancelled,
-                                reload_active: done > 0,
+                                clear_clipboard_hdrop: is_move
+                                    && rep.completed > 0
+                                    && rep.partial_errors == 0
+                                    && !rep.cancelled,
+                                reload_active: rep.completed > 0,
                                 reload_other_pane: None,
-                                refresh_drives: done > 0,
+                                refresh_drives: rep.completed > 0,
                             }
                         });
                     }
                 }
             }
             ContextAction::Duplicate => {
-                if let Some((p, _)) = cm_target {
-                    self.launch_bg_file_op(hwnd, "Дублирование", false, true, move |op_id, prog| {
-                        let res = duplicate_entry_with_progress(&p, Some(&prog));
-                        let cancelled = prog.is_cancelled();
-                        let (ok, msg) = match res {
-                            Ok(_) => (true, "Создана копия".to_string()),
-                            Err(_) if cancelled => (false, "Дублирование отменено".to_string()),
-                            Err(_) => (false, "Не удалось создать копию".to_string()),
-                        };
-                        AsyncFileOpOutcome {
-                            op_id,
-                            toast_msg: Some(msg),
-                            clipboard_text: None,
-                            clear_clipboard_hdrop: false,
-                            reload_active: ok,
-                            reload_other_pane: None,
-                            refresh_drives: ok,
-                        }
-                    });
+                if !is_this_pc_path(&cur_dir) {
+                    let paths = self.selected_paths();
+                    let list = if !paths.is_empty() {
+                        paths
+                    } else if let Some((p, _)) = cm_target {
+                        vec![p]
+                    } else {
+                        Vec::new()
+                    };
+                    if !list.is_empty() {
+                        self.launch_bg_file_op(hwnd, "Дублирование", false, true, move |op_id, prog| {
+                            let rep = duplicate_paths_with_progress(&list, Some(&prog));
+                            let ok = rep.completed > 0;
+                            let msg = if rep.cancelled {
+                                format!("Дублирование отменено (выполнено: {})", rep.completed)
+                            } else if rep.completed > 1 {
+                                format!("Создано копий: {}", rep.completed)
+                            } else if rep.completed == 1 {
+                                "Создана копия".to_string()
+                            } else if let Some(err_txt) = rep.first_error {
+                                format!("Ошибка: {}", err_txt)
+                            } else {
+                                "Не удалось создать копию".to_string()
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some(msg),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: ok,
+                                reload_other_pane: None,
+                                refresh_drives: ok,
+                            }
+                        });
+                    }
                 }
             }
             ContextAction::CopyPath => {
@@ -1677,16 +1726,18 @@ impl AppState {
                 }
             }
             ContextAction::Rename => {
-                if let Some((p, _)) = cm_target {
-                    let cur_name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    self.prompt = Some(PromptState {
-                        kind: PromptKind::Rename(p),
-                        title: "Переименовать объект",
-                        input: cur_name,
-                    });
+                if !is_this_pc_path(&cur_dir) {
+                    if let Some((p, _)) = cm_target {
+                        let cur_name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.prompt = Some(PromptState {
+                            kind: PromptKind::Rename(p),
+                            title: "Переименовать объект",
+                            input: cur_name,
+                        });
+                    }
                 }
             }
             ContextAction::NewFolder => {
@@ -1696,7 +1747,7 @@ impl AppState {
                     self.prompt = Some(PromptState {
                         kind: PromptKind::NewFolder,
                         title: "Создать новую папку",
-                        input: "Новая папка".to_string(),
+                        input: suggest_unique_new_name(&cur_dir, "Новая папка", ""),
                     });
                 }
             }
@@ -1707,7 +1758,7 @@ impl AppState {
                     self.prompt = Some(PromptState {
                         kind: PromptKind::NewTextFile,
                         title: "Создать текстовый файл",
-                        input: "заметка.txt".to_string(),
+                        input: suggest_unique_new_name(&cur_dir, "заметка", ".txt"),
                     });
                 }
             }
@@ -1732,13 +1783,11 @@ impl AppState {
                         if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
                             prog.set_current(first);
                         }
-                        let ok_n = trash_or_delete_batch(&list, false);
-                        let msg = if ok_n > 1 {
-                            Some(format!("В Корзину перемещено: {}", ok_n))
-                        } else if ok_n == 1 {
-                            Some("Перемещено в Корзину".to_string())
-                        } else {
-                            Some("Не удалось удалить объект".to_string())
+                        let (ok_n, msg) = match trash_or_delete_with_progress(&list, false, Some(&prog)) {
+                            Ok((n, _)) if n > 1 => (n, Some(format!("В Корзину перемещено: {}", n))),
+                            Ok((1, _)) => (1, Some("Перемещено в Корзину".to_string())),
+                            Ok(_) => (0, Some("Объект не найден".to_string())),
+                            Err(reason) => (0, Some(format!("Удаление: {}", reason))),
                         };
                         AsyncFileOpOutcome {
                             op_id,
@@ -1762,18 +1811,16 @@ impl AppState {
                     Vec::new()
                 };
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
-                    self.launch_bg_file_op(hwnd, "Удаление навсегда", true, false, move |op_id, prog| {
-                        prog.files_total.store(list.len() as u32, Ordering::Relaxed);
+                    self.launch_bg_file_op(hwnd, "Удаление навсегда", false, true, move |op_id, prog| {
                         if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
                             prog.set_current(first);
                         }
-                        let ok_n = trash_or_delete_batch(&list, true);
-                        let msg = if ok_n > 1 {
-                            Some(format!("Удалено безвозвратно: {}", ok_n))
-                        } else if ok_n == 1 {
-                            Some("Удалено безвозвратно".to_string())
-                        } else {
-                            Some("Не удалось удалить объект".to_string())
+                        let (ok_n, msg) = match trash_or_delete_with_progress(&list, true, Some(&prog)) {
+                            Ok((n, true)) => (n, Some(format!("Удаление отменено (удалено: {})", n))),
+                            Ok((n, false)) if n > 1 => (n, Some(format!("Удалено безвозвратно: {}", n))),
+                            Ok((1, false)) => (1, Some("Удалено безвозвратно".to_string())),
+                            Ok(_) => (0, Some("Объект не найден".to_string())),
+                            Err(reason) => (0, Some(format!("Удаление: {}", reason))),
                         };
                         AsyncFileOpOutcome {
                             op_id,
@@ -1800,39 +1847,91 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
-        let name = pr.input.trim();
-        if name.is_empty() {
-            return;
-        }
+        let valid_name = match validate_entry_name_ru(&pr.input) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.prompt = Some(pr);
+                self.show_toast(hwnd, msg);
+                return;
+            }
+        };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Rename(old_path) => {
+            PromptKind::Rename(ref old_path) => {
+                let old_name = old_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if old_name == valid_name {
+                    return;
+                }
                 if let Some(parent) = old_path.parent() {
-                    let dst = parent.join(name);
-                    if std::fs::rename(&old_path, &dst).is_ok() {
-                        self.reload_current();
-                        self.show_toast(hwnd, "Переименовано");
-                    } else {
-                        self.show_toast(hwnd, "Ошибка переименования");
+                    let dst = parent.join(&valid_name);
+                    let is_case_only = old_name.eq_ignore_ascii_case(&valid_name);
+                    if !is_case_only && std::fs::symlink_metadata(&dst).is_ok() {
+                        self.prompt = Some(pr);
+                        self.show_toast(hwnd, "Объект с таким именем уже существует");
+                        return;
+                    }
+                    match std::fs::rename(old_path, &dst) {
+                        Ok(()) => {
+                            self.reload_current();
+                            self.show_toast(hwnd, "Переименовано");
+                        }
+                        Err(e) => {
+                            self.prompt = Some(pr);
+                            self.show_toast(
+                                hwnd,
+                                format!("Ошибка переименования: {}", explain_io_error_ru(&e)),
+                            );
+                        }
                     }
                 }
             }
             PromptKind::NewFolder => {
-                let dst = cur_dir.join(name);
-                if std::fs::create_dir_all(&dst).is_ok() {
-                    self.reload_current();
-                    self.show_toast(hwnd, "Папка создана");
-                } else {
-                    self.show_toast(hwnd, "Не удалось создать папку");
+                let dst = cur_dir.join(&valid_name);
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    self.prompt = Some(pr);
+                    self.show_toast(hwnd, "Папка или файл с таким именем уже существует");
+                    return;
+                }
+                match std::fs::create_dir(&dst) {
+                    Ok(()) => {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Папка создана");
+                    }
+                    Err(e) => {
+                        self.prompt = Some(pr);
+                        self.show_toast(
+                            hwnd,
+                            format!("Не удалось создать папку: {}", explain_io_error_ru(&e)),
+                        );
+                    }
                 }
             }
             PromptKind::NewTextFile => {
-                let dst = cur_dir.join(name);
-                if std::fs::File::create(&dst).is_ok() {
-                    self.reload_current();
-                    self.show_toast(hwnd, "Файл создан");
-                } else {
-                    self.show_toast(hwnd, "Не удалось создать файл");
+                let dst = cur_dir.join(&valid_name);
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    self.prompt = Some(pr);
+                    self.show_toast(hwnd, "Файл с таким именем уже существует");
+                    return;
+                }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dst)
+                {
+                    Ok(_) => {
+                        self.reload_current();
+                        self.show_toast(hwnd, "Файл создан");
+                    }
+                    Err(e) => {
+                        self.prompt = Some(pr);
+                        self.show_toast(
+                            hwnd,
+                            format!("Не удалось создать файл: {}", explain_io_error_ru(&e)),
+                        );
+                    }
                 }
             }
         }
@@ -1997,6 +2096,7 @@ pub fn run(
         pending_release: None,
         desktop_restore_retries: 0,
         sidebar_collapsed: false,
+        sidebar_scroll_y: 0.0,
         dual_split: 0.50,
         dragging_dual_split: false,
         loading_anim_tick: 0,
@@ -2052,6 +2152,7 @@ pub fn run(
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        DragAcceptFiles(hwnd, true);
         let hide_native = st.settings.taskbar_enabled && st.settings.hide_windows_taskbar;
         // Refresh full drive capacities (including network SMB volumes) asynchronously off the UI thread!
         spawn_async_drives_refresh(hwnd);
@@ -2718,6 +2819,7 @@ unsafe extern "system" fn wnd_proc(
             if lparam.0 != 0 {
                 let drives = *Box::from_raw(lparam.0 as *mut Vec<DriveInfo>);
                 state.drives = drives;
+                state.clamp_sidebar_scroll();
                 state.refresh_inspector();
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3168,6 +3270,7 @@ unsafe extern "system" fn wnd_proc(
                 update_available: state.pending_release.is_some(),
                 notify_hwnd: hwnd,
                 sidebar_collapsed: state.sidebar_collapsed,
+                sidebar_scroll_y: state.sidebar_scroll_y,
                 dual_split: state.dual_split,
                 active_view_mode: state.active_view_mode(),
                 loading_anim_tick: state.loading_anim_tick,
@@ -3188,14 +3291,27 @@ unsafe extern "system" fn wnd_proc(
             if !state.settings_open && state.prompt.is_none() {
                 state.context_menu = None;
                 let delta = ((wparam.0 >> 16) as i16) as f32;
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let client_lx = if ScreenToClient(hwnd, &mut pt).as_bool() {
+                    Some(pt.x as f32 / state.scale())
+                } else {
+                    None
+                };
+
+                let show_sidebar = !state.sidebar_collapsed && state.logical_width() >= 620.0;
+                if show_sidebar && client_lx.is_some_and(|lx| lx >= 0.0 && lx < SIDEBAR_W) {
+                    state.sidebar_scroll_y -= (delta / 120.0) * 66.0;
+                    state.clamp_sidebar_scroll();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+
                 let row_h = row_h_for_scale(state.settings.font_scale, state.settings.icon_scale);
                 let mut target_pane = state.active_pane_idx();
                 if state.settings.dual_pane {
-                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let mut pt = POINT { x: sx, y: sy };
-                    if ScreenToClient(hwnd, &mut pt).as_bool() {
-                        let lx = pt.x as f32 / state.scale();
+                    if let Some(lx) = client_lx {
                         let (c_left, c_right) = state.content_x_bounds();
                         if lx >= c_left && lx <= c_right {
                             let mid = c_left + (c_right - c_left) * state.dual_split;
@@ -3211,6 +3327,149 @@ unsafe extern "system" fn wnd_proc(
                 state.tab_mut().panes[target_pane].scroll_y -= (delta / 120.0) * step;
                 state.clamp_scroll_for_pane(target_pane);
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let mut drop_paths: Vec<PathBuf> = Vec::new();
+            let mut pt = POINT::default();
+            let has_pt = DragQueryPoint(hdrop, &mut pt).as_bool();
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if let Some(pos) = buf.iter().position(|&c| c == 0) {
+                        buf.truncate(pos);
+                    }
+                    drop_paths.push(PathBuf::from(String::from_utf16_lossy(&buf)));
+                }
+            }
+            DragFinish(hdrop);
+
+            if !drop_paths.is_empty() && !state.settings_open && state.prompt.is_none() {
+                let mut target_pane = state.active_pane_idx();
+                if state.settings.dual_pane && has_pt {
+                    let lx = pt.x as f32 / state.scale();
+                    let (c_left, c_right) = state.content_x_bounds();
+                    if lx >= c_left && lx <= c_right {
+                        let mid = c_left + (c_right - c_left) * state.dual_split;
+                        target_pane = if lx >= mid { 1 } else { 0 };
+                    }
+                }
+                let dst_dir = state.tab().panes[target_pane].listing.current_path.clone();
+                if is_this_pc_path(&dst_dir) {
+                    state.show_toast(hwnd, "Откройте папку или диск, чтобы перетащить сюда файлы");
+                } else {
+                    let tab_idx = state.active_tab;
+                    let dst_reload = dst_dir.clone();
+                    let is_active_p = target_pane == state.active_pane_idx();
+                    state.launch_bg_file_op(
+                        hwnd,
+                        "Копирование (Drag&Drop)",
+                        false,
+                        true,
+                        move |op_id, prog| {
+                            let rep = copy_or_move_paths_with_progress(
+                                &drop_paths,
+                                &dst_dir,
+                                false,
+                                Some(&prog),
+                            );
+                            let toast_msg = if rep.cancelled {
+                                Some(format!("Перетаскивание отменено (выполнено: {})", rep.completed))
+                            } else if rep.completed > 0 {
+                                Some(format!("Скопировано перетаскиванием: {}", rep.completed))
+                            } else if let Some(err_txt) = rep.first_error {
+                                Some(format!("Ошибка: {}", err_txt))
+                            } else {
+                                Some("Не удалось скопировать перетащенные файлы".to_string())
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg,
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: is_active_p && rep.completed > 0,
+                                reload_other_pane: if !is_active_p && rep.completed > 0 {
+                                    Some((tab_idx, target_pane, dst_reload))
+                                } else {
+                                    None
+                                },
+                                refresh_drives: rep.completed > 0,
+                            }
+                        },
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            if !state.settings_open && state.prompt.is_none() {
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if xbtn == 1 {
+                    state.go_back();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if xbtn == 2 {
+                    state.go_forward();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_MBUTTONDOWN => {
+            if !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() {
+                let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let lx = phys_x / state.scale();
+                let ly = phys_y / state.scale();
+                for h in state.hits.iter().rev() {
+                    if h.contains(lx, ly) {
+                        match h.action.clone() {
+                            ClickAction::SelectTab(i) | ClickAction::CloseTab(i) => {
+                                if state.tabs.len() > 1 && i < state.tabs.len() {
+                                    state.tabs.remove(i);
+                                    if state.active_tab >= state.tabs.len() {
+                                        state.active_tab = state.tabs.len() - 1;
+                                    }
+                                    state.ensure_visible_panes_started();
+                                    state.sync_active_drive_prefs();
+                                    if !state.pane().loading {
+                                        let wp = state.pane().saved_path.clone();
+                                        state.start_dir_watcher(wp);
+                                    }
+                                    state.refresh_inspector();
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            ClickAction::NavPath(p) => {
+                                let sh = state.settings.show_hidden;
+                                state.tabs.push(TabState::new(p, sh));
+                                state.active_tab = state.tabs.len() - 1;
+                                state.ensure_visible_panes_started();
+                                state.refresh_inspector();
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            ClickAction::SelectEntry { pane, visible_idx } => {
+                                let p_idx = pane.min(1);
+                                state.tab_mut().active_pane = p_idx;
+                                state.pane_mut().select_single(visible_idx);
+                                if let Some((target_p, true)) = state.selected_path_and_dir() {
+                                    let sh = state.settings.show_hidden;
+                                    state.tabs.push(TabState::new(target_p, sh));
+                                    state.active_tab = state.tabs.len() - 1;
+                                    state.ensure_visible_panes_started();
+                                    state.refresh_inspector();
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -3865,6 +4124,24 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if msg == WM_SYSKEYDOWN {
+                if alt && !state.settings_open && state.prompt.is_none() {
+                    if vk == VK_LEFT.0 {
+                        state.go_back();
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    } else if vk == VK_RIGHT.0 {
+                        state.go_forward();
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    } else if vk == VK_UP.0 {
+                        state.go_up();
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    } else if vk == VK_RETURN.0 {
+                        state.execute_context_action(hwnd, ContextAction::Properties);
+                        return LRESULT(0);
+                    }
+                }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
 
@@ -3875,6 +4152,22 @@ unsafe extern "system" fn wnd_proc(
                 } else if vk == VK_RETURN.0 {
                     state.confirm_prompt(hwnd);
                     let _ = InvalidateRect(hwnd, None, false);
+                } else if ctrl && vk == VK_V.0 {
+                    if let Some(clip) = clipboard_get_text(hwnd) {
+                        if let Some(ref mut pr) = state.prompt {
+                            pr.input.push_str(&clip);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                } else if ctrl && vk == VK_C.0 {
+                    if let Some(ref pr) = state.prompt {
+                        let _ = clipboard_set_text(hwnd, &pr.input);
+                    }
+                } else if (ctrl && vk == VK_BACK.0) || vk == VK_DELETE.0 {
+                    if let Some(ref mut pr) = state.prompt {
+                        pr.input.clear();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -3904,6 +4197,22 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if state.search_focused && vk != VK_RETURN.0 && vk != VK_DOWN.0 && vk != VK_UP.0 {
+                if ctrl && vk == VK_V.0 {
+                    if let Some(clip) = clipboard_get_text(hwnd) {
+                        state.search_query.push_str(&clip);
+                        let q = state.search_query.clone();
+                        let sh = state.settings.show_hidden;
+                        state.pane_mut().apply_filter(&q, sh);
+                        state.refresh_inspector();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if (ctrl && vk == VK_BACK.0) || vk == VK_DELETE.0 {
+                    state.search_query.clear();
+                    let sh = state.settings.show_hidden;
+                    state.pane_mut().apply_filter("", sh);
+                    state.refresh_inspector();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 return LRESULT(0);
             }
 
@@ -3985,16 +4294,21 @@ unsafe extern "system" fn wnd_proc(
                             false,
                             true,
                             move |op_id, prog| {
-                                let (n, cancelled) = copy_or_move_paths_with_progress(
+                                let rep = copy_or_move_paths_with_progress(
                                     &src_paths,
                                     &dst_dir,
                                     false,
                                     Some(&prog),
                                 );
-                                let msg = if cancelled {
+                                let n = rep.completed;
+                                let msg = if rep.cancelled {
                                     Some(format!("F5: копирование отменено (выполнено: {})", n))
+                                } else if n > 0 && rep.partial_errors > 0 {
+                                    Some(format!("F5: скопировано {} (ошибок: {})", n, rep.partial_errors))
                                 } else if n > 0 {
                                     Some(format!("F5: скопировано в соседнюю панель ({})", n))
+                                } else if let Some(err_txt) = rep.first_error {
+                                    Some(format!("F5: {}", err_txt))
                                 } else {
                                     Some("F5: не удалось скопировать объекты".to_string())
                                 };
@@ -4033,16 +4347,21 @@ unsafe extern "system" fn wnd_proc(
                         false,
                         true,
                         move |op_id, prog| {
-                            let (n, cancelled) = copy_or_move_paths_with_progress(
+                            let rep = copy_or_move_paths_with_progress(
                                 &src_paths,
                                 &dst_dir,
                                 true,
                                 Some(&prog),
                             );
-                            let msg = if cancelled {
+                            let n = rep.completed;
+                            let msg = if rep.cancelled {
                                 Some(format!("F6: перемещение отменено (выполнено: {})", n))
+                            } else if n > 0 && rep.partial_errors > 0 {
+                                Some(format!("F6: перемещено {} (исходники с ошибками сохранены)", n))
                             } else if n > 0 {
                                 Some(format!("F6: перемещено в соседнюю панель ({})", n))
+                            } else if let Some(err_txt) = rep.first_error {
+                                Some(format!("F6: {}", err_txt))
                             } else {
                                 Some("F6: не удалось переместить объекты".to_string())
                             };

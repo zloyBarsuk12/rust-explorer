@@ -56,6 +56,7 @@ pub enum ContextAction {
     Copy,
     Cut,
     Paste,
+    PasteIntoFolder,
     Duplicate,
     CopyPath,
     CopyName,
@@ -229,6 +230,7 @@ pub struct RenderFrame<'a> {
     pub update_available: bool,
     pub notify_hwnd: HWND,
     pub sidebar_collapsed: bool,
+    pub sidebar_scroll_y: f32,
     pub dual_split: f32,
     pub active_view_mode: ViewMode,
     pub loading_anim_tick: u32,
@@ -302,6 +304,16 @@ impl Renderer {
                 fmt.SetWordWrapping(wrap)?;
                 fmt.SetParagraphAlignment(palign)?;
                 fmt.SetTextAlignment(align)?;
+                if wrap == DWRITE_WORD_WRAPPING_NO_WRAP {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let _ = fmt.SetTrimming(&trim, &sign);
+                    }
+                }
             }
             Ok(fmt)
         };
@@ -370,6 +382,16 @@ impl Renderer {
                 fmt.SetWordWrapping(wrap)?;
                 fmt.SetParagraphAlignment(palign)?;
                 fmt.SetTextAlignment(align)?;
+                if wrap == DWRITE_WORD_WRAPPING_NO_WRAP {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let _ = fmt.SetTrimming(&trim, &sign);
+                    }
+                }
             }
             Ok(fmt)
         };
@@ -1490,76 +1512,165 @@ impl Renderer {
             }
             sy += 8.0;
 
+            let drv_top = sy;
+            let drv_bot = (body_bot - 6.0).max(drv_top + 32.0);
+            let drv_clip_r = D2D_RECT_F {
+                left: 0.0,
+                top: drv_top,
+                right: SIDEBAR_W,
+                bottom: drv_bot,
+            };
+            unsafe {
+                target.PushAxisAlignedClip(&drv_clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            let mut dy_drv = drv_top - frame.sidebar_scroll_y;
             for drv in frame.drives {
-                if sy + 32.0 > body_bot - 6.0 {
-                    break;
-                }
-                let on_this_drive = !on_this_pc && active_listing.current_path.starts_with(&drv.path);
-                let dr = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 31.0 };
-                if on_this_drive {
+                let row_bot = dy_drv + 31.0;
+                if row_bot > drv_top && dy_drv < drv_bot {
+                    let on_this_drive =
+                        !on_this_pc && active_listing.current_path.starts_with(&drv.path);
+                    let dr = D2D_RECT_F {
+                        left: 8.0,
+                        top: dy_drv,
+                        right: SIDEBAR_W - 8.0,
+                        bottom: row_bot,
+                    };
+                    if on_this_drive {
+                        unsafe {
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: dr, radiusX: 6.0, radiusY: 6.0 },
+                                &b_soft,
+                            );
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: dr.left,
+                                        top: dy_drv + 7.0,
+                                        right: dr.left + 3.0,
+                                        bottom: dy_drv + 24.0,
+                                    },
+                                    radiusX: 1.5,
+                                    radiusY: 1.5,
+                                },
+                                &b_accent,
+                            );
+                        }
+                    }
+                    self.draw_entry_shell_icon(
+                        &target,
+                        Some(&drv.path),
+                        &drv.label,
+                        true,
+                        18.0,
+                        dy_drv + 5.5,
+                        18.0,
+                        1.0,
+                        frame.notify_hwnd,
+                    );
+                    let is_optical = drv.volume_name == "Оптический привод"
+                        || drv.hw_info.contains("UDF")
+                        || drv.hw_info.contains("CDFS");
+                    let nav_title = if drv.volume_name == "Оптический привод" {
+                        format!("DVD/ISO ({})", drv.label)
+                    } else {
+                        format!("{} ({})", drv.volume_name, drv.label)
+                    };
+                    self.draw_str(
+                        &target,
+                        &nav_title,
+                        if on_this_drive { &f_bold } else { &f_small },
+                        D2D_RECT_F {
+                            left: 44.0,
+                            top: dy_drv,
+                            right: SIDEBAR_W - 44.0,
+                            bottom: dy_drv + 26.0,
+                        },
+                        &b_text,
+                    );
+                    let is_high = drv.used_ratio > 0.85 && !is_optical && !drv.is_sleeping;
+                    let pct_txt = if drv.is_sleeping {
+                        "сон".to_string()
+                    } else if is_optical {
+                        "ISO".to_string()
+                    } else {
+                        format!("{:.0}%", (drv.used_ratio * 100.0).round())
+                    };
+                    self.draw_str(
+                        &target,
+                        &pct_txt,
+                        &f_right,
+                        D2D_RECT_F {
+                            left: SIDEBAR_W - 44.0,
+                            top: dy_drv,
+                            right: SIDEBAR_W - 14.0,
+                            bottom: dy_drv + 26.0,
+                        },
+                        if is_high { &b_danger } else { &b_muted },
+                    );
+
+                    // Subtle 2px micro-bar under drive label (zero heavy borders!)
+                    let bar_bg = D2D_RECT_F {
+                        left: 44.0,
+                        top: dy_drv + 25.5,
+                        right: SIDEBAR_W - 14.0,
+                        bottom: dy_drv + 27.5,
+                    };
+                    let fill_w =
+                        (bar_bg.right - bar_bg.left) * drv.used_ratio.clamp(0.03, 1.0);
+                    let bar_fg = D2D_RECT_F {
+                        left: 44.0,
+                        top: dy_drv + 25.5,
+                        right: 44.0 + fill_w,
+                        bottom: dy_drv + 27.5,
+                    };
                     unsafe {
-                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
                         target.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: dr.left, top: sy + 7.0, right: dr.left + 3.0, bottom: sy + 24.0 },
-                                radiusX: 1.5,
-                                radiusY: 1.5,
-                            },
-                            &b_accent,
+                            &D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 1.0, radiusY: 1.0 },
+                            &b_pill,
+                        );
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 1.0, radiusY: 1.0 },
+                            if is_high { &b_danger } else { &b_accent },
                         );
                     }
+
+                    hits.push(HitRegion {
+                        left: dr.left,
+                        top: dr.top.max(drv_top),
+                        right: dr.right,
+                        bottom: dr.bottom.min(drv_bot),
+                        is_titlebar_control: false,
+                        action: ClickAction::NavPath(drv.path.clone()),
+                    });
                 }
-                self.draw_entry_shell_icon(
-                    &target,
-                    Some(&drv.path),
-                    &drv.label,
-                    true,
-                    18.0,
-                    sy + 5.5,
-                    18.0,
-                    1.0,
-                    frame.notify_hwnd,
-                );
-                let nav_title = format!("{} ({})", drv.volume_name, drv.label);
-                self.draw_str(
-                    &target,
-                    &nav_title,
-                    if on_this_drive { &f_bold } else { &f_small },
-                    D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 44.0, bottom: sy + 26.0 },
-                    &b_text,
-                );
-                let is_high = drv.used_ratio > 0.85;
-                let pct_txt = if drv.is_sleeping {
-                    "сон".to_string()
-                } else {
-                    format!("{:.0}%", (drv.used_ratio * 100.0).round())
+                dy_drv += 33.0;
+            }
+
+            // Thin sidebar drives scrollbar indicator when 12+ drives exist
+            let drv_avail_h = (drv_bot - drv_top).max(32.0);
+            let drv_content_h = (frame.drives.len() as f32) * 33.0;
+            if drv_content_h > drv_avail_h + 4.0 {
+                let thumb_h = ((drv_avail_h / drv_content_h) * drv_avail_h).clamp(20.0, drv_avail_h);
+                let max_sc = (drv_content_h - drv_avail_h).max(1.0);
+                let ratio = (frame.sidebar_scroll_y / max_sc).clamp(0.0, 1.0);
+                let ty = drv_top + ratio * (drv_avail_h - thumb_h);
+                let sb_r = D2D_RECT_F {
+                    left: SIDEBAR_W - 4.5,
+                    top: ty,
+                    right: SIDEBAR_W - 1.8,
+                    bottom: ty + thumb_h,
                 };
-                self.draw_str(
-                    &target,
-                    &pct_txt,
-                    &f_right,
-                    D2D_RECT_F { left: SIDEBAR_W - 46.0, top: sy, right: SIDEBAR_W - 14.0, bottom: sy + 26.0 },
-                    if is_high && !drv.is_sleeping { &b_danger } else { &b_muted },
-                );
-
-                // Subtle 2px micro-bar under drive label (zero heavy borders!)
-                let bar_bg = D2D_RECT_F { left: 44.0, top: sy + 25.5, right: SIDEBAR_W - 14.0, bottom: sy + 27.5 };
-                let fill_w = (bar_bg.right - bar_bg.left) * drv.used_ratio.clamp(0.03, 1.0);
-                let bar_fg = D2D_RECT_F { left: 44.0, top: sy + 25.5, right: 44.0 + fill_w, bottom: sy + 27.5 };
                 unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_bg, radiusX: 1.0, radiusY: 1.0 }, &b_pill);
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_fg, radiusX: 1.0, radiusY: 1.0 }, if is_high { &b_danger } else { &b_accent });
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: sb_r, radiusX: 1.4, radiusY: 1.4 },
+                        &b_muted,
+                    );
                 }
+            }
 
-                hits.push(HitRegion {
-                    left: dr.left,
-                    top: dr.top,
-                    right: dr.right,
-                    bottom: dr.bottom,
-                    is_titlebar_control: false,
-                    action: ClickAction::NavPath(drv.path.clone()),
-                });
-                sy += 33.0;
+            unsafe {
+                target.PopAxisAlignedClip();
             }
         }
 

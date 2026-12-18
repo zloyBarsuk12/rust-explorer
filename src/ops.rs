@@ -6,6 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::{
+    GetDriveTypeW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -22,10 +28,137 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+const FILE_ATTR_READONLY: u32 = 0x0001;
 const FILE_ATTR_DIRECTORY: u32 = 0x0010;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
 const MAX_COPY_DEPTH: usize = 96;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB streaming buffer
+
+pub struct CopyMoveReport {
+    pub completed: usize,
+    pub partial_errors: usize,
+    pub cancelled: bool,
+    pub first_error: Option<String>,
+}
+
+/// Converts any long local path (`>= 240` UTF-16 code units) into an extended-length `\\?\` path
+/// so deep `node_modules` or backup trees never fail at Windows `MAX_PATH` (260 chars).
+fn to_long_win_path(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if s.len() < 240 || s.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let abs_s = abs.to_string_lossy();
+    if abs_s.starts_with(r"\\?\") {
+        abs
+    } else if let Some(unc_tail) = abs_s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{}", unc_tail))
+    } else {
+        PathBuf::from(format!(r"\\?\{}", abs_s))
+    }
+}
+
+/// Returns `true` if `p` is a bare volume root (`C:\`, `E:\`, `\\server\share`) that must NEVER be deleted!
+pub fn is_protected_root_path(p: &Path) -> bool {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .trim_end_matches(['\\', '/']);
+    if clean.len() <= 2 && clean.as_bytes().get(1) == Some(&b':') {
+        return true;
+    }
+    abs.parent().is_none()
+}
+
+/// Translates OS/Win32 I/O errors into clear, actionable Russian messages for toast banners.
+pub fn explain_io_error_ru(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(5) => "отказано в доступе (недостаточно прав или объект защищён)".to_string(),
+        Some(19) => "носитель защищён от записи".to_string(),
+        Some(32) | Some(33) => "файл занят другой программой — закройте его и повторите".to_string(),
+        Some(39) | Some(112) => "недостаточно свободного места на диске".to_string(),
+        Some(80) | Some(183) => "объект с таким именем уже существует".to_string(),
+        Some(123) => "недопустимое имя файла".to_string(),
+        Some(206) => "слишком длинный путь к файлу".to_string(),
+        Some(223) => "файл превышает лимит 4 ГБ для файловой системы FAT32".to_string(),
+        Some(1117) => "ошибка чтения/записи сектора накопителя (I/O)".to_string(),
+        _ => match err.kind() {
+            std::io::ErrorKind::PermissionDenied => "отказано в доступе".to_string(),
+            std::io::ErrorKind::NotFound => "исходный файл или путь не найден".to_string(),
+            std::io::ErrorKind::AlreadyExists => "объект с таким именем уже существует".to_string(),
+            _ => "ошибка ввода-вывода".to_string(),
+        },
+    }
+}
+
+/// Validates a single file or folder name typed in Rename / New Folder / New File dialogs.
+pub fn validate_entry_name_ru(raw_name: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw_name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err("Имя не может быть пустым");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Недопустимое имя «.» / «..»");
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
+    {
+        return Err("Имя содержит запрещённые символы Windows (< > : \" / \\ | ? *)");
+    }
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("Зарезервированное системное имя устройства Windows");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Picks the first unused default name in `dir` (e.g. `"Новая папка"`, `"Новая папка (2)"`, `"заметка.txt"`, `"заметка (2).txt"`).
+pub fn suggest_unique_new_name(dir: &Path, stem: &str, ext_with_dot: &str) -> String {
+    let first = format!("{}{}", stem, ext_with_dot);
+    if std::fs::symlink_metadata(dir.join(&first)).is_err() {
+        return first;
+    }
+    for n in 2..1000 {
+        let cand = format!("{} ({}){}", stem, n, ext_with_dot);
+        if std::fs::symlink_metadata(dir.join(&cand)).is_err() {
+            return cand;
+        }
+    }
+    first
+}
 
 /// Lock-free live progress & cancellation state shared between background file-operation workers and Direct2D UI.
 pub struct FileOpProgress {
@@ -147,6 +280,41 @@ fn human_bytes_ru(b: u64) -> String {
         format!("{:.0} КБ", bf / KB)
     } else {
         format!("{} Б", b)
+    }
+}
+
+/// Reads UTF-8 string from Windows Clipboard (`CF_UNICODETEXT`) for pasting into Rename / New Folder / Search boxes.
+pub fn clipboard_get_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+            return None;
+        }
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 4096 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+                if !text.is_empty() {
+                    out = Some(text);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
     }
 }
 
@@ -312,34 +480,134 @@ pub fn clipboard_clear_if_hdrop(hwnd: HWND) {
     }
 }
 
-pub fn duplicate_entry_with_progress(
-    src: &Path,
+pub fn duplicate_paths_with_progress(
+    paths: &[PathBuf],
     prog: Option<&FileOpProgress>,
-) -> std::io::Result<PathBuf> {
-    let parent = src.parent().unwrap_or_else(|| Path::new("."));
-    let dst = unique_dest_path(parent, src);
+) -> CopyMoveReport {
+    let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(paths.len());
+    for src in paths {
+        let Some(parent) = src.parent() else {
+            continue;
+        };
+        let Ok(sym_meta) = std::fs::symlink_metadata(src) else {
+            continue;
+        };
+        let is_dir = (sym_meta.file_attributes() & FILE_ATTR_DIRECTORY) != 0;
+        let is_reparse = (sym_meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0;
+        if is_dir && is_reparse {
+            continue;
+        }
+        let dst = unique_dest_path_for(parent, src, is_dir);
+        plan.push((src.clone(), dst, is_dir));
+    }
+    if plan.is_empty() {
+        return CopyMoveReport {
+            completed: 0,
+            partial_errors: 0,
+            cancelled: false,
+            first_error: None,
+        };
+    }
+
     if let Some(p) = prog {
-        let mut bytes = 0u64;
-        let mut files = 0u32;
-        prescan_tree_totals(src, 0, p, &mut bytes, &mut files);
-        p.bytes_total.store(bytes, Ordering::Relaxed);
-        p.files_total.store(files.max(1), Ordering::Relaxed);
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u32;
+        for (src, _, _) in &plan {
+            if p.is_cancelled() {
+                return CopyMoveReport {
+                    completed: 0,
+                    partial_errors: 0,
+                    cancelled: true,
+                    first_error: None,
+                };
+            }
+            prescan_tree_totals(src, 0, p, &mut total_bytes, &mut total_files);
+        }
+        p.bytes_total.store(total_bytes, Ordering::Relaxed);
+        p.files_total.store(total_files.max(1), Ordering::Relaxed);
         p.indeterminate.store(false, Ordering::Relaxed);
     }
+
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
-    copy_tree_streaming(src, &dst, 0, prog, &mut chunk_buf)?;
-    Ok(dst)
+    let mut completed = 0usize;
+    let mut partial_errors = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for (src, dst, _) in plan {
+        if prog.is_some_and(|p| p.is_cancelled()) {
+            return CopyMoveReport {
+                completed,
+                partial_errors,
+                cancelled: true,
+                first_error,
+            };
+        }
+        let mut tree_errs = 0usize;
+        match copy_tree_streaming(
+            &src,
+            &dst,
+            0,
+            prog,
+            &mut chunk_buf,
+            &mut tree_errs,
+            &mut first_error,
+        ) {
+            Ok(()) => {
+                completed += 1;
+                partial_errors += tree_errs;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                return CopyMoveReport {
+                    completed,
+                    partial_errors,
+                    cancelled: true,
+                    first_error,
+                };
+            }
+            Err(e) => {
+                partial_errors += 1;
+                if first_error.is_none() {
+                    first_error = Some(explain_io_error_ru(&e));
+                }
+            }
+        }
+    }
+
+    CopyMoveReport {
+        completed,
+        partial_errors,
+        cancelled: prog.is_some_and(|p| p.is_cancelled()),
+        first_error,
+    }
 }
 
-fn unique_dest_path(dest_dir: &Path, src: &Path) -> PathBuf {
-    let stem = src
-        .file_stem()
+fn split_file_stem_and_ext(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        // Directories (`node-v20.11.0`, `4-4.03`, `.vscode`) NEVER split on dots!
+        return (name, "");
+    }
+    let low = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if low.ends_with(compound) && name.len() > compound.len() {
+            let idx = name.len() - compound.len();
+            return (&name[..idx], &name[idx..]);
+        }
+    }
+    if let Some(dot_idx) = name.rfind('.') {
+        // Leading dotfile with no second dot (`.gitignore`) has stem `.gitignore` and empty extension
+        if dot_idx > 0 {
+            return (&name[..dot_idx], &name[dot_idx..]);
+        }
+    }
+    (name, "")
+}
+
+pub fn unique_dest_path_for(dest_dir: &Path, src: &Path, is_dir: bool) -> PathBuf {
+    let raw_name = src
+        .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
-    let ext = src
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+    let (stem, ext) = split_file_stem_and_ext(&raw_name, is_dir);
 
     for i in 1..1000 {
         let candidate = if i == 1 {
@@ -347,7 +615,7 @@ fn unique_dest_path(dest_dir: &Path, src: &Path) -> PathBuf {
         } else {
             dest_dir.join(format!("{} - копия ({}){}", stem, i, ext))
         };
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -456,9 +724,12 @@ fn copy_single_file_streaming(
         }
     }
 
-    let mut reader = std::fs::File::open(src)?;
+    let long_src = to_long_win_path(src);
+    let long_dst = to_long_win_path(dst);
+
+    let mut reader = std::fs::File::open(&long_src)?;
     let src_modified = reader.metadata().ok().and_then(|m| m.modified().ok());
-    let mut writer = std::fs::File::create(dst)?;
+    let mut writer = std::fs::File::create(&long_dst)?;
 
     let copy_res: std::io::Result<()> = (|| {
         loop {
@@ -486,7 +757,7 @@ fn copy_single_file_streaming(
     if let Err(err) = copy_res {
         drop(writer);
         // Remove partial/incomplete destination file on cancellation or I/O failure!
-        let _ = std::fs::remove_file(dst);
+        let _ = std::fs::remove_file(&long_dst);
         return Err(err);
     }
 
@@ -507,6 +778,8 @@ fn copy_tree_streaming(
     depth: usize,
     prog: Option<&FileOpProgress>,
     buf: &mut [u8],
+    child_errors: &mut usize,
+    first_error: &mut Option<String>,
 ) -> std::io::Result<()> {
     if depth > MAX_COPY_DEPTH {
         return Err(std::io::Error::new(
@@ -520,7 +793,8 @@ fn copy_tree_streaming(
         }
     }
 
-    let sym_meta = std::fs::symlink_metadata(src)?;
+    let long_src = to_long_win_path(src);
+    let sym_meta = std::fs::symlink_metadata(&long_src)?;
     let raw_is_dir = (sym_meta.file_attributes() & FILE_ATTR_DIRECTORY) != 0;
     let is_reparse = (sym_meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0;
     if is_reparse {
@@ -539,15 +813,35 @@ fn copy_tree_streaming(
     }
 
     if raw_is_dir {
-        std::fs::create_dir_all(dst)?;
-        for entry in std::fs::read_dir(src)? {
-            let Ok(entry) = entry else {
-                continue;
+        let long_dst = to_long_win_path(dst);
+        std::fs::create_dir_all(&long_dst)?;
+        for entry in std::fs::read_dir(&long_src)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    *child_errors += 1;
+                    if first_error.is_none() {
+                        *first_error = Some(explain_io_error_ru(&e));
+                    }
+                    continue;
+                }
             };
             let child_dst = dst.join(entry.file_name());
-            if let Err(err) = copy_tree_streaming(&entry.path(), &child_dst, depth + 1, prog, buf) {
+            if let Err(err) = copy_tree_streaming(
+                &entry.path(),
+                &child_dst,
+                depth + 1,
+                prog,
+                buf,
+                child_errors,
+                first_error,
+            ) {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     return Err(err);
+                }
+                *child_errors += 1;
+                if first_error.is_none() {
+                    *first_error = Some(explain_io_error_ru(&err));
                 }
             }
         }
@@ -557,38 +851,193 @@ fn copy_tree_streaming(
     }
 }
 
-/// Sends a batch of files/folders to Windows Recycle Bin (or permanently deletes if `permanent == true`)
-/// in a single non-blocking `SHFileOperationW` call (`FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI`).
-pub fn trash_or_delete_batch(paths: &[PathBuf], permanent: bool) -> usize {
-    if paths.is_empty() {
-        return 0;
+fn clear_readonly_attr(path: &Path, attrs: u32) {
+    if (attrs & FILE_ATTR_READONLY) != 0 {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let new_attrs = (attrs & !FILE_ATTR_READONLY).max(FILE_ATTRIBUTE_NORMAL.0);
+        unsafe {
+            let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(new_attrs));
+        }
     }
+}
+
+/// Permanently deletes a single file or directory tree safely:
+/// - Clears `FILE_ATTRIBUTE_READONLY` (e.g. `.git` packfiles, ISO-extracted files).
+/// - Unlinks NTFS directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`) and directory symlinks via `remove_dir`
+///   WITHOUT ever traversing into and deleting the junction's target directory!
+/// - Supports `\\?\` extended long paths (>260 chars) and mid-tree cancellation.
+fn remove_tree_permanent_safe(
+    path: &Path,
+    depth: usize,
+    prog: Option<&FileOpProgress>,
+) -> std::io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Max directory recursion depth exceeded",
+        ));
+    }
+    if depth == 0 && is_protected_root_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing to delete volume root",
+        ));
+    }
+    if let Some(p) = prog {
+        if p.is_cancelled() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            p.set_current(fname);
+        }
+    }
+
+    let long_p = to_long_win_path(path);
+    let sym_meta = std::fs::symlink_metadata(&long_p)?;
+    let attrs = sym_meta.file_attributes();
+    let raw_is_dir = (attrs & FILE_ATTR_DIRECTORY) != 0;
+    let is_reparse = (attrs & FILE_ATTR_REPARSE_POINT) != 0;
+
+    clear_readonly_attr(&long_p, attrs);
+
+    if raw_is_dir && is_reparse {
+        // Unlink the NTFS junction / directory symlink ONLY — NEVER touch its target!
+        std::fs::remove_dir(&long_p)?;
+        if let Some(p) = prog {
+            p.files_done.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
+    if raw_is_dir {
+        for entry in std::fs::read_dir(&long_p)? {
+            let entry = entry?;
+            remove_tree_permanent_safe(&entry.path(), depth + 1, prog)?;
+        }
+        std::fs::remove_dir(&long_p)?;
+    } else {
+        std::fs::remove_file(&long_p)?;
+        if let Some(p) = prog {
+            p.files_done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+fn volume_supports_recycle_bin(path: &Path) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        // UNC `\\server\share` has no Windows Recycle Bin
+        return false;
+    }
+    let root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let dtype = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    // DRIVE_FIXED = 3; removable USB sticks (2), SMB network drives (4), CD-ROMs (5), RAM disks (6) lack Recycle Bin by default
+    dtype == 3
+}
+
+/// Deletes `paths` either to the Windows Recycle Bin (`permanent == false`, initializing STA COM on the
+/// background worker thread as required by `SHFileOperationW`!) or permanently (`permanent == true`,
+/// clearing read-only bits and safely unlinking NTFS junctions with live progress & cancel).
+/// Returns `Ok((deleted_root_count, was_cancelled))` or `Err(human_russian_reason)`.
+pub fn trash_or_delete_with_progress(
+    paths: &[PathBuf],
+    permanent: bool,
+    prog: Option<&FileOpProgress>,
+) -> std::result::Result<(usize, bool), String> {
+    if paths.is_empty() {
+        return Ok((0, false));
+    }
+
+    if permanent {
+        if let Some(p) = prog {
+            let mut total_bytes = 0u64;
+            let mut total_files = 0u32;
+            for src in paths {
+                if p.is_cancelled() {
+                    return Ok((0, true));
+                }
+                prescan_tree_totals(src, 0, p, &mut total_bytes, &mut total_files);
+            }
+            p.files_total.store(total_files.max(paths.len() as u32), Ordering::Relaxed);
+            p.bytes_total.store(0, Ordering::Relaxed);
+            p.indeterminate.store(false, Ordering::Relaxed);
+        }
+
+        let mut deleted = 0usize;
+        let mut first_err: Option<String> = None;
+        for src in paths {
+            if prog.is_some_and(|p| p.is_cancelled()) {
+                return Ok((deleted, true));
+            }
+            match remove_tree_permanent_safe(src, 0, prog) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    return Ok((deleted, true));
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(explain_io_error_ru(&e));
+                    }
+                }
+            }
+        }
+        if deleted == 0 {
+            return Err(first_err.unwrap_or_else(|| "не удалось удалить объект".to_string()));
+        }
+        return Ok((deleted, false));
+    }
+
+    // Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`) via `SHFileOperationW`:
+    // MUST initialize STA COM on this background worker thread (`COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`),
+    // otherwise `SHFileOperationW` internally fails `CoCreateInstance(CLSID_FileOperation)` with `CO_E_NOTINITIALIZED`!
+    unsafe {
+        let _ = CoInitializeEx(
+            None,
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+    }
+
     let mut wide: Vec<u16> = Vec::with_capacity(paths.len() * 64 + 2);
-    let mut valid_cnt = 0usize;
+    let mut valid_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
     for path in paths {
+        if is_protected_root_path(path) {
+            return Err("нельзя удалить корневой каталог диска".to_string());
+        }
+        if std::fs::symlink_metadata(to_long_win_path(path)).is_err() {
+            continue;
+        }
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let raw_str = abs.to_string_lossy();
-        let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+        let clean_str = raw_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw_str)
+            .trim_end_matches(['\\', '/']);
         if clean_str.is_empty() {
             continue;
         }
         wide.extend(clean_str.encode_utf16());
         wide.push(0);
-        valid_cnt += 1;
+        valid_paths.push(abs);
     }
-    if valid_cnt == 0 {
-        return 0;
+    if valid_paths.is_empty() {
+        return Err("файл или папка уже не существует".to_string());
     }
     wide.push(0); // double-null required by SHFileOperationW
 
     const FOF_SILENT_U16: u16 = 0x0004;
     const FOF_NOERRORUI_U16: u16 = 0x0400;
-    let base_flags = FOF_NOCONFIRMATION.0 as u16 | FOF_SILENT_U16 | FOF_NOERRORUI_U16;
-    let flags = if permanent {
-        base_flags
-    } else {
-        base_flags | (FOF_ALLOWUNDO.0 as u16)
-    };
+    let flags = FOF_ALLOWUNDO.0 as u16
+        | FOF_NOCONFIRMATION.0 as u16
+        | FOF_SILENT_U16
+        | FOF_NOERRORUI_U16;
 
     let mut op = SHFILEOPSTRUCTW {
         hwnd: HWND::default(),
@@ -603,10 +1052,42 @@ pub fn trash_or_delete_batch(paths: &[PathBuf], permanent: bool) -> usize {
 
     let res = unsafe { SHFileOperationW(&mut op) };
     if res == 0 && !op.fAnyOperationsAborted.as_bool() {
-        valid_cnt
-    } else {
-        0
+        return Ok((valid_paths.len(), false));
     }
+
+    // Diagnose WHY Recycle Bin failed so the user gets an exact, truthful explanation:
+    // 1. Check if any file is locked by another application (e.g. `.csv` open in Excel -> ERROR_SHARING_VIOLATION = 32)
+    for p in &valid_paths {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if (meta.file_attributes() & FILE_ATTR_DIRECTORY) == 0 {
+                if let Err(e) = std::fs::OpenOptions::new().read(true).write(true).open(p) {
+                    if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+                        let fname = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "файл «{}» занят другой программой — закройте его",
+                            fname
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check if the volume is a USB flash drive / network SMB share / virtual volume without a Recycle Bin
+    if valid_paths.iter().any(|p| !volume_supports_recycle_bin(p)) {
+        return Err(
+            "на съёмном или сетевом диске нет Корзины — нажмите Shift+Del для удаления навсегда"
+                .to_string(),
+        );
+    }
+
+    Err(format!(
+        "не удалось переместить в Корзину (код 0x{:X}) — попробуйте Shift+Del",
+        res
+    ))
 }
 
 /// Opens native Windows Properties dialog for a file or folder asynchronously so sleeping HDDs never freeze the UI.
@@ -945,13 +1426,20 @@ mod tests {
 
         // 1. Copying `src_tree` must skip `cycle_junc` without infinite recursion and track exact bytes!
         let prog = FileOpProgress::new("Копирование", false);
-        let (done, cancelled) =
-            copy_or_move_paths_with_progress(std::slice::from_ref(&src_dir), &dst_dir, false, Some(&prog));
-        assert!(!cancelled);
-        assert_eq!(done, 1);
+        let rep = copy_or_move_paths_with_progress(
+            std::slice::from_ref(&src_dir),
+            &dst_dir,
+            false,
+            Some(&prog),
+        );
+        assert!(!rep.cancelled);
+        assert_eq!(rep.completed, 1);
+        assert_eq!(rep.partial_errors, 0);
         assert_eq!(prog.bytes_done.load(Ordering::Relaxed), payload.len() as u64);
         assert_eq!(
-            std::fs::read(dst_dir.join("src_tree").join("firmware.bin")).unwrap().len(),
+            std::fs::read(dst_dir.join("src_tree").join("firmware.bin"))
+                .unwrap()
+                .len(),
             payload.len()
         );
         assert!(!dst_dir.join("src_tree").join("cycle_junc").exists());
@@ -961,11 +1449,106 @@ mod tests {
         prog_cancel.cancel.store(true, Ordering::Relaxed);
         let cancel_dst = root.join("cancel_dst");
         std::fs::create_dir_all(&cancel_dst).unwrap();
-        let (done2, cancelled2) =
-            copy_or_move_paths_with_progress(std::slice::from_ref(&f_big), &cancel_dst, false, Some(&prog_cancel));
-        assert!(cancelled2);
-        assert_eq!(done2, 0);
+        let rep2 = copy_or_move_paths_with_progress(
+            std::slice::from_ref(&f_big),
+            &cancel_dst,
+            false,
+            Some(&prog_cancel),
+        );
+        assert!(rep2.cancelled);
+        assert_eq!(rep2.completed, 0);
         assert!(!cancel_dst.join("firmware.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_thread_recycle_bin_permanent_delete_and_naming_guards_work() {
+        // 1. Directory/dotfile/compound-extension naming
+        let base = Path::new("C:\\dummy_nonexistent_dir_xyz");
+        assert_eq!(
+            unique_dest_path_for(base, Path::new("node-v20.11.0"), true)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "node-v20.11.0 - копия"
+        );
+        assert_eq!(
+            unique_dest_path_for(base, Path::new(".gitignore"), false)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            ".gitignore - копия"
+        );
+        assert_eq!(
+            unique_dest_path_for(base, Path::new("backup.tar.gz"), false)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "backup - копия.tar.gz"
+        );
+
+        // 2. Filename validation
+        assert!(validate_entry_name_ru("Отчёт 2026.csv").is_ok());
+        assert!(validate_entry_name_ru("..").is_err());
+        assert!(validate_entry_name_ru("CON.txt").is_err());
+        assert!(validate_entry_name_ru("bad:name.txt").is_err());
+        assert!(is_protected_root_path(Path::new("C:\\")));
+        assert!(!is_protected_root_path(Path::new("C:\\Temp\\item")));
+
+        // 3. Real worker-thread Recycle Bin (`permanent = false`) + Permanent Delete (`permanent = true`)
+        //    on read-only files + NTFS junction target preservation!
+        let root =
+            std::env::temp_dir().join(format!("rust_exp_del_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let trash_file = root.join("migration_recycle_test.csv");
+        std::fs::write(&trash_file, b"id,name\n1,test\n").unwrap();
+
+        // Spawn a brand-new thread with ZERO prior COM init (exact replica of `launch_bg_file_op`!)
+        let tf_clone = trash_file.clone();
+        let recycle_res = std::thread::spawn(move || {
+            trash_or_delete_with_progress(std::slice::from_ref(&tf_clone), false, None)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(recycle_res, Ok((1, false)), "Recycle Bin on worker thread must succeed");
+        assert!(!trash_file.exists(), "Recycled file must be moved out of folder");
+
+        // Create a protected target dir + a tree containing a READONLY file and an NTFS junction to protected_dir
+        let protected_dir = root.join("protected_target");
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        let sentinel = protected_dir.join("must_survive.txt");
+        std::fs::write(&sentinel, b"precious data").unwrap();
+
+        let victim_dir = root.join("victim_tree");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let ro_file = victim_dir.join("pack.idx");
+        std::fs::write(&ro_file, b"readonly git pack").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        let junc = victim_dir.join("link_to_protected");
+        let _ = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &protected_dir.to_string_lossy(),
+            ])
+            .output();
+
+        let perm_res =
+            trash_or_delete_with_progress(std::slice::from_ref(&victim_dir), true, None);
+        assert_eq!(perm_res, Ok((1, false)));
+        assert!(!victim_dir.exists(), "Victim directory with read-only file must be deleted");
+        assert!(
+            sentinel.exists(),
+            "Sentinel inside NTFS junction target MUST survive permanent delete!"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -976,18 +1559,27 @@ pub fn zip_archive_paths(paths: &[PathBuf], dest_dir: &Path) -> Option<PathBuf> 
     if paths.is_empty() {
         return None;
     }
+    let src_parent = paths[0].parent().unwrap_or(dest_dir);
     let base_name = if paths.len() == 1 {
-        paths[0]
-            .file_stem()
+        let is_dir = std::fs::symlink_metadata(&paths[0])
+            .map(|m| (m.file_attributes() & FILE_ATTR_DIRECTORY) != 0)
+            .unwrap_or(false);
+        let raw = paths[0]
+            .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("archive")
-            .to_string()
+            .unwrap_or("archive");
+        let (stem, _) = split_file_stem_and_ext(raw, is_dir);
+        if stem.is_empty() {
+            "archive".to_string()
+        } else {
+            stem.to_string()
+        }
     } else {
         "archive".to_string()
     };
     let mut out = dest_dir.join(format!("{}.zip", base_name));
     let mut n = 2usize;
-    while out.exists() {
+    while std::fs::symlink_metadata(&out).is_ok() {
         out = dest_dir.join(format!("{}_{}.zip", base_name, n));
         n += 1;
     }
@@ -998,28 +1590,49 @@ pub fn zip_archive_paths(paths: &[PathBuf], dest_dir: &Path) -> Option<PathBuf> 
         .arg("-c")
         .arg("-f")
         .arg(&out)
-        .current_dir(dest_dir)
+        .current_dir(src_parent)
+        .arg("--")
         .creation_flags(CREATE_NO_WINDOW);
+    let mut added = 0usize;
     for p in paths {
-        if let Some(name) = p.file_name() {
-            cmd.arg(name);
+        if p.parent() == Some(src_parent) {
+            if let Some(name) = p.file_name() {
+                cmd.arg(name);
+                added += 1;
+            }
         }
     }
-    if cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists() {
+    if added == 0 {
+        return None;
+    }
+    if cmd.status().map(|s| s.success()).unwrap_or(false)
+        && std::fs::symlink_metadata(&out).is_ok()
+    {
         Some(out)
     } else {
+        let _ = std::fs::remove_file(&out);
         None
     }
 }
 
-/// Extracts a `.zip` / `.tar` / `.7z` archive into a subfolder named after the archive using native Windows `tar.exe`.
+/// Extracts a `.zip` / `.tar` / `.7z` archive into a unique subfolder named after the archive using native Windows `tar.exe`.
 pub fn zip_extract_archive(archive: &Path, dest_dir: &Path) -> Option<PathBuf> {
-    let stem = archive
-        .file_stem()
+    let raw_name = archive
+        .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("extracted");
-    let out_dir = dest_dir.join(stem);
-    let _ = std::fs::create_dir_all(&out_dir);
+    let (stem, _) = split_file_stem_and_ext(raw_name, false);
+    let clean_stem = if stem.is_empty() { "extracted" } else { stem };
+
+    let mut out_dir = dest_dir.join(clean_stem);
+    let mut n = 2usize;
+    while std::fs::symlink_metadata(&out_dir).is_ok() {
+        out_dir = dest_dir.join(format!("{} ({})", clean_stem, n));
+        n += 1;
+    }
+    if std::fs::create_dir_all(&out_dir).is_err() {
+        return None;
+    }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ok = std::process::Command::new("tar.exe")
         .arg("-x")
@@ -1034,35 +1647,44 @@ pub fn zip_extract_archive(archive: &Path, dest_dir: &Path) -> Option<PathBuf> {
     if ok {
         Some(out_dir)
     } else {
+        let _ = std::fs::remove_dir(&out_dir);
         None
     }
 }
 
 /// Copies or moves `paths` to `dest_dir` with 1 MiB streaming progress, instant cancellation,
-/// and single top-level `is_same_or_descendant_dir` check (zero per-subfolder `canonicalize` overhead!).
-/// Returns `(completed_root_items, was_cancelled)`.
+/// zero-data-loss cross-volume Move protection, and single top-level `is_same_or_descendant_dir` check!
 pub fn copy_or_move_paths_with_progress(
     paths: &[PathBuf],
     dest_dir: &Path,
     is_move: bool,
     prog: Option<&FileOpProgress>,
-) -> (usize, bool) {
-    // 1. Pre-validate roots & compute destination paths once up-front
+) -> CopyMoveReport {
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(paths.len());
+    let mut first_error: Option<String> = None;
+
     for src in paths {
         let Some(name) = src.file_name() else {
             continue;
         };
-        let Ok(sym_meta) = std::fs::symlink_metadata(src) else {
+        let Ok(sym_meta) = std::fs::symlink_metadata(to_long_win_path(src)) else {
+            if first_error.is_none() {
+                first_error = Some("исходный файл или папка не найдены".to_string());
+            }
             continue;
         };
         let is_dir = (sym_meta.file_attributes() & FILE_ATTR_DIRECTORY) != 0;
         let is_reparse = (sym_meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0;
         if is_dir && is_reparse {
-            // Never copy/move root directory junctions as deep trees
+            if first_error.is_none() {
+                first_error = Some("символьная ссылка/junction папки пропущена".to_string());
+            }
             continue;
         }
         if is_dir && is_same_or_descendant_dir(src, dest_dir) {
+            if first_error.is_none() {
+                first_error = Some("нельзя скопировать папку внутрь самой себя".to_string());
+            }
             continue;
         }
         let mut dst = dest_dir.join(name);
@@ -1070,35 +1692,49 @@ pub fn copy_or_move_paths_with_progress(
             if is_move {
                 continue;
             }
-            dst = unique_dest_path(dest_dir, src);
-        } else if dst.exists() {
-            dst = unique_dest_path(dest_dir, src);
+            dst = unique_dest_path_for(dest_dir, src, is_dir);
+        } else if std::fs::symlink_metadata(to_long_win_path(&dst)).is_ok() {
+            dst = unique_dest_path_for(dest_dir, src, is_dir);
         }
         plan.push((src.clone(), dst, is_dir));
     }
 
     if plan.is_empty() {
-        return (0, false);
+        return CopyMoveReport {
+            completed: 0,
+            partial_errors: 0,
+            cancelled: false,
+            first_error,
+        };
     }
 
     // 2. Fast same-volume `rename` pass for moves (`Ctrl+X` / `F6` on the same SSD takes <0.5ms!)
-    let mut count = 0usize;
+    let mut completed = 0usize;
+    let mut partial_errors = 0usize;
     let mut need_stream: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for (src, dst, is_dir) in plan {
-        if let Some(p) = prog {
-            if p.is_cancelled() {
-                return (count, true);
-            }
+        if prog.is_some_and(|p| p.is_cancelled()) {
+            return CopyMoveReport {
+                completed,
+                partial_errors,
+                cancelled: true,
+                first_error,
+            };
         }
-        if is_move && std::fs::rename(&src, &dst).is_ok() {
-            count += 1;
+        if is_move && std::fs::rename(to_long_win_path(&src), to_long_win_path(&dst)).is_ok() {
+            completed += 1;
         } else {
             need_stream.push((src, dst, is_dir));
         }
     }
 
     if need_stream.is_empty() {
-        return (count, false);
+        return CopyMoveReport {
+            completed,
+            partial_errors,
+            cancelled: false,
+            first_error,
+        };
     }
 
     // 3. Pre-scan byte & file totals for cross-volume moves (`Flash <-> SSD`) and copies
@@ -1107,7 +1743,12 @@ pub fn copy_or_move_paths_with_progress(
         let mut total_files = 0u32;
         for (src, _, _) in &need_stream {
             if p.is_cancelled() {
-                return (count, true);
+                return CopyMoveReport {
+                    completed,
+                    partial_errors,
+                    cancelled: true,
+                    first_error,
+                };
             }
             prescan_tree_totals(src, 0, p, &mut total_bytes, &mut total_files);
         }
@@ -1116,38 +1757,73 @@ pub fn copy_or_move_paths_with_progress(
         p.indeterminate.store(false, Ordering::Relaxed);
     }
 
-    // 4. Stream in 1 MiB chunks with instant cancellation support
+    // 4. Stream in 1 MiB chunks with zero-data-loss cross-volume Move protection!
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
-    for (src, dst, is_dir) in need_stream {
-        if let Some(p) = prog {
-            if p.is_cancelled() {
-                return (count, true);
-            }
+    for (src, dst, _is_dir) in need_stream {
+        if prog.is_some_and(|p| p.is_cancelled()) {
+            return CopyMoveReport {
+                completed,
+                partial_errors,
+                cancelled: true,
+                first_error,
+            };
         }
-        match copy_tree_streaming(&src, &dst, 0, prog, &mut chunk_buf) {
+        let mut tree_errs = 0usize;
+        match copy_tree_streaming(
+            &src,
+            &dst,
+            0,
+            prog,
+            &mut chunk_buf,
+            &mut tree_errs,
+            &mut first_error,
+        ) {
             Ok(()) => {
                 if is_move {
-                    if is_dir {
-                        let _ = std::fs::remove_dir_all(&src);
+                    if tree_errs == 0 {
+                        // Safe to remove source ONLY when 100% of child files copied with zero errors!
+                        if let Err(e) = remove_tree_permanent_safe(&src, 0, None) {
+                            partial_errors += 1;
+                            if first_error.is_none() {
+                                first_error = Some(explain_io_error_ru(&e));
+                            }
+                        }
                     } else {
-                        let _ = std::fs::remove_file(&src);
+                        // Preserve source folder so zero user files are ever lost!
+                        partial_errors += tree_errs;
                     }
+                } else {
+                    partial_errors += tree_errs;
                 }
-                count += 1;
+                completed += 1;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                return (count, true);
+                return CopyMoveReport {
+                    completed,
+                    partial_errors,
+                    cancelled: true,
+                    first_error,
+                };
             }
-            Err(_) => {}
+            Err(e) => {
+                partial_errors += 1;
+                if first_error.is_none() {
+                    first_error = Some(explain_io_error_ru(&e));
+                }
+            }
         }
     }
 
-    let cancelled = prog.is_some_and(|p| p.is_cancelled());
-    (count, cancelled)
+    CopyMoveReport {
+        completed,
+        partial_errors,
+        cancelled: prog.is_some_and(|p| p.is_cancelled()),
+        first_error,
+    }
 }
 
 /// Synchronous convenience wrapper used by unit tests.
 #[cfg(test)]
 pub fn copy_or_move_paths(paths: &[PathBuf], dest_dir: &Path, is_move: bool) -> usize {
-    copy_or_move_paths_with_progress(paths, dest_dir, is_move, None).0
+    copy_or_move_paths_with_progress(paths, dest_dir, is_move, None).completed
 }
