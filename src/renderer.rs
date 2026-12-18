@@ -93,6 +93,15 @@ pub struct PromptView<'a> {
     pub input: &'a str,
 }
 
+pub struct FileOpBannerView<'a> {
+    pub headline: &'a str,
+    pub detail: &'a str,
+    pub ratio: f32,
+    pub indeterminate: bool,
+    pub anim_tick: u32,
+    pub cancellable: bool,
+}
+
 #[derive(Clone)]
 pub enum ClickAction {
     SelectTab(usize),
@@ -147,6 +156,7 @@ pub enum ClickAction {
     CheckOrApplyUpdate,
     RelaunchAsAdmin,
     RollbackShell,
+    CancelFileOp,
 }
 
 #[derive(Clone)]
@@ -204,6 +214,7 @@ pub struct RenderFrame<'a> {
     pub inspector: Option<InspectorData<'a>>,
     pub context_menu: Option<ContextMenuView<'a>>,
     pub prompt: Option<PromptView<'a>>,
+    pub file_op_banner: Option<FileOpBannerView<'a>>,
     pub toast: Option<&'a str>,
     pub search_query: &'a str,
     pub search_focused: bool,
@@ -1765,14 +1776,116 @@ impl Renderer {
             hits.push(HitRegion { left: act_r_r.left, top: act_r_r.top, right: act_r_r.right, bottom: act_r_r.bottom, is_titlebar_control: false, action: ClickAction::ContextItem(ContextAction::CopyPath) });
         }
 
+        // Live Non-Blocking File Transfer / Operation Card (Windows 11 Fluent Floating Progress Pill)
+        let mut toast_bottom_y = body_bot - 12.0;
+        if let Some(ref fob) = frame.file_op_banner {
+            let cw = 396.0_f32.min((w - 36.0).max(240.0));
+            let ch = 76.0;
+            let cr = D2D_RECT_F {
+                left: (content_right - cw - 16.0).max(16.0),
+                top: body_bot - ch - 12.0,
+                right: (content_right - 16.0).max(256.0),
+                bottom: body_bot - 12.0,
+            };
+            toast_bottom_y = cr.top - 8.0;
+
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_card);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, &b_border_strong, 1.1, None);
+            }
+
+            let cancel_w = if fob.cancellable { 74.0 } else { 0.0 };
+            let text_right = if fob.cancellable {
+                cr.right - cancel_w - 18.0
+            } else {
+                cr.right - 14.0
+            };
+
+            self.draw_str(
+                &target,
+                fob.headline,
+                &f_bold,
+                D2D_RECT_F { left: cr.left + 14.0, top: cr.top + 8.0, right: text_right, bottom: cr.top + 28.0 },
+                &b_text,
+            );
+            self.draw_str(
+                &target,
+                fob.detail,
+                &f_small,
+                D2D_RECT_F { left: cr.left + 14.0, top: cr.top + 28.0, right: text_right, bottom: cr.top + 48.0 },
+                &b_muted,
+            );
+
+            if fob.cancellable {
+                let btn_r = D2D_RECT_F {
+                    left: cr.right - cancel_w - 12.0,
+                    top: cr.top + 12.0,
+                    right: cr.right - 12.0,
+                    bottom: cr.top + 38.0,
+                };
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_r, radiusX: 6.0, radiusY: 6.0 }, &b_pill);
+                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_r, radiusX: 6.0, radiusY: 6.0 }, &b_border, 1.0, None);
+                }
+                self.draw_str(&target, "Отмена", &f_csmall, btn_r, &b_danger);
+                hits.push(HitRegion {
+                    left: btn_r.left,
+                    top: btn_r.top,
+                    right: btn_r.right,
+                    bottom: btn_r.bottom,
+                    is_titlebar_control: false,
+                    action: ClickAction::CancelFileOp,
+                });
+            }
+
+            // Progress track & fill
+            let bar_track = D2D_RECT_F {
+                left: cr.left + 14.0,
+                top: cr.bottom - 16.0,
+                right: cr.right - 14.0,
+                bottom: cr.bottom - 10.0,
+            };
+            let track_w = (bar_track.right - bar_track.left).max(16.0);
+            unsafe {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_track, radiusX: 3.0, radiusY: 3.0 }, &b_pill);
+                if fob.indeterminate {
+                    let phase = ((fob.anim_tick % 20) as f32) / 20.0;
+                    let seg_w = (track_w * 0.34).max(32.0);
+                    let travel = track_w + seg_w;
+                    let fx0 = (bar_track.left - seg_w + travel * phase).clamp(bar_track.left, bar_track.right);
+                    let fx1 = (bar_track.left + travel * phase).clamp(bar_track.left, bar_track.right);
+                    if fx1 > fx0 + 1.0 {
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: fx0, top: bar_track.top, right: fx1, bottom: bar_track.bottom },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            },
+                            &b_accent,
+                        );
+                    }
+                } else {
+                    let fill_w = (track_w * fob.ratio.clamp(0.02, 1.0)).min(track_w);
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: bar_track.left, top: bar_track.top, right: bar_track.left + fill_w, bottom: bar_track.bottom },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &b_accent,
+                    );
+                }
+            }
+        }
+
         // Toast Banner
         if let Some(toast_msg) = frame.toast {
             let tw = (toast_msg.chars().count() as f32 * 7.2 + 36.0).clamp(180.0, (w - 40.0).max(200.0));
             let tr = D2D_RECT_F {
                 left: (content_right - tw - 16.0).max(16.0),
-                top: body_bot - 44.0,
+                top: toast_bottom_y - 32.0,
                 right: (content_right - 16.0).max(200.0),
-                bottom: body_bot - 12.0,
+                bottom: toast_bottom_y,
             };
             unsafe {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 8.0, radiusY: 8.0 }, &b_card);

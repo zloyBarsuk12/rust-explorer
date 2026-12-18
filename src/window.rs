@@ -106,7 +106,24 @@ struct AsyncDirLoaded {
     pane_idx: usize,
     req_id: u64,
     listing: DirListing,
+    is_reload: bool,
     woke_sleeping_drive: bool,
+}
+
+struct ActiveFileOp {
+    id: u64,
+    progress: Arc<FileOpProgress>,
+    cancellable: bool,
+}
+
+struct AsyncFileOpOutcome {
+    op_id: u64,
+    toast_msg: Option<String>,
+    clipboard_text: Option<String>,
+    clear_clipboard_hdrop: bool,
+    reload_active: bool,
+    reload_other_pane: Option<(usize, usize, PathBuf)>,
+    refresh_drives: bool,
 }
 
 enum DirLoadHandoff {
@@ -327,6 +344,9 @@ struct AppState {
     dragging_dual_split: bool,
     loading_anim_tick: u32,
     preview_req_id: u64,
+    active_file_op: Option<ActiveFileOp>,
+    file_op_seq: u64,
+    file_op_anim_tick: u32,
     width: u32,
     height: u32,
     dpi: f32,
@@ -338,6 +358,7 @@ const TIMER_DIR_RELOAD: usize = 79;
 const TIMER_HOTKEY_WATCHDOG: usize = 80;
 const TIMER_DESKTOP_ICONS_RESTORE: usize = 81;
 const TIMER_LOADING_ANIM: usize = 82;
+const TIMER_FILE_OP_UI: usize = 83;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
@@ -491,6 +512,7 @@ const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
 pub const WM_APP_SCROLL_SHOT_DONE: u32 = WM_APP + 18;
 const WM_APP_DIR_LOADED: u32 = WM_APP + 25;
 const WM_APP_PREVIEW_READY: u32 = WM_APP + 26;
+const WM_APP_FILE_OP_DONE: u32 = WM_APP + 27;
 
 impl AppState {
     fn scale(&self) -> f32 {
@@ -940,7 +962,13 @@ impl AppState {
         }
     }
 
-    fn finish_pane_load(&mut self, tab_idx: usize, p_idx: usize, listing: DirListing) {
+    fn finish_pane_load(
+        &mut self,
+        tab_idx: usize,
+        p_idx: usize,
+        listing: DirListing,
+        is_reload: bool,
+    ) {
         if tab_idx >= self.tabs.len() {
             return;
         }
@@ -972,16 +1000,15 @@ impl AppState {
             self.clamp_scroll_for_pane(p_idx);
         }
         if is_active {
-            self.refresh_inspector();
-            self.start_dir_watcher(loaded_path);
+            if !is_reload || self.active_file_op.is_none() {
+                self.refresh_inspector();
+            }
+            if !is_reload {
+                self.start_dir_watcher(loaded_path);
+            }
         }
     }
 
-    /// Hybrid instant + non-blocking directory loader:
-    /// - On NVMe/SATA SSDs (`C:`) and awake drives, `FindFirstFileExW` finishes in ~0.2–2 ms within the
-    ///   30 ms fast-path window, populating the pane immediately on frame 1 with ZERO loading flash!
-    /// - On sleeping mechanical HDDs (4–8 s spin-up) or slow network shares (>30 ms), it seamlessly hands
-    ///   off to `WM_APP_DIR_LOADED`, keeping the Explorer UI and Taskbar 100% responsive at 60 FPS!
     fn request_pane_load(
         &mut self,
         tab_idx: usize,
@@ -989,6 +1016,23 @@ impl AppState {
         path: PathBuf,
         push_history: bool,
         is_reload: bool,
+    ) {
+        self.request_pane_load_ex(tab_idx, pane_idx, path, push_history, is_reload, false);
+    }
+
+    /// Hybrid instant + non-blocking directory loader:
+    /// - On NVMe/SATA SSDs (`C:`) and awake drives, `FindFirstFileExW` finishes in ~0.2–2 ms within the
+    ///   30 ms fast-path window, populating the pane immediately on frame 1 with ZERO loading flash!
+    /// - When `silent_bg == true` (directory watcher auto-refresh during active copy), runs 100% in the
+    ///   background (`0 ms` UI wait, `pane.loading` stays `false` so there is zero UI stall or flicker).
+    fn request_pane_load_ex(
+        &mut self,
+        tab_idx: usize,
+        pane_idx: usize,
+        path: PathBuf,
+        push_history: bool,
+        is_reload: bool,
+        silent_bg: bool,
     ) {
         if tab_idx >= self.tabs.len() {
             return;
@@ -1019,7 +1063,9 @@ impl AppState {
             pane.needs_initial_load = false;
             pane.saved_path = path.clone();
             pane.load_req_id = pane.load_req_id.wrapping_add(1);
-            pane.loading_ticks = 0;
+            if !silent_bg {
+                pane.loading_ticks = 0;
+            }
             if is_this_pc_path(&path) {
                 pane.loading = false;
                 pane.preserve_sel_on_load = None;
@@ -1046,7 +1092,7 @@ impl AppState {
 
         let is_unc = path.as_os_str().to_string_lossy().starts_with(r"\\");
         let known_sleeping = extract_drive_letter(&path).is_some_and(is_drive_known_sleeping);
-        let skip_sync_wait = is_unc || known_sleeping;
+        let skip_sync_wait = silent_bg || is_unc || known_sleeping;
 
         let handoff = Arc::new((
             Mutex::new(if skip_sync_wait {
@@ -1082,6 +1128,7 @@ impl AppState {
                     pane_idx: p_idx,
                     req_id,
                     listing,
+                    is_reload,
                     woke_sleeping_drive: known_sleeping,
                 }));
                 let h = HWND(hwnd_raw as *mut c_void);
@@ -1113,10 +1160,14 @@ impl AppState {
                 std::mem::replace(&mut *guard, DirLoadHandoff::SyncTimedOut)
             {
                 drop(guard);
-                self.finish_pane_load(tab_idx, p_idx, listing);
+                self.finish_pane_load(tab_idx, p_idx, listing, is_reload);
                 return;
             }
             *guard = DirLoadHandoff::SyncTimedOut;
+        }
+
+        if silent_bg {
+            return;
         }
 
         // Took >30ms (or known sleeping HDD / UNC share): enter smooth non-blocking async state!
@@ -1150,7 +1201,63 @@ impl AppState {
         let tab_idx = self.active_tab;
         let p_idx = self.active_pane_idx();
         let path = self.pane().saved_path.clone();
-        self.request_pane_load(tab_idx, p_idx, path, false, true);
+        self.request_pane_load_ex(tab_idx, p_idx, path, false, true, false);
+    }
+
+    fn reload_current_silent(&mut self) {
+        let tab_idx = self.active_tab;
+        let p_idx = self.active_pane_idx();
+        let path = self.pane().saved_path.clone();
+        self.request_pane_load_ex(tab_idx, p_idx, path, false, true, true);
+    }
+
+    fn launch_bg_file_op<F>(
+        &mut self,
+        hwnd: HWND,
+        title: &'static str,
+        indeterminate: bool,
+        cancellable: bool,
+        worker: F,
+    ) where
+        F: FnOnce(u64, Arc<FileOpProgress>) -> AsyncFileOpOutcome + Send + 'static,
+    {
+        if self.active_file_op.is_some() {
+            self.show_toast(
+                hwnd,
+                "Дождитесь завершения текущей операции (или нажмите «Отмена»)",
+            );
+            return;
+        }
+        self.file_op_seq = self.file_op_seq.wrapping_add(1);
+        let op_id = self.file_op_seq;
+        let progress = Arc::new(FileOpProgress::new(title, indeterminate));
+        let prog_bg = Arc::clone(&progress);
+        self.active_file_op = Some(ActiveFileOp {
+            id: op_id,
+            progress,
+            cancellable,
+        });
+        self.file_op_anim_tick = 0;
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_FILE_OP_UI, 120, None);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = worker(op_id, prog_bg);
+            if hwnd_raw != 0 {
+                let boxed = Box::into_raw(Box::new(outcome));
+                let h = HWND(hwnd_raw as *mut c_void);
+                unsafe {
+                    if !IsWindow(h).as_bool()
+                        || PostMessageW(h, WM_APP_FILE_OP_DONE, WPARAM(0), LPARAM(boxed as isize))
+                            .is_err()
+                    {
+                        let _ = Box::from_raw(boxed);
+                    }
+                }
+            }
+        });
     }
 
     fn sync_active_drive_prefs(&mut self) {
@@ -1384,19 +1491,64 @@ impl AppState {
             ContextAction::Paste => {
                 if is_this_pc_path(&cur_dir) {
                     self.show_toast(hwnd, "Сначала откройте диск или папку для вставки");
-                } else if let Ok(n) = clipboard_paste_files(hwnd, &cur_dir) {
-                    if n > 0 {
-                        self.reload_current();
-                        self.show_toast(hwnd, format!("Вставлено объектов: {}", n));
+                } else {
+                    let (clip_paths, is_move) = clipboard_read_drop_files(hwnd);
+                    if clip_paths.is_empty() {
+                        self.show_toast(hwnd, "В буфере обмена нет файлов");
+                    } else {
+                        let dst_dir = cur_dir.clone();
+                        let op_title = if is_move { "Перемещение" } else { "Копирование" };
+                        self.launch_bg_file_op(hwnd, op_title, false, true, move |op_id, prog| {
+                            let (done, cancelled) = copy_or_move_paths_with_progress(
+                                &clip_paths,
+                                &dst_dir,
+                                is_move,
+                                Some(&prog),
+                            );
+                            let toast_msg = if cancelled {
+                                Some(format!("Операция отменена (выполнено: {})", done))
+                            } else if done > 0 {
+                                Some(if is_move {
+                                    format!("Перемещено объектов: {}", done)
+                                } else {
+                                    format!("Вставлено объектов: {}", done)
+                                })
+                            } else {
+                                Some("Не удалось скопировать выбранные объекты".to_string())
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg,
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: is_move && done > 0 && !cancelled,
+                                reload_active: done > 0,
+                                reload_other_pane: None,
+                                refresh_drives: done > 0,
+                            }
+                        });
                     }
                 }
             }
             ContextAction::Duplicate => {
                 if let Some((p, _)) = cm_target {
-                    if duplicate_entry(&p).is_ok() {
-                        self.reload_current();
-                        self.show_toast(hwnd, "Создана копия");
-                    }
+                    self.launch_bg_file_op(hwnd, "Дублирование", false, true, move |op_id, prog| {
+                        let res = duplicate_entry_with_progress(&p, Some(&prog));
+                        let cancelled = prog.is_cancelled();
+                        let (ok, msg) = match res {
+                            Ok(_) => (true, "Создана копия".to_string()),
+                            Err(_) if cancelled => (false, "Дублирование отменено".to_string()),
+                            Err(_) => (false, "Не удалось создать копию".to_string()),
+                        };
+                        AsyncFileOpOutcome {
+                            op_id,
+                            toast_msg: Some(msg),
+                            clipboard_text: None,
+                            clear_clipboard_hdrop: false,
+                            reload_active: ok,
+                            reload_other_pane: None,
+                            refresh_drives: ok,
+                        }
+                    });
                 }
             }
             ContextAction::CopyPath => {
@@ -1416,14 +1568,40 @@ impl AppState {
             }
             ContextAction::ComputeSha256 => {
                 if let Some((p, false)) = cm_target {
-                    match compute_sha256_hex(&p) {
-                        Ok(hex) => {
-                            let _ = clipboard_set_text(hwnd, &hex);
-                            let short = &hex[..16];
-                            self.show_toast(hwnd, format!("SHA-256: {}… (скопирован)", short));
+                    self.launch_bg_file_op(hwnd, "Расчёт SHA-256", false, true, move |op_id, prog| {
+                        match compute_sha256_hex_with_progress(&p, Some(&prog)) {
+                            Ok(hex) => {
+                                let short = hex[..16.min(hex.len())].to_string();
+                                AsyncFileOpOutcome {
+                                    op_id,
+                                    toast_msg: Some(format!("SHA-256: {}… (скопирован)", short)),
+                                    clipboard_text: Some(hex),
+                                    clear_clipboard_hdrop: false,
+                                    reload_active: false,
+                                    reload_other_pane: None,
+                                    refresh_drives: false,
+                                }
+                            }
+                            Err(_) if prog.is_cancelled() => AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some("Расчёт SHA-256 отменён".to_string()),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: false,
+                                reload_other_pane: None,
+                                refresh_drives: false,
+                            },
+                            Err(_) => AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some("Не удалось прочитать файл".to_string()),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: false,
+                                reload_other_pane: None,
+                                refresh_drives: false,
+                            },
                         }
-                        Err(_) => self.show_toast(hwnd, "Не удалось прочитать файл"),
-                    }
+                    });
                 }
             }
             ContextAction::ZipArchive => {
@@ -1435,23 +1613,67 @@ impl AppState {
                 } else {
                     Vec::new()
                 };
-                if let Some(zip_path) = zip_archive_paths(&list, &cur_dir) {
-                    self.reload_current();
-                    let name = zip_path.file_name().unwrap_or_default().to_string_lossy();
-                    self.show_toast(hwnd, format!("Создан архив: {}", name));
-                } else {
-                    self.show_toast(hwnd, "Не удалось создать ZIP-архив");
+                if !list.is_empty() && !is_this_pc_path(&cur_dir) {
+                    let dst_dir = cur_dir.clone();
+                    self.launch_bg_file_op(hwnd, "Сжатие в ZIP", true, false, move |op_id, prog| {
+                        if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                            prog.set_current(first);
+                        }
+                        if let Some(zip_path) = zip_archive_paths(&list, &dst_dir) {
+                            let name = zip_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some(format!("Создан архив: {}", name)),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: true,
+                                reload_other_pane: None,
+                                refresh_drives: true,
+                            }
+                        } else {
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some("Не удалось создать ZIP-архив".to_string()),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: false,
+                                reload_other_pane: None,
+                                refresh_drives: false,
+                            }
+                        }
+                    });
                 }
             }
             ContextAction::ZipExtract => {
                 if let Some((p, false)) = cm_target {
-                    if let Some(out) = zip_extract_archive(&p, &cur_dir) {
-                        self.reload_current();
-                        let name = out.file_name().unwrap_or_default().to_string_lossy();
-                        self.show_toast(hwnd, format!("Распаковано в папку: {}", name));
-                    } else {
-                        self.show_toast(hwnd, "Ошибка распаковки архива");
-                    }
+                    let dst_dir = cur_dir.clone();
+                    self.launch_bg_file_op(hwnd, "Распаковка архива", true, false, move |op_id, prog| {
+                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                            prog.set_current(fname);
+                        }
+                        if let Some(out) = zip_extract_archive(&p, &dst_dir) {
+                            let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some(format!("Распаковано в папку: {}", name)),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: true,
+                                reload_other_pane: None,
+                                refresh_drives: true,
+                            }
+                        } else {
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: Some("Ошибка распаковки архива".to_string()),
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: false,
+                                reload_other_pane: None,
+                                refresh_drives: false,
+                            }
+                        }
+                    });
                 }
             }
             ContextAction::Rename => {
@@ -1504,19 +1726,30 @@ impl AppState {
                 } else {
                     Vec::new()
                 };
-                let mut ok_n = 0usize;
-                for p in &list {
-                    if trash_or_delete(hwnd, p, false) {
-                        ok_n += 1;
-                    }
-                }
-                if ok_n > 0 {
-                    self.reload_current();
-                    if ok_n > 1 {
-                        self.show_toast(hwnd, format!("В Корзину перемещено: {}", ok_n));
-                    } else {
-                        self.show_toast(hwnd, "Перемещено в Корзину");
-                    }
+                if !list.is_empty() && !is_this_pc_path(&cur_dir) {
+                    self.launch_bg_file_op(hwnd, "Удаление в Корзину", true, false, move |op_id, prog| {
+                        prog.files_total.store(list.len() as u32, Ordering::Relaxed);
+                        if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                            prog.set_current(first);
+                        }
+                        let ok_n = trash_or_delete_batch(&list, false);
+                        let msg = if ok_n > 1 {
+                            Some(format!("В Корзину перемещено: {}", ok_n))
+                        } else if ok_n == 1 {
+                            Some("Перемещено в Корзину".to_string())
+                        } else {
+                            Some("Не удалось удалить объект".to_string())
+                        };
+                        AsyncFileOpOutcome {
+                            op_id,
+                            toast_msg: msg,
+                            clipboard_text: None,
+                            clear_clipboard_hdrop: false,
+                            reload_active: ok_n > 0,
+                            reload_other_pane: None,
+                            refresh_drives: ok_n > 0,
+                        }
+                    });
                 }
             }
             ContextAction::DeletePermanent => {
@@ -1528,19 +1761,30 @@ impl AppState {
                 } else {
                     Vec::new()
                 };
-                let mut ok_n = 0usize;
-                for p in &list {
-                    if trash_or_delete(hwnd, p, true) {
-                        ok_n += 1;
-                    }
-                }
-                if ok_n > 0 {
-                    self.reload_current();
-                    if ok_n > 1 {
-                        self.show_toast(hwnd, format!("Удалено безвозвратно: {}", ok_n));
-                    } else {
-                        self.show_toast(hwnd, "Удалено безвозвратно");
-                    }
+                if !list.is_empty() && !is_this_pc_path(&cur_dir) {
+                    self.launch_bg_file_op(hwnd, "Удаление навсегда", true, false, move |op_id, prog| {
+                        prog.files_total.store(list.len() as u32, Ordering::Relaxed);
+                        if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+                            prog.set_current(first);
+                        }
+                        let ok_n = trash_or_delete_batch(&list, true);
+                        let msg = if ok_n > 1 {
+                            Some(format!("Удалено безвозвратно: {}", ok_n))
+                        } else if ok_n == 1 {
+                            Some("Удалено безвозвратно".to_string())
+                        } else {
+                            Some("Не удалось удалить объект".to_string())
+                        };
+                        AsyncFileOpOutcome {
+                            op_id,
+                            toast_msg: msg,
+                            clipboard_text: None,
+                            clear_clipboard_hdrop: false,
+                            reload_active: ok_n > 0,
+                            reload_other_pane: None,
+                            refresh_drives: ok_n > 0,
+                        }
+                    });
                 }
             }
             ContextAction::RevealWinExplorer => {
@@ -1757,6 +2001,9 @@ pub fn run(
         dragging_dual_split: false,
         loading_anim_tick: 0,
         preview_req_id: 0,
+        active_file_op: None,
+        file_op_seq: 0,
+        file_op_anim_tick: 0,
         width: 1180,
         height: 720,
         dpi: 96.0,
@@ -2406,8 +2653,15 @@ unsafe extern "system" fn wnd_proc(
                 state.start_update_check(hwnd, true);
             } else if wparam.0 == TIMER_DIR_RELOAD {
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
-                state.reload_current();
+                state.reload_current_silent();
                 let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == TIMER_FILE_OP_UI {
+                if state.active_file_op.is_some() {
+                    state.file_op_anim_tick = state.file_op_anim_tick.wrapping_add(1);
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
+                }
             } else if wparam.0 == TIMER_LOADING_ANIM {
                 if state.any_pane_loading() {
                     state.loading_anim_tick = state.loading_anim_tick.wrapping_add(1);
@@ -2501,7 +2755,16 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_DIR_CHANGED => {
-            let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, 250, None);
+            // Throttle live folder reloads to 1.1s while a heavy copy/zip is streaming so we never thrash USB/SSD!
+            let delay = if state.active_file_op.is_some() { 1100 } else { 250 };
+            let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, delay, None);
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE => {
+            // Auto-refresh drive list asynchronously when a USB flash drive / external SSD is plugged or unplugged
+            if wparam.0 == 0x8000 || wparam.0 == 0x8004 {
+                spawn_async_drives_refresh(hwnd);
+            }
             LRESULT(0)
         }
         WM_APP_THUMB_READY => {
@@ -2514,7 +2777,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(tab_pos) = state.tabs.iter().position(|t| t.id == payload.tab_id) {
                     let p_idx = payload.pane_idx.min(1);
                     if state.tabs[tab_pos].panes[p_idx].load_req_id == payload.req_id {
-                        state.finish_pane_load(tab_pos, p_idx, payload.listing);
+                        state.finish_pane_load(tab_pos, p_idx, payload.listing, payload.is_reload);
                     }
                 }
                 if payload.woke_sleeping_drive {
@@ -2522,6 +2785,35 @@ unsafe extern "system" fn wnd_proc(
                 }
                 if !state.any_pane_loading() {
                     let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FILE_OP_DONE => {
+            if lparam.0 != 0 {
+                let outcome = *Box::from_raw(lparam.0 as *mut AsyncFileOpOutcome);
+                if state.active_file_op.as_ref().is_some_and(|op| op.id == outcome.op_id) {
+                    state.active_file_op = None;
+                    let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
+                }
+                if outcome.clear_clipboard_hdrop {
+                    clipboard_clear_if_hdrop(hwnd);
+                }
+                if let Some(ref txt) = outcome.clipboard_text {
+                    let _ = clipboard_set_text(hwnd, txt);
+                }
+                if outcome.reload_active {
+                    state.reload_current_silent();
+                }
+                if let Some((ti, pi, p)) = outcome.reload_other_pane {
+                    state.request_pane_load_ex(ti, pi, p, false, true, true);
+                }
+                if outcome.refresh_drives {
+                    spawn_async_drives_refresh(hwnd);
+                }
+                if let Some(msg) = outcome.toast_msg {
+                    state.show_toast(hwnd, msg);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -2837,6 +3129,19 @@ unsafe extern "system" fn wnd_proc(
                 input: &pr.input,
             });
 
+            let fob_snap = state.active_file_op.as_ref().map(|op| {
+                let (h, d, r, ind) = op.progress.snapshot_display();
+                (h, d, r, ind, op.cancellable)
+            });
+            let fob_view = fob_snap.as_ref().map(|(h, d, r, ind, canc)| FileOpBannerView {
+                headline: h,
+                detail: d,
+                ratio: *r,
+                indeterminate: *ind,
+                anim_tick: state.file_op_anim_tick,
+                cancellable: *canc,
+            });
+
             let cur_pane = &active_tab.panes[if dual { active_tab.active_pane } else { 0 }];
             let frame = RenderFrame {
                 settings: &state.settings,
@@ -2848,6 +3153,7 @@ unsafe extern "system" fn wnd_proc(
                 inspector: insp_data,
                 context_menu: cm_view,
                 prompt: pr_view,
+                file_op_banner: fob_view,
                 toast: state.toast.as_deref(),
                 search_query: &state.search_query,
                 search_focused: state.search_focused,
@@ -3431,6 +3737,12 @@ unsafe extern "system" fn wnd_proc(
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         return LRESULT(0);
                     }
+                    ClickAction::CancelFileOp => {
+                        if let Some(ref op) = state.active_file_op {
+                            op.progress.cancel.store(true, Ordering::Relaxed);
+                            op.progress.set_current("отмена…");
+                        }
+                    }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -3664,13 +3976,43 @@ unsafe extern "system" fn wnd_proc(
                     let src_paths = state.selected_paths();
                     let other_idx = 1 - state.tab().active_pane;
                     let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                    if !is_this_pc_path(&dst_dir) {
-                        let n = copy_or_move_paths(&src_paths, &dst_dir, false);
-                        if n > 0 {
-                            let tab_idx = state.active_tab;
-                            state.request_pane_load(tab_idx, other_idx, dst_dir, false, true);
-                            state.show_toast(hwnd, format!("F5: скопировано в соседнюю панель ({})", n));
-                        }
+                    if !src_paths.is_empty() && !is_this_pc_path(&dst_dir) {
+                        let tab_idx = state.active_tab;
+                        let dst_reload = dst_dir.clone();
+                        state.launch_bg_file_op(
+                            hwnd,
+                            "F5 Копирование",
+                            false,
+                            true,
+                            move |op_id, prog| {
+                                let (n, cancelled) = copy_or_move_paths_with_progress(
+                                    &src_paths,
+                                    &dst_dir,
+                                    false,
+                                    Some(&prog),
+                                );
+                                let msg = if cancelled {
+                                    Some(format!("F5: копирование отменено (выполнено: {})", n))
+                                } else if n > 0 {
+                                    Some(format!("F5: скопировано в соседнюю панель ({})", n))
+                                } else {
+                                    Some("F5: не удалось скопировать объекты".to_string())
+                                };
+                                AsyncFileOpOutcome {
+                                    op_id,
+                                    toast_msg: msg,
+                                    clipboard_text: None,
+                                    clear_clipboard_hdrop: false,
+                                    reload_active: false,
+                                    reload_other_pane: if n > 0 {
+                                        Some((tab_idx, other_idx, dst_reload))
+                                    } else {
+                                        None
+                                    },
+                                    refresh_drives: n > 0,
+                                }
+                            },
+                        );
                     }
                 } else {
                     state.execute_context_action(hwnd, ContextAction::Refresh);
@@ -3682,14 +4024,43 @@ unsafe extern "system" fn wnd_proc(
                 let src_paths = state.selected_paths();
                 let other_idx = 1 - state.tab().active_pane;
                 let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                if !is_this_pc_path(&dst_dir) {
-                    let n = copy_or_move_paths(&src_paths, &dst_dir, true);
-                    if n > 0 {
-                        let tab_idx = state.active_tab;
-                        state.reload_current();
-                        state.request_pane_load(tab_idx, other_idx, dst_dir, false, true);
-                        state.show_toast(hwnd, format!("F6: перемещено в соседнюю панель ({})", n));
-                    }
+                if !src_paths.is_empty() && !is_this_pc_path(&dst_dir) {
+                    let tab_idx = state.active_tab;
+                    let dst_reload = dst_dir.clone();
+                    state.launch_bg_file_op(
+                        hwnd,
+                        "F6 Перемещение",
+                        false,
+                        true,
+                        move |op_id, prog| {
+                            let (n, cancelled) = copy_or_move_paths_with_progress(
+                                &src_paths,
+                                &dst_dir,
+                                true,
+                                Some(&prog),
+                            );
+                            let msg = if cancelled {
+                                Some(format!("F6: перемещение отменено (выполнено: {})", n))
+                            } else if n > 0 {
+                                Some(format!("F6: перемещено в соседнюю панель ({})", n))
+                            } else {
+                                Some("F6: не удалось переместить объекты".to_string())
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: msg,
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: false,
+                                reload_active: n > 0,
+                                reload_other_pane: if n > 0 {
+                                    Some((tab_idx, other_idx, dst_reload))
+                                } else {
+                                    None
+                                },
+                                refresh_drives: n > 0,
+                            }
+                        },
+                    );
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -3842,6 +4213,10 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
             let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
             let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+            let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
+            if let Some(ref op) = state.active_file_op {
+                op.progress.cancel.store(true, Ordering::Relaxed);
+            }
             state.watch_gen.fetch_add(1, Ordering::SeqCst);
             set_hotkey_recording(false);
             uninstall_punto_hook();
