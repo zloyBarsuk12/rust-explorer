@@ -54,7 +54,7 @@ use crate::tray_popup::{
     update_tray_popup_settings,
 };
 use crate::window::{
-    cycle_theme_from_taskbar, navigate_from_taskbar, save_pinned_order_from_taskbar,
+    cycle_theme_from_taskbar, navigate_from_taskbar, save_taskbar_layout_from_taskbar,
     toggle_settings_from_taskbar, trigger_rollback_from_taskbar,
 };
 use crate::wpn_badges::{map_primary_id_to_family, poll_wpn_notifications, WpnBadgeState};
@@ -63,6 +63,8 @@ use crate::wpn_badges::{map_primary_id_to_family, poll_wpn_notifications, WpnBad
 struct TaskGroup {
     primary_hwnd: HWND,
     pid: u32,
+    exe_path: Option<PathBuf>,
+    exe_path_low: String,
     exe_name_low: String,
     count: usize,
     title: String,
@@ -77,6 +79,63 @@ struct TaskGroup {
     has_window_icon_badge: bool,
     has_tray_alert: bool,
     is_self: bool,
+}
+
+const DIVIDER_SLOT_W: f32 = 16.0;
+const SLOT_GAP: f32 = 6.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveSlot {
+    SelfExplorer,
+    Divider(u32),
+    Pinned { path: String, path_low: String },
+    Running { pid: u32, exe_low: String },
+    GhostRun { exe_low: String },
+}
+
+impl LiveSlot {
+    fn is_visible(&self) -> bool {
+        !matches!(self, Self::GhostRun { .. })
+    }
+
+    fn slot_width(&self, item_w: f32) -> f32 {
+        match self {
+            Self::Divider(_) => DIVIDER_SLOT_W,
+            _ => item_w,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AnimKey {
+    SelfExplorer,
+    Divider(u32),
+    Pinned(String),
+    Pid(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DragTarget {
+    SelfExplorer { hwnd: HWND },
+    PinnedUnrunning { path: PathBuf, path_low: String },
+    PinnedRunning { path_low: String, pid: u32, hwnd: HWND },
+    Running { pid: u32, hwnd: HWND },
+    Divider { id: u32 },
+}
+
+impl DragTarget {
+    fn matches_slot(&self, slot: &LiveSlot) -> bool {
+        match (self, slot) {
+            (Self::SelfExplorer { .. }, LiveSlot::SelfExplorer) => true,
+            (
+                Self::PinnedUnrunning { path_low, .. } | Self::PinnedRunning { path_low, .. },
+                LiveSlot::Pinned { path_low: s_low, .. },
+            ) => path_low == s_low,
+            (Self::Running { pid, .. }, LiveSlot::Running { pid: s_pid, .. }) => pid == s_pid,
+            (Self::Divider { id }, LiveSlot::Divider(s_id)) => id == s_id,
+            _ => false,
+        }
+    }
 }
 
 fn is_messenger_exe_name(exe_low: &str) -> bool {
@@ -231,8 +290,21 @@ pub(crate) fn parse_unread_badge(title: &str) -> u32 {
 #[derive(Clone)]
 enum TaskAction {
     ToggleStart,
-    ActivateWindow { hwnd: HWND, pid: u32, is_self: bool },
-    LaunchPinned(PathBuf),
+    ActivateWindow {
+        hwnd: HWND,
+        pid: u32,
+        is_self: bool,
+        pinned_path_low: Option<String>,
+        live_idx: usize,
+    },
+    LaunchPinned {
+        path: PathBuf,
+        live_idx: usize,
+    },
+    Divider {
+        id: u32,
+        live_idx: usize,
+    },
     OpenSettings,
     OpenTaskMgr,
     MediaKey(u8),
@@ -283,6 +355,591 @@ pub fn set_weather_city_from_menu(tb_hwnd: HWND, city: String) {
         state.weather_str.clear();
         trigger_weather_fetch(tb_hwnd, &city);
         let _ = InvalidateRect(tb_hwnd, None, false);
+    }
+}
+
+pub(crate) fn pinned_matches_exe_low(pin_path_low: &str, exe_path_low: &str) -> bool {
+    if pin_path_low.is_empty() || exe_path_low.is_empty() {
+        return false;
+    }
+    if pin_path_low == exe_path_low {
+        return true;
+    }
+    if pin_path_low.ends_with(".lnk") {
+        let ps = std::path::Path::new(pin_path_low)
+            .file_stem()
+            .and_then(|s| s.to_str());
+        let es = std::path::Path::new(exe_path_low)
+            .file_stem()
+            .and_then(|s| s.to_str());
+        if let (Some(a), Some(b)) = (ps, es) {
+            return a.eq_ignore_ascii_case(b);
+        }
+    }
+    false
+}
+
+fn reconcile_slots_core(
+    live_slots: &mut Vec<LiveSlot>,
+    pinned_bound_pid: &mut HashMap<String, u32>,
+    groups: &[TaskGroup],
+) {
+    if !live_slots.iter().any(|s| matches!(s, LiveSlot::SelfExplorer)) {
+        live_slots.insert(0, LiveSlot::SelfExplorer);
+    }
+
+    let pinned_keys: Vec<String> = live_slots
+        .iter()
+        .filter_map(|s| match s {
+            LiveSlot::Pinned { path_low, .. } => Some(path_low.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut claimed_pids: HashSet<u32> = HashSet::with_capacity(pinned_keys.len());
+    pinned_bound_pid.retain(|path_low, &mut bpid| {
+        if !pinned_keys.contains(path_low) || claimed_pids.contains(&bpid) {
+            return false;
+        }
+        let ok = groups
+            .iter()
+            .any(|g| !g.is_self && g.pid == bpid && pinned_matches_exe_low(path_low, &g.exe_path_low));
+        if ok {
+            claimed_pids.insert(bpid);
+        }
+        ok
+    });
+
+    // Pass 1: exact path match for unbound pinned apps
+    for key in &pinned_keys {
+        if pinned_bound_pid.contains_key(key) {
+            continue;
+        }
+        if let Some(g) = groups.iter().find(|g| {
+            !g.is_self
+                && g.pid != 0
+                && !claimed_pids.contains(&g.pid)
+                && !g.exe_path_low.is_empty()
+                && g.exe_path_low == *key
+        }) {
+            pinned_bound_pid.insert(key.clone(), g.pid);
+            claimed_pids.insert(g.pid);
+        }
+    }
+
+    // Pass 2: .lnk shortcut stem fallback for any still-unbound .lnk pinned entries
+    for key in &pinned_keys {
+        if pinned_bound_pid.contains_key(key) || !key.ends_with(".lnk") {
+            continue;
+        }
+        if let Some(g) = groups.iter().find(|g| {
+            !g.is_self
+                && g.pid != 0
+                && !claimed_pids.contains(&g.pid)
+                && pinned_matches_exe_low(key, &g.exe_path_low)
+        }) {
+            pinned_bound_pid.insert(key.clone(), g.pid);
+            claimed_pids.insert(g.pid);
+        }
+    }
+
+    // Reconcile existing Running slots in-place (preserving block positions across launches/exits!)
+    let mut placed_pids: HashSet<u32> = claimed_pids.clone();
+    let mut idx = 0usize;
+    while idx < live_slots.len() {
+        let action = match &live_slots[idx] {
+            LiveSlot::Running { pid, exe_low } => {
+                let alive = groups.iter().any(|g| !g.is_self && g.pid == *pid);
+                if alive && !placed_pids.contains(pid) {
+                    placed_pids.insert(*pid);
+                    0u8 // keep
+                } else if !claimed_pids.contains(pid) && !exe_low.is_empty() {
+                    let low_copy = exe_low.clone();
+                    let has_dup = live_slots.iter().enumerate().any(|(j, s)| {
+                        j != idx
+                            && match s {
+                                LiveSlot::Pinned { path_low, .. } => *path_low == low_copy,
+                                LiveSlot::GhostRun { exe_low: gl } => *gl == low_copy,
+                                LiveSlot::Running { exe_low: rl, .. } => *rl == low_copy,
+                                _ => false,
+                            }
+                    });
+                    if has_dup { 2 } else { 1 } // 1 = convert to GhostRun, 2 = remove
+                } else {
+                    2 // remove
+                }
+            }
+            _ => 0,
+        };
+        match action {
+            1 => {
+                if let LiveSlot::Running { exe_low, .. } = &live_slots[idx] {
+                    live_slots[idx] = LiveSlot::GhostRun {
+                        exe_low: exe_low.clone(),
+                    };
+                }
+                idx += 1;
+            }
+            2 => {
+                live_slots.remove(idx);
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    // Place newly discovered unplaced running groups into their remembered GhostRun block,
+    // next to a sibling process of the same exe, or at the right end of the strip.
+    for g in groups {
+        if g.is_self || g.pid == 0 || placed_pids.contains(&g.pid) {
+            continue;
+        }
+        placed_pids.insert(g.pid);
+        let exe_low = g.exe_path_low.clone();
+
+        if !exe_low.is_empty() {
+            if let Some(ghost_i) = live_slots.iter().position(|s| {
+                matches!(s, LiveSlot::GhostRun { exe_low: gl } if *gl == exe_low)
+            }) {
+                live_slots[ghost_i] = LiveSlot::Running {
+                    pid: g.pid,
+                    exe_low,
+                };
+                continue;
+            }
+            if let Some(sib_i) = live_slots.iter().rposition(|s| match s {
+                LiveSlot::Pinned { path_low, .. } => *path_low == exe_low,
+                LiveSlot::Running { exe_low: rl, .. } => *rl == exe_low,
+                _ => false,
+            }) {
+                live_slots.insert(
+                    sib_i + 1,
+                    LiveSlot::Running {
+                        pid: g.pid,
+                        exe_low,
+                    },
+                );
+                continue;
+            }
+        }
+
+        live_slots.push(LiveSlot::Running {
+            pid: g.pid,
+            exe_low,
+        });
+    }
+}
+
+fn reconcile_live_slots_with_groups(state: &mut TaskbarState) {
+    reconcile_slots_core(
+        &mut state.live_slots,
+        &mut state.pinned_bound_pid,
+        &state.groups,
+    );
+}
+
+fn sync_live_slots_from_settings(state: &mut TaskbarState) {
+    state.settings.normalize_taskbar_layout();
+    let mut existing_running: Vec<(u32, String)> = state
+        .live_slots
+        .iter()
+        .filter_map(|s| match s {
+            LiveSlot::Running { pid, exe_low } => Some((*pid, exe_low.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let mut next_slots: Vec<LiveSlot> =
+        Vec::with_capacity(state.settings.taskbar_layout.len() + existing_running.len() + 2);
+    for raw in &state.settings.taskbar_layout {
+        let tok = raw.trim();
+        if tok.eq_ignore_ascii_case("__SELF__") {
+            next_slots.push(LiveSlot::SelfExplorer);
+        } else if let Some(div_id) = AppSettings::is_layout_divider_token(tok) {
+            if div_id > 0 {
+                next_slots.push(LiveSlot::Divider(div_id));
+            }
+        } else if let Some(pin_path) = tok.strip_prefix("pin:") {
+            let p = pin_path.trim().to_string();
+            if !p.is_empty() {
+                next_slots.push(LiveSlot::Pinned {
+                    path_low: p.to_lowercase(),
+                    path: p,
+                });
+            }
+        } else if let Some(run_exe) = tok.strip_prefix("run:") {
+            let low = run_exe.trim().to_lowercase();
+            if !low.is_empty() {
+                if let Some(pos) = existing_running.iter().position(|(_, el)| *el == low) {
+                    let (pid, el) = existing_running.remove(pos);
+                    next_slots.push(LiveSlot::Running { pid, exe_low: el });
+                } else {
+                    next_slots.push(LiveSlot::GhostRun { exe_low: low });
+                }
+            }
+        }
+    }
+
+    for (pid, exe_low) in existing_running {
+        next_slots.push(LiveSlot::Running { pid, exe_low });
+    }
+    state.live_slots = next_slots;
+    reconcile_live_slots_with_groups(state);
+}
+
+pub(crate) fn serialize_live_slots(live_slots: &[LiveSlot]) -> (Vec<String>, Vec<String>) {
+    let mut pins: Vec<String> = Vec::new();
+    let mut pins_low: Vec<String> = Vec::new();
+    for s in live_slots {
+        if let LiveSlot::Pinned { path, path_low } = s {
+            if !pins_low.contains(path_low) {
+                pins.push(path.clone());
+                pins_low.push(path_low.clone());
+            }
+        }
+    }
+
+    let mut layout: Vec<String> = Vec::with_capacity(live_slots.len());
+    let mut seen_runs: Vec<String> = Vec::new();
+    let mut has_self = false;
+
+    for s in live_slots {
+        match s {
+            LiveSlot::SelfExplorer => {
+                if !has_self {
+                    has_self = true;
+                    layout.push("__SELF__".to_string());
+                }
+            }
+            LiveSlot::Divider(id) => {
+                layout.push(format!("|:{}", (*id).max(1)));
+            }
+            LiveSlot::Pinned { path, .. } => {
+                layout.push(format!("pin:{}", path));
+            }
+            LiveSlot::Running { exe_low, .. } | LiveSlot::GhostRun { exe_low } => {
+                if !exe_low.is_empty()
+                    && !pins_low.contains(exe_low)
+                    && !seen_runs.contains(exe_low)
+                    && seen_runs.len() < 64
+                {
+                    seen_runs.push(exe_low.clone());
+                    layout.push(format!("run:{}", exe_low));
+                }
+            }
+        }
+    }
+
+    if !has_self {
+        layout.insert(0, "__SELF__".to_string());
+    }
+    (pins, layout)
+}
+
+fn persist_taskbar_layout(state: &mut TaskbarState) {
+    let (pins, layout) = serialize_live_slots(&state.live_slots);
+    state.settings.pinned_apps = pins;
+    state.settings.taskbar_layout = layout;
+    state.settings.normalize_taskbar_layout();
+    if state.main_hwnd.0.is_null() {
+        state.settings.save();
+    } else {
+        save_taskbar_layout_from_taskbar(
+            state.main_hwnd,
+            state.settings.pinned_apps.clone(),
+            state.settings.taskbar_layout.clone(),
+        );
+    }
+}
+
+fn next_live_divider_id(live_slots: &[LiveSlot], settings: &AppSettings) -> u32 {
+    let max_live = live_slots
+        .iter()
+        .filter_map(|s| match s {
+            LiveSlot::Divider(id) => Some(*id),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    max_live.max(settings.next_divider_id().saturating_sub(1)).saturating_add(1).max(1)
+}
+
+/// Oscillation-free heterogeneous-width drag reorder across icons (`item_w`) and dividers (`DIVIDER_SLOT_W`).
+/// Uses the pair-invariant threshold `pair_left + (w_neighbor + SLOT_GAP) * 0.5 ± 1.5` so swapping
+/// wide items (`46px` / `148px`) across thin dividers (`16px`) never jitters or oscillates.
+pub(crate) fn reorder_visible_live_slots(
+    live_slots: &mut Vec<LiveSlot>,
+    strip_start_x: f32,
+    max_vis_slots: usize,
+    item_w: f32,
+    drag_tgt: &DragTarget,
+    drag_left: f32,
+) -> bool {
+    let mut changed = false;
+    for _ in 0..64 {
+        let vis: Vec<usize> = live_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_visible())
+            .take(max_vis_slots)
+            .map(|(i, _)| i)
+            .collect();
+        if vis.len() <= 1 {
+            break;
+        }
+        let Some(cur_v) = vis.iter().position(|&li| drag_tgt.matches_slot(&live_slots[li])) else {
+            break;
+        };
+
+        let mut slot_lefts = Vec::with_capacity(vis.len());
+        let mut acc_x = strip_start_x;
+        for &li in &vis {
+            slot_lefts.push(acc_x);
+            acc_x += live_slots[li].slot_width(item_w) + SLOT_GAP;
+        }
+
+        if cur_v + 1 < vis.len() {
+            let pair_left = slot_lefts[cur_v];
+            let w_right = live_slots[vis[cur_v + 1]].slot_width(item_w);
+            let thresh_right = pair_left + (w_right + SLOT_GAP) * 0.5 + 1.5;
+            if drag_left > thresh_right {
+                let li_cur = vis[cur_v];
+                let li_next = vis[cur_v + 1];
+                let moved = live_slots.remove(li_cur);
+                live_slots.insert(li_next, moved);
+                changed = true;
+                continue;
+            }
+        }
+
+        if cur_v > 0 {
+            let pair_left = slot_lefts[cur_v - 1];
+            let w_left = live_slots[vis[cur_v - 1]].slot_width(item_w);
+            let thresh_left = pair_left + (w_left + SLOT_GAP) * 0.5 - 1.5;
+            if drag_left < thresh_left {
+                let li_cur = vis[cur_v];
+                let li_prev = vis[cur_v - 1];
+                let moved = live_slots.remove(li_cur);
+                live_slots.insert(li_prev, moved);
+                changed = true;
+                continue;
+            }
+        }
+
+        break;
+    }
+    changed
+}
+
+unsafe fn start_strip_anim(tb_hwnd: HWND, state: &mut TaskbarState) {
+    if !state.anim_active {
+        state.anim_active = true;
+        let _ = SetTimer(tb_hwnd, 6, 16, None);
+    }
+    let _ = InvalidateRect(tb_hwnd, None, false);
+}
+
+pub fn add_divider_at_x_from_menu(tb_hwnd: HWND, click_x: f32) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        let new_id = next_live_divider_id(&state.live_slots, &state.settings);
+        let insert_idx = if state.last_vis_slot_bounds.is_empty() {
+            state.live_slots.len()
+        } else {
+            let bounds = &state.last_vis_slot_bounds;
+            let last_mid = (bounds[bounds.len() - 1].1 + bounds[bounds.len() - 1].2) * 0.5;
+            if click_x >= last_mid {
+                (bounds[bounds.len() - 1].0 + 1).min(state.live_slots.len())
+            } else if click_x < bounds[0].1 {
+                // Clicked on/near Start button: place divider right after the first icon
+                (bounds[0].0 + 1).min(state.live_slots.len())
+            } else {
+                bounds
+                    .iter()
+                    .find(|&&(_, l, r)| click_x < (l + r) * 0.5)
+                    .map(|&(li, _, _)| li)
+                    .unwrap_or(state.live_slots.len())
+            }
+        };
+        state.live_slots.insert(insert_idx, LiveSlot::Divider(new_id));
+        persist_taskbar_layout(state);
+        start_strip_anim(tb_hwnd, state);
+    }
+}
+
+pub fn append_divider_from_settings(tb_hwnd: HWND) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        let new_id = next_live_divider_id(&state.live_slots, &state.settings);
+        let insert_idx = state
+            .live_slots
+            .iter()
+            .rposition(|s| s.is_visible())
+            .map(|i| i + 1)
+            .unwrap_or(state.live_slots.len());
+        state.live_slots.insert(insert_idx, LiveSlot::Divider(new_id));
+        persist_taskbar_layout(state);
+        start_strip_anim(tb_hwnd, state);
+    }
+}
+
+pub fn insert_divider_after_from_menu(tb_hwnd: HWND, live_idx: usize) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        let new_id = next_live_divider_id(&state.live_slots, &state.settings);
+        let pos = live_idx.saturating_add(1).min(state.live_slots.len());
+        state.live_slots.insert(pos, LiveSlot::Divider(new_id));
+        persist_taskbar_layout(state);
+        start_strip_anim(tb_hwnd, state);
+    }
+}
+
+pub fn remove_divider_from_menu(tb_hwnd: HWND, div_id: u32) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        let before = state.live_slots.len();
+        state.live_slots.retain(|s| *s != LiveSlot::Divider(div_id));
+        state.slot_anim_x.remove(&AnimKey::Divider(div_id));
+        if state.live_slots.len() != before {
+            persist_taskbar_layout(state);
+            start_strip_anim(tb_hwnd, state);
+        }
+    }
+}
+
+pub fn clear_all_dividers_from_menu(tb_hwnd: HWND) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        let before = state.live_slots.len();
+        state
+            .live_slots
+            .retain(|s| !matches!(s, LiveSlot::Divider(_)));
+        state
+            .slot_anim_x
+            .retain(|k, _| !matches!(k, AnimKey::Divider(_)));
+        if state.live_slots.len() != before {
+            persist_taskbar_layout(state);
+            start_strip_anim(tb_hwnd, state);
+        }
+    }
+}
+
+pub fn toggle_pin_from_taskbar_menu(tb_hwnd: HWND, exe_path: String) {
+    if tb_hwnd.0.is_null() {
+        return;
+    }
+    let clean_path = exe_path.trim().to_string();
+    if clean_path.is_empty() {
+        return;
+    }
+    let exe_low = clean_path.to_lowercase();
+    unsafe {
+        let ptr = GetWindowLongPtrW(tb_hwnd, GWLP_USERDATA) as *mut TaskbarState;
+        if ptr.is_null() {
+            return;
+        }
+        let state = &mut *ptr;
+        if let Some(pin_idx) = state.live_slots.iter().position(|s| {
+            matches!(s, LiveSlot::Pinned { path_low, .. } if *path_low == exe_low)
+        }) {
+            // Unpin in-place: if currently running, keep its running icon in the exact same block!
+            let running_pid = state
+                .pinned_bound_pid
+                .remove(&exe_low)
+                .filter(|&bpid| state.groups.iter().any(|g| !g.is_self && g.pid == bpid));
+            let prev_x = state.slot_anim_x.remove(&AnimKey::Pinned(exe_low.clone()));
+            if let Some(bpid) = running_pid {
+                if let Some(px) = prev_x {
+                    state.slot_anim_x.insert(AnimKey::Pid(bpid), px);
+                }
+                state.live_slots[pin_idx] = LiveSlot::Running {
+                    pid: bpid,
+                    exe_low,
+                };
+            } else {
+                state.live_slots.remove(pin_idx);
+            }
+        } else {
+            // Pin in-place: if already running or remembered in a block, pin right there without jumping!
+            if let Some(run_idx) = state.live_slots.iter().position(|s| {
+                matches!(s, LiveSlot::Running { exe_low: rl, .. } if *rl == exe_low)
+            }) {
+                let bpid = match &state.live_slots[run_idx] {
+                    LiveSlot::Running { pid, .. } => *pid,
+                    _ => 0,
+                };
+                if bpid != 0 {
+                    if let Some(px) = state.slot_anim_x.remove(&AnimKey::Pid(bpid)) {
+                        state.slot_anim_x.insert(AnimKey::Pinned(exe_low.clone()), px);
+                    }
+                    state.pinned_bound_pid.insert(exe_low.clone(), bpid);
+                }
+                state.live_slots[run_idx] = LiveSlot::Pinned {
+                    path: clean_path,
+                    path_low: exe_low,
+                };
+            } else if let Some(ghost_idx) = state.live_slots.iter().position(|s| {
+                matches!(s, LiveSlot::GhostRun { exe_low: gl } if *gl == exe_low)
+            }) {
+                state.live_slots[ghost_idx] = LiveSlot::Pinned {
+                    path: clean_path,
+                    path_low: exe_low,
+                };
+            } else {
+                let ins = state
+                    .live_slots
+                    .iter()
+                    .rposition(|s| s.is_visible())
+                    .map(|i| i + 1)
+                    .unwrap_or(state.live_slots.len());
+                state.live_slots.insert(
+                    ins,
+                    LiveSlot::Pinned {
+                        path: clean_path,
+                        path_low: exe_low,
+                    },
+                );
+            }
+        }
+        reconcile_live_slots_with_groups(state);
+        persist_taskbar_layout(state);
+        start_strip_anim(tb_hwnd, state);
     }
 }
 
@@ -472,6 +1129,7 @@ pub struct TaskbarState {
     b_dock: Option<ID2D1SolidColorBrush>,
     b_pill: Option<ID2D1SolidColorBrush>,
     b_border: Option<ID2D1SolidColorBrush>,
+    b_divider: Option<ID2D1SolidColorBrush>,
     b_text: Option<ID2D1SolidColorBrush>,
     b_muted: Option<ID2D1SolidColorBrush>,
     b_soft: Option<ID2D1SolidColorBrush>,
@@ -490,23 +1148,23 @@ pub struct TaskbarState {
     tray_icons: Vec<TrayIconEntry>,
     pid_order: Vec<u32>,
     pid_hicons: HashMap<u32, isize>,
+    pid_exe_cache: HashMap<u32, Option<PathBuf>>,
+    live_slots: Vec<LiveSlot>,
+    pinned_bound_pid: HashMap<String, u32>,
+    last_vis_slot_bounds: Vec<(usize, f32, f32)>,
     show_desktop_saved: Vec<isize>,
     hits: Vec<TaskHit>,
     hover_hit: Option<usize>,
-    drag_pid: Option<u32>,
-    drag_pinned: Option<PathBuf>,
-    drag_self: bool,
-    drag_hwnd: HWND,
+    drag_target: Option<DragTarget>,
     drag_start_x: f32,
     drag_grab_offset_x: f32,
     drag_cur_x: f32,
     drag_strip_x: f32,
-    drag_pinned_strip_x: f32,
-    drag_pinned_count: usize,
-    pinned_order_dirty: bool,
-    drag_item_stride: f32,
+    drag_vis_count: usize,
+    drag_item_w: f32,
+    layout_order_dirty: bool,
     dragging: bool,
-    pid_anim_x: HashMap<u32, f32>,
+    slot_anim_x: HashMap<AnimKey, f32>,
     anim_active: bool,
     tray_rect_x: (f32, f32),
     vol_pct: u32,
@@ -1047,6 +1705,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_dock: None,
         b_pill: None,
         b_border: None,
+        b_divider: None,
         b_text: None,
         b_muted: None,
         b_soft: None,
@@ -1060,28 +1719,32 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         b_badge_ring: None,
         b_media_prog: None,
         b_media_rail: None,
-        settings: settings.clone(),
+        settings: {
+            let mut s = settings.clone();
+            s.normalize_taskbar_layout();
+            s
+        },
         groups: Vec::new(),
         tray_icons: Vec::new(),
         pid_order: Vec::with_capacity(32),
         pid_hicons: HashMap::with_capacity(32),
+        pid_exe_cache: HashMap::with_capacity(32),
+        live_slots: Vec::with_capacity(32),
+        pinned_bound_pid: HashMap::with_capacity(16),
+        last_vis_slot_bounds: Vec::with_capacity(32),
         show_desktop_saved: Vec::new(),
         hits: Vec::new(),
         hover_hit: None,
-        drag_pid: None,
-        drag_pinned: None,
-        drag_self: false,
-        drag_hwnd: HWND::default(),
+        drag_target: None,
         drag_start_x: 0.0,
         drag_grab_offset_x: 0.0,
         drag_cur_x: 0.0,
         drag_strip_x: 0.0,
-        drag_pinned_strip_x: 0.0,
-        drag_pinned_count: 0,
-        pinned_order_dirty: false,
-        drag_item_stride: 48.0,
+        drag_vis_count: 0,
+        drag_item_w: 46.0,
+        layout_order_dirty: false,
         dragging: false,
-        pid_anim_x: HashMap::with_capacity(32),
+        slot_anim_x: HashMap::with_capacity(32),
         anim_active: false,
         tray_rect_x: (0.0, 0.0),
         vol_pct: (vol * 100.0).round() as u32,
@@ -1140,6 +1803,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         if d > 0 {
             (*state_ptr).dpi = d as f32;
         }
+        sync_live_slots_from_settings(&mut *state_ptr);
         refresh_windows(&mut *state_ptr);
         let _ = SetTimer(hwnd, 1, 800, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
@@ -1167,6 +1831,8 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         }
         let state = &mut *ptr;
         state.settings = settings.clone();
+        state.settings.normalize_taskbar_layout();
+        sync_live_slots_from_settings(state);
         set_tray_host_hide_windows_bar(settings.hide_windows_taskbar);
         set_media_only_patefon(settings.media_only_patefon);
         state.loaded_theme = None;
@@ -1607,17 +2273,12 @@ fn refresh_windows(state: &mut TaskbarState) {
                 existing.hicon_small = hicon_small;
             }
         } else {
-            let exe_name_low = if is_self || pid == 0 {
-                String::new()
-            } else {
-                get_process_exe_path(pid)
-                    .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-                    .unwrap_or_default()
-            };
             ctx.groups.push(TaskGroup {
                 primary_hwnd: hwnd,
                 pid,
-                exe_name_low,
+                exe_path: None,
+                exe_path_low: String::new(),
+                exe_name_low: String::new(),
                 count: 1,
                 windows: vec![(hwnd, title.clone())],
                 title,
@@ -1649,6 +2310,23 @@ fn refresh_windows(state: &mut TaskbarState) {
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
     }
+    for g in &mut local_groups {
+        if !g.is_self && g.pid != 0 {
+            let cached = state
+                .pid_exe_cache
+                .entry(g.pid)
+                .or_insert_with(|| get_process_exe_path(g.pid))
+                .clone();
+            if let Some(ref p) = cached {
+                g.exe_path_low = p.to_string_lossy().to_lowercase();
+                g.exe_name_low = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+            }
+            g.exe_path = cached;
+        }
+    }
     let live_popup_set: HashSet<isize> = popup_notifs.iter().map(|&(h, _)| h).collect();
     state
         .seen_popup_notif_hwnds
@@ -1670,6 +2348,8 @@ fn refresh_windows(state: &mut TaskbarState) {
             TaskGroup {
                 primary_hwnd: state.main_hwnd,
                 pid: 0,
+                exe_path: None,
+                exe_path_low: String::new(),
                 exe_name_low: String::new(),
                 count: 0,
                 title: "Rust Explorer".to_string(),
@@ -1708,11 +2388,15 @@ fn refresh_windows(state: &mut TaskbarState) {
         .pid_hicons
         .retain(|pid, _| state.pid_order.contains(pid));
     state
-        .pid_initial_hicon
+        .pid_exe_cache
         .retain(|pid, _| state.pid_order.contains(pid));
     state
-        .pid_anim_x
+        .pid_initial_hicon
         .retain(|pid, _| state.pid_order.contains(pid));
+    state.slot_anim_x.retain(|k, _| match k {
+        AnimKey::Pid(pid) => state.pid_order.contains(pid),
+        _ => true,
+    });
     state
         .flashing_pids
         .retain(|pid| state.pid_order.contains(pid));
@@ -1736,6 +2420,7 @@ fn refresh_windows(state: &mut TaskbarState) {
         }
     });
     state.groups = local_groups;
+    reconcile_live_slots_with_groups(state);
     let mut live_hwnds: HashSet<isize> = HashSet::with_capacity(32);
     for g in &state.groups {
         if g.is_self {
@@ -1983,6 +2668,9 @@ impl TaskbarState {
             self.b_dock = Some(mk(dock_col)?);
             self.b_pill = Some(mk(p.pill)?);
             self.b_border = Some(mk(p.border)?);
+            let mut div_col = p.text;
+            div_col.a = if self.settings.theme.is_light() { 0.24 } else { 0.30 };
+            self.b_divider = Some(mk(div_col)?);
             self.b_text = Some(mk(p.text)?);
             self.b_muted = Some(mk(p.muted)?);
             self.b_soft = Some(mk(p.accent_soft)?);
@@ -2023,6 +2711,173 @@ impl TaskbarState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_running_group_slot(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        g: &TaskGroup,
+        draw_x: f32,
+        item_w: f32,
+        h: f32,
+        icon_px: f32,
+        hit_i: usize,
+        b_pill: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_fback: &ID2D1SolidColorBrush,
+        b_ffront: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_muted: &ID2D1SolidColorBrush,
+        b_danger: &ID2D1SolidColorBrush,
+        b_badge_ring: &ID2D1SolidColorBrush,
+        b_badge_white: &ID2D1SolidColorBrush,
+        b_badge_on_accent: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        tiny_fmt: &IDWriteTextFormat,
+        text_fmt: &IDWriteTextFormat,
+    ) {
+        let r = D2D_RECT_F { left: draw_x, top: 5.0, right: draw_x + item_w, bottom: h - 5.0 };
+        unsafe {
+            if g.active {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, b_pill);
+                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, b_border, 1.0, None);
+            } else if self.hover_hit == Some(hit_i) && !self.dragging {
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, b_hover);
+            }
+
+            let ix = (if self.settings.taskbar_compact { draw_x + (item_w - icon_px) * 0.5 } else { draw_x + 10.0 }).round();
+            let iy = ((h - icon_px) * 0.5 - 1.0).round();
+
+            let is_dynamic_icon = g.dynamic_icon_hash != 0
+                || (g.hicon != 0
+                    && (g.hicon_is_dynamic
+                        || self
+                            .pid_initial_hicon
+                            .get(&g.pid)
+                            .map(|&init| init != g.hicon)
+                            .unwrap_or(false)));
+            let chosen_bmp = if g.dynamic_icon_hash != 0 {
+                self.dynamic_icon_bitmap_cache
+                    .get(&g.dynamic_icon_hash)
+                    .or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                    .or_else(|| self.icon_cache.get(&g.hicon))
+            } else if is_dynamic_icon {
+                self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
+            } else {
+                self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
+            };
+
+            if g.is_self {
+                draw_folder_icon(target, ix, iy + 2.0, icon_px / 20.0, b_fback, b_ffront);
+            } else if let Some(bmp) = chosen_bmp {
+                target.DrawBitmap(
+                    bmp,
+                    Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                draw_gear_icon(target, ix + icon_px * 0.5, iy + icon_px * 0.5, b_accent);
+            }
+
+            let (ov_hicon, ov_gen) = if g.is_self {
+                (0, 0)
+            } else {
+                g.windows
+                    .iter()
+                    .map(|&(wh, _)| get_overlay_icon(wh))
+                    .find(|&(ic, _)| ic != 0)
+                    .or_else(|| {
+                        let by_pid = get_overlay_icon_by_pid(g.pid);
+                        if by_pid.0 != 0 { Some(by_pid) } else { None }
+                    })
+                    .unwrap_or_else(|| get_overlay_icon_by_exe(&g.exe_name_low))
+            };
+            if ov_hicon != 0 && ov_gen != 0 && g.unread_count == 0 {
+                if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_gen) {
+                    let ov_sz = (18.0 * self.settings.icon_scale.clamp(0.95, 1.35)).round();
+                    let ox = (ix + icon_px - ov_sz + 4.5).round();
+                    let oy = (iy + icon_px - ov_sz + 4.0).round();
+                    target.DrawBitmap(
+                        ov_bmp,
+                        Some(&D2D_RECT_F { left: ox, top: oy, right: ox + ov_sz, bottom: oy + ov_sz }),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+
+            let is_flashing = !g.is_self && self.flashing_pids.contains(&g.pid);
+
+            if !g.is_self || g.count > 0 {
+                let ind_w = if g.active { 16.0 } else if is_flashing { 12.0 } else { 6.0 };
+                let ind_l = draw_x + (item_w - ind_w) * 0.5;
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    if g.unread_count > 0
+                        || ov_hicon != 0
+                        || g.has_window_icon_badge
+                        || g.has_tray_alert
+                        || is_flashing
+                    {
+                        b_danger
+                    } else if g.active {
+                        b_accent
+                    } else {
+                        b_muted
+                    },
+                );
+            }
+
+            if g.unread_count > 0 {
+                let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
+                let bx0 = draw_x + item_w - bw - 1.5;
+                let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
+                let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
+                target.FillRoundedRectangle(&rr, b_danger);
+                target.DrawRoundedRectangle(&rr, b_badge_ring, 1.2, None);
+            } else if (g.has_tray_alert || is_flashing)
+                && ov_hicon == 0
+                && !g.has_window_icon_badge
+            {
+                let bx0 = draw_x + item_w - 13.5;
+                let badge_r = D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + 11.0, bottom: 14.0 };
+                let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 5.5, radiusY: 5.5 };
+                target.FillRoundedRectangle(&rr, b_danger);
+                target.DrawRoundedRectangle(&rr, b_badge_ring, 1.3, None);
+            } else if g.count > 1 {
+                let bw = if g.count > 9 { 19.0 } else { 15.0 };
+                let bx0 = draw_x + item_w - bw - 1.5;
+                let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
+                let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
+                target.FillRoundedRectangle(&rr, b_accent);
+                target.DrawRoundedRectangle(&rr, b_badge_ring, 1.2, None);
+            }
+        }
+
+        if g.unread_count > 0 {
+            let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
+            let bx0 = draw_x + item_w - bw - 1.5;
+            let badge_txt = if g.unread_count > 99 { "99".to_string() } else { format!("{}", g.unread_count) };
+            self.draw_str(target, &badge_txt, tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, b_badge_white);
+        } else if g.count > 1 {
+            let bw = if g.count > 9 { 19.0 } else { 15.0 };
+            let bx0 = draw_x + item_w - bw - 1.5;
+            let badge_txt = if g.count > 99 { "99".to_string() } else { format!("{}", g.count) };
+            self.draw_str(target, &badge_txt, tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, b_badge_on_accent);
+        }
+
+        if !self.settings.taskbar_compact {
+            self.draw_str(target, &g.title, text_fmt, D2D_RECT_F { left: draw_x + icon_px + 16.0, top: 5.0, right: draw_x + item_w - 8.0, bottom: h - 7.0 }, b_text);
+        }
+    }
+
     fn render(&mut self) -> Result<()> {
         self.hits.clear();
         self.ensure_target()?;
@@ -2034,6 +2889,7 @@ impl TaskbarState {
         let b_dock = self.b_dock.as_ref().unwrap().clone();
         let b_pill = self.b_pill.as_ref().unwrap().clone();
         let b_border = self.b_border.as_ref().unwrap().clone();
+        let b_divider = self.b_divider.as_ref().unwrap().clone();
         let b_text = self.b_text.as_ref().unwrap().clone();
         let b_muted = self.b_muted.as_ref().unwrap().clone();
         let b_soft = self.b_soft.as_ref().unwrap().clone();
@@ -2175,26 +3031,18 @@ impl TaskbarState {
             }
         }
 
-        // Determine pinned apps that are not currently running
-        let mut running_exes: Vec<String> = Vec::new();
-        if !self.settings.pinned_apps.is_empty() {
-            for g in &groups {
-                if !g.is_self && g.pid != 0 {
-                    if let Some(p) = get_process_exe_path(g.pid) {
-                        running_exes.push(p.to_string_lossy().to_lowercase());
-                    }
-                }
-            }
-        }
+        // Preload icons for pinned slots that are not currently bound to a running window
         let unrunning_pinned: Vec<String> = self
-            .settings
-            .pinned_apps
+            .live_slots
             .iter()
-            .filter(|p| {
-                let low = p.to_lowercase();
-                !running_exes.iter().any(|r| r == &low)
+            .filter_map(|s| match s {
+                LiveSlot::Pinned { path, path_low }
+                    if !self.pinned_bound_pid.contains_key(path_low) =>
+                {
+                    Some(path.clone())
+                }
+                _ => None,
             })
-            .cloned()
             .collect();
 
         for p in &unrunning_pinned {
@@ -2259,11 +3107,30 @@ impl TaskbarState {
             + periph_reserve;
         let right_cluster_reserve = 295.0 + inline_tray_reserve + widgets_reserve;
         let max_apps_space = (w - right_cluster_reserve - start_w).max(80.0);
-        let max_slots = (max_apps_space / (item_w + 6.0)).floor() as usize;
-        let vis_pinned = unrunning_pinned.len().min(max_slots);
-        let vis_running = groups.len().min(max_slots.saturating_sub(vis_pinned));
-        let total_items = vis_pinned + vis_running;
-        let total_strip_w = start_w + 10.0 + (total_items as f32) * (item_w + 6.0);
+
+        let mut vis_live_indices: Vec<usize> = Vec::with_capacity(self.live_slots.len());
+        let mut used_apps_w: f32 = 0.0;
+        for (li, slot) in self.live_slots.iter().enumerate() {
+            if !slot.is_visible() {
+                continue;
+            }
+            let valid = match slot {
+                LiveSlot::SelfExplorer => groups.iter().any(|g| g.is_self),
+                LiveSlot::Running { pid, .. } => groups.iter().any(|g| !g.is_self && g.pid == *pid),
+                LiveSlot::Divider(_) | LiveSlot::Pinned { .. } => true,
+                LiveSlot::GhostRun { .. } => false,
+            };
+            if !valid {
+                continue;
+            }
+            let sw_slot = slot.slot_width(item_w);
+            if !vis_live_indices.is_empty() && used_apps_w + sw_slot + SLOT_GAP > max_apps_space {
+                break;
+            }
+            used_apps_w += sw_slot + SLOT_GAP;
+            vis_live_indices.push(li);
+        }
+        let total_strip_w = start_w + 10.0 + used_apps_w;
 
         let mut x = if self.settings.taskbar_style == TaskbarStyle::FullWidth {
             let max_strip_left = (w - right_cluster_reserve - total_strip_w - 12.0).max(14.0);
@@ -2307,334 +3174,445 @@ impl TaskbarState {
             target.DrawLine(D2D_POINT_2F { x: x - 5.0, y: 12.0 }, D2D_POINT_2F { x: x - 5.0, y: h - 12.0 }, &b_border, 1.0, None);
         }
 
-        // 2a. Pinned (not currently running) App Icons (draggable to reorder without launching!)
-        let stride = item_w + 6.0;
-        self.drag_item_stride = stride;
-        self.drag_pinned_strip_x = x;
-        self.drag_pinned_count = vis_pinned;
-        let mut deferred_pinned_drag: Option<String> = None;
-
-        for p in unrunning_pinned.iter().take(vis_pinned) {
-            let hit_i = self.hits.len();
-            let slot_x = x;
-            let is_dragged_pin = self.dragging
-                && self
-                    .drag_pinned
-                    .as_ref()
-                    .map(|dp| dp.to_string_lossy().eq_ignore_ascii_case(p))
-                    .unwrap_or(false);
-            self.hits.push(TaskHit {
-                left: slot_x,
-                right: slot_x + item_w,
-                action: TaskAction::LaunchPinned(PathBuf::from(p)),
-            });
-            if is_dragged_pin {
-                deferred_pinned_drag = Some(p.clone());
-                x += stride;
-                continue;
-            }
-            let r = D2D_RECT_F { left: slot_x, top: 5.0, right: slot_x + item_w, bottom: h - 5.0 };
-            unsafe {
-                if self.hover_hit == Some(hit_i) && !self.dragging {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
-                }
-                let ix = (if self.settings.taskbar_compact { slot_x + (item_w - icon_px) * 0.5 } else { slot_x + 10.0 }).round();
-                let iy = ((h - icon_px) * 0.5).round();
-                if let Some(Some(bmp)) = self.pinned_icon_cache.get(p) {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
-                        0.94,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
-                }
-            }
-            if !self.settings.taskbar_compact {
-                let stem = std::path::Path::new(p)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("App");
-                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: slot_x + icon_px + 16.0, top: 5.0, right: slot_x + item_w - 8.0, bottom: h - 7.0 }, &b_muted);
-            }
-            x += stride;
+        // 2. Unified Icon & Block Divider Strip (Pinned in-place + Running + Dividers, 60 FPS animated!)
+        enum DeferredDrag {
+            Divider(u32),
+            PinnedUnrunning { path: String, anim_key: AnimKey },
+            Group { group: TaskGroup, anim_key: AnimKey },
         }
 
-        // 2b. Running App Icons (with smooth 60 FPS slide lerp & lifted cursor-following drag!)
-        let mut first_draggable_x: Option<f32> = None;
-        let mut draggable_count: usize = 0;
+        self.drag_item_w = item_w;
+        self.drag_strip_x = x;
+        self.drag_vis_count = vis_live_indices.len();
+        self.last_vis_slot_bounds.clear();
         let mut needs_anim = false;
-        let mut deferred_drag: Option<(TaskGroup, f32)> = None;
+        let mut deferred_drag: Option<DeferredDrag> = None;
+        let live_slots_snap = self.live_slots.clone();
 
-        for g in groups.iter().take(vis_running) {
+        for &li in &vis_live_indices {
+            let slot = &live_slots_snap[li];
+            let slot_w = slot.slot_width(item_w);
             let slot_x = x;
+            self.last_vis_slot_bounds.push((li, slot_x, slot_x + slot_w));
             let hit_i = self.hits.len();
-            if !g.is_self && g.pid != 0 {
-                if first_draggable_x.is_none() {
-                    first_draggable_x = Some(slot_x);
+            let is_dragged = self.dragging
+                && self
+                    .drag_target
+                    .as_ref()
+                    .map(|dt| dt.matches_slot(slot))
+                    .unwrap_or(false);
+
+            match slot {
+                LiveSlot::Divider(div_id) => {
+                    self.hits.push(TaskHit {
+                        left: slot_x,
+                        right: slot_x + slot_w,
+                        action: TaskAction::Divider {
+                            id: *div_id,
+                            live_idx: li,
+                        },
+                    });
+                    if is_dragged {
+                        deferred_drag = Some(DeferredDrag::Divider(*div_id));
+                        x += slot_w + SLOT_GAP;
+                        continue;
+                    }
+                    let akey = AnimKey::Divider(*div_id);
+                    let cur = *self.slot_anim_x.entry(akey.clone()).or_insert(slot_x);
+                    let draw_x = if (cur - slot_x).abs() > 0.35 {
+                        let next = cur + (slot_x - cur) * 0.30;
+                        self.slot_anim_x.insert(akey, next);
+                        needs_anim = true;
+                        next
+                    } else {
+                        self.slot_anim_x.insert(akey, slot_x);
+                        slot_x
+                    };
+                    let is_hov = self.hover_hit == Some(hit_i) && !self.dragging;
+                    unsafe {
+                        if is_hov {
+                            let hr = D2D_RECT_F {
+                                left: draw_x + 1.0,
+                                top: 6.0,
+                                right: draw_x + slot_w - 1.0,
+                                bottom: h - 6.0,
+                            };
+                            target.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: hr, radiusX: 6.0, radiusY: 6.0 },
+                                &b_hover,
+                            );
+                        }
+                        let bar_cx = (draw_x + slot_w * 0.5).round();
+                        let bar_r = D2D_RECT_F {
+                            left: bar_cx - 1.2,
+                            top: 11.0,
+                            right: bar_cx + 1.2,
+                            bottom: h - 11.0,
+                        };
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 1.2, radiusY: 1.2 },
+                            if is_hov { &b_accent } else { &b_divider },
+                        );
+                    }
+                    x += slot_w + SLOT_GAP;
                 }
-                draggable_count += 1;
+                LiveSlot::Pinned { path, path_low } => {
+                    let bound_grp = self
+                        .pinned_bound_pid
+                        .get(path_low)
+                        .and_then(|&bpid| groups.iter().find(|g| !g.is_self && g.pid == bpid));
+                    let akey = AnimKey::Pinned(path_low.clone());
+
+                    if let Some(g) = bound_grp {
+                        self.hits.push(TaskHit {
+                            left: slot_x,
+                            right: slot_x + item_w,
+                            action: TaskAction::ActivateWindow {
+                                hwnd: g.primary_hwnd,
+                                pid: g.pid,
+                                is_self: false,
+                                pinned_path_low: Some(path_low.clone()),
+                                live_idx: li,
+                            },
+                        });
+                        if is_dragged {
+                            deferred_drag = Some(DeferredDrag::Group {
+                                group: g.clone(),
+                                anim_key: akey,
+                            });
+                            x += slot_w + SLOT_GAP;
+                            continue;
+                        }
+                        let cur = *self.slot_anim_x.entry(akey.clone()).or_insert(slot_x);
+                        let draw_x = if (cur - slot_x).abs() > 0.35 {
+                            let next = cur + (slot_x - cur) * 0.30;
+                            self.slot_anim_x.insert(akey, next);
+                            needs_anim = true;
+                            next
+                        } else {
+                            self.slot_anim_x.insert(akey, slot_x);
+                            slot_x
+                        };
+                        self.draw_running_group_slot(
+                            &target,
+                            g,
+                            draw_x,
+                            item_w,
+                            h,
+                            icon_px,
+                            hit_i,
+                            &b_pill,
+                            &b_border,
+                            &b_hover,
+                            &b_fback,
+                            &b_ffront,
+                            &b_accent,
+                            &b_muted,
+                            &b_danger,
+                            &b_badge_ring,
+                            &b_badge_white,
+                            &b_badge_on_accent,
+                            &b_text,
+                            &tiny_fmt,
+                            &text_fmt,
+                        );
+                    } else {
+                        self.hits.push(TaskHit {
+                            left: slot_x,
+                            right: slot_x + item_w,
+                            action: TaskAction::LaunchPinned {
+                                path: PathBuf::from(path),
+                                live_idx: li,
+                            },
+                        });
+                        if is_dragged {
+                            deferred_drag = Some(DeferredDrag::PinnedUnrunning {
+                                path: path.clone(),
+                                anim_key: akey,
+                            });
+                            x += slot_w + SLOT_GAP;
+                            continue;
+                        }
+                        let cur = *self.slot_anim_x.entry(akey.clone()).or_insert(slot_x);
+                        let draw_x = if (cur - slot_x).abs() > 0.35 {
+                            let next = cur + (slot_x - cur) * 0.30;
+                            self.slot_anim_x.insert(akey, next);
+                            needs_anim = true;
+                            next
+                        } else {
+                            self.slot_anim_x.insert(akey, slot_x);
+                            slot_x
+                        };
+                        let r = D2D_RECT_F { left: draw_x, top: 5.0, right: draw_x + item_w, bottom: h - 5.0 };
+                        unsafe {
+                            if self.hover_hit == Some(hit_i) && !self.dragging {
+                                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
+                            }
+                            let ix = (if self.settings.taskbar_compact { draw_x + (item_w - icon_px) * 0.5 } else { draw_x + 10.0 }).round();
+                            let iy = ((h - icon_px) * 0.5).round();
+                            if let Some(Some(bmp)) = self.pinned_icon_cache.get(path) {
+                                target.DrawBitmap(
+                                    bmp,
+                                    Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                                    0.94,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            } else {
+                                draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
+                            }
+                        }
+                        if !self.settings.taskbar_compact {
+                            let stem = std::path::Path::new(path)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("App");
+                            self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: draw_x + icon_px + 16.0, top: 5.0, right: draw_x + item_w - 8.0, bottom: h - 7.0 }, &b_muted);
+                        }
+                    }
+                    x += slot_w + SLOT_GAP;
+                }
+                LiveSlot::SelfExplorer => {
+                    if let Some(g) = groups.iter().find(|g| g.is_self) {
+                        let akey = AnimKey::SelfExplorer;
+                        self.hits.push(TaskHit {
+                            left: slot_x,
+                            right: slot_x + item_w,
+                            action: TaskAction::ActivateWindow {
+                                hwnd: g.primary_hwnd,
+                                pid: 0,
+                                is_self: true,
+                                pinned_path_low: None,
+                                live_idx: li,
+                            },
+                        });
+                        if is_dragged {
+                            deferred_drag = Some(DeferredDrag::Group {
+                                group: g.clone(),
+                                anim_key: akey,
+                            });
+                            x += slot_w + SLOT_GAP;
+                            continue;
+                        }
+                        let cur = *self.slot_anim_x.entry(akey.clone()).or_insert(slot_x);
+                        let draw_x = if (cur - slot_x).abs() > 0.35 {
+                            let next = cur + (slot_x - cur) * 0.30;
+                            self.slot_anim_x.insert(akey, next);
+                            needs_anim = true;
+                            next
+                        } else {
+                            self.slot_anim_x.insert(akey, slot_x);
+                            slot_x
+                        };
+                        self.draw_running_group_slot(
+                            &target,
+                            g,
+                            draw_x,
+                            item_w,
+                            h,
+                            icon_px,
+                            hit_i,
+                            &b_pill,
+                            &b_border,
+                            &b_hover,
+                            &b_fback,
+                            &b_ffront,
+                            &b_accent,
+                            &b_muted,
+                            &b_danger,
+                            &b_badge_ring,
+                            &b_badge_white,
+                            &b_badge_on_accent,
+                            &b_text,
+                            &tiny_fmt,
+                            &text_fmt,
+                        );
+                        x += slot_w + SLOT_GAP;
+                    }
+                }
+                LiveSlot::Running { pid, .. } => {
+                    if let Some(g) = groups.iter().find(|g| !g.is_self && g.pid == *pid) {
+                        let akey = AnimKey::Pid(g.pid);
+                        self.hits.push(TaskHit {
+                            left: slot_x,
+                            right: slot_x + item_w,
+                            action: TaskAction::ActivateWindow {
+                                hwnd: g.primary_hwnd,
+                                pid: g.pid,
+                                is_self: false,
+                                pinned_path_low: None,
+                                live_idx: li,
+                            },
+                        });
+                        if is_dragged {
+                            deferred_drag = Some(DeferredDrag::Group {
+                                group: g.clone(),
+                                anim_key: akey,
+                            });
+                            x += slot_w + SLOT_GAP;
+                            continue;
+                        }
+                        let cur = *self.slot_anim_x.entry(akey.clone()).or_insert(slot_x);
+                        let draw_x = if (cur - slot_x).abs() > 0.35 {
+                            let next = cur + (slot_x - cur) * 0.30;
+                            self.slot_anim_x.insert(akey, next);
+                            needs_anim = true;
+                            next
+                        } else {
+                            self.slot_anim_x.insert(akey, slot_x);
+                            slot_x
+                        };
+                        self.draw_running_group_slot(
+                            &target,
+                            g,
+                            draw_x,
+                            item_w,
+                            h,
+                            icon_px,
+                            hit_i,
+                            &b_pill,
+                            &b_border,
+                            &b_hover,
+                            &b_fback,
+                            &b_ffront,
+                            &b_accent,
+                            &b_muted,
+                            &b_danger,
+                            &b_badge_ring,
+                            &b_badge_white,
+                            &b_badge_on_accent,
+                            &b_text,
+                            &tiny_fmt,
+                            &text_fmt,
+                        );
+                        x += slot_w + SLOT_GAP;
+                    }
+                }
+                LiveSlot::GhostRun { .. } => {}
             }
+        }
 
-            let is_dragged = self.dragging && !g.is_self && self.drag_pid == Some(g.pid);
-            self.hits.push(TaskHit {
-                left: slot_x,
-                right: slot_x + item_w,
-                action: TaskAction::ActivateWindow {
-                    hwnd: g.primary_hwnd,
-                    pid: g.pid,
-                    is_self: g.is_self,
-                },
-            });
+        let strip_right_x = (x - SLOT_GAP).max(self.drag_strip_x);
 
-            if is_dragged {
-                deferred_drag = Some((g.clone(), slot_x));
-                x += stride;
-                continue;
-            }
-
-            let draw_x = if !g.is_self && g.pid != 0 {
-                let cur = *self.pid_anim_x.entry(g.pid).or_insert(slot_x);
-                if (cur - slot_x).abs() > 0.35 {
-                    let next = cur + (slot_x - cur) * 0.30;
-                    self.pid_anim_x.insert(g.pid, next);
-                    needs_anim = true;
-                    next
-                } else {
-                    self.pid_anim_x.insert(g.pid, slot_x);
-                    slot_x
-                }
-            } else {
-                slot_x
-            };
-
-            let r = D2D_RECT_F { left: draw_x, top: 5.0, right: draw_x + item_w, bottom: h - 5.0 };
-            unsafe {
-                if g.active {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_pill);
-                    target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_border, 1.0, None);
-                } else if self.hover_hit == Some(hit_i) && !self.dragging {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_hover);
-                }
-
-                let ix = (if self.settings.taskbar_compact { draw_x + (item_w - icon_px) * 0.5 } else { draw_x + 10.0 }).round();
-                let iy = ((h - icon_px) * 0.5 - 1.0).round();
-
-                let is_dynamic_icon = g.dynamic_icon_hash != 0
-                    || (g.hicon != 0
-                        && (g.hicon_is_dynamic
-                            || self
-                                .pid_initial_hicon
-                                .get(&g.pid)
-                                .map(|&init| init != g.hicon)
-                                .unwrap_or(false)));
-                let chosen_bmp = if g.dynamic_icon_hash != 0 {
-                    self.dynamic_icon_bitmap_cache
-                        .get(&g.dynamic_icon_hash)
-                        .or_else(|| self.pid_bitmap_cache.get(&g.pid))
-                        .or_else(|| self.icon_cache.get(&g.hicon))
-                } else if is_dynamic_icon {
-                    self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
-                } else {
-                    self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
-                };
-
-                if g.is_self {
-                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_fback, &b_ffront);
-                } else if let Some(bmp) = chosen_bmp {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
-                }
-
-                // Draw native ITaskbarList3::SetOverlayIcon badge (Bitrix24, Telegram, Discord, Slack, etc.)
-                let (ov_hicon, ov_gen) = if g.is_self {
-                    (0, 0)
-                } else {
-                    g.windows
-                        .iter()
-                        .map(|&(wh, _)| get_overlay_icon(wh))
-                        .find(|&(ic, _)| ic != 0)
-                        .or_else(|| {
-                            let by_pid = get_overlay_icon_by_pid(g.pid);
-                            if by_pid.0 != 0 { Some(by_pid) } else { None }
-                        })
-                        .unwrap_or_else(|| get_overlay_icon_by_exe(&g.exe_name_low))
-                };
-                if ov_hicon != 0 && ov_gen != 0 && g.unread_count == 0 {
-                    if let Some(ov_bmp) = self.overlay_icon_cache.get(&ov_gen) {
-                        let ov_sz = (18.0 * self.settings.icon_scale.clamp(0.95, 1.35)).round();
-                        let ox = (ix + icon_px - ov_sz + 4.5).round();
-                        let oy = (iy + icon_px - ov_sz + 4.0).round();
-                        target.DrawBitmap(
-                            ov_bmp,
-                            Some(&D2D_RECT_F { left: ox, top: oy, right: ox + ov_sz, bottom: oy + ov_sz }),
-                            1.0,
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        // Draw lifted dragged icon or divider on top of all neighbors, smoothly following cursor 1:1
+        if let Some(drag_item) = deferred_drag {
+            match drag_item {
+                DeferredDrag::Divider(div_id) => {
+                    let min_x = self.drag_strip_x;
+                    let max_x = (strip_right_x - DIVIDER_SLOT_W).max(min_x);
+                    let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x);
+                    self.slot_anim_x.insert(AnimKey::Divider(div_id), drag_x);
+                    let cap_r = D2D_RECT_F {
+                        left: drag_x + 1.0,
+                        top: 4.0,
+                        right: drag_x + DIVIDER_SLOT_W - 1.0,
+                        bottom: h - 6.0,
+                    };
+                    let bar_cx = (drag_x + DIVIDER_SLOT_W * 0.5).round();
+                    let bar_r = D2D_RECT_F {
+                        left: bar_cx - 1.4,
+                        top: 9.0,
+                        right: bar_cx + 1.4,
+                        bottom: h - 11.0,
+                    };
+                    unsafe {
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: cap_r, radiusX: 6.0, radiusY: 6.0 },
+                            &b_soft,
+                        );
+                        target.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: cap_r, radiusX: 6.0, radiusY: 6.0 },
+                            &b_accent,
+                            1.2,
                             None,
+                        );
+                        target.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 1.4, radiusY: 1.4 },
+                            &b_accent,
                         );
                     }
                 }
-
-                let is_flashing = !g.is_self && self.flashing_pids.contains(&g.pid);
-
-                if !g.is_self || g.count > 0 {
-                    let ind_w = if g.active { 16.0 } else if is_flashing { 12.0 } else { 6.0 };
-                    let ind_l = draw_x + (item_w - ind_w) * 0.5;
-                    target.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: ind_l, top: h - 7.5, right: ind_l + ind_w, bottom: h - 4.5 },
-                            radiusX: 1.5,
-                            radiusY: 1.5,
-                        },
-                        if g.unread_count > 0
-                            || ov_hicon != 0
-                            || g.has_window_icon_badge
-                            || g.has_tray_alert
-                            || is_flashing
-                        {
-                            &b_danger
-                        } else if g.active {
-                            &b_accent
+                DeferredDrag::PinnedUnrunning { path, anim_key } => {
+                    let min_x = self.drag_strip_x;
+                    let max_x = (strip_right_x - item_w).max(min_x);
+                    let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x);
+                    self.slot_anim_x.insert(anim_key, drag_x);
+                    let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
+                        let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
+                        let iy = ((h - icon_px) * 0.5 - 3.0).round();
+                        if let Some(Some(bmp)) = self.pinned_icon_cache.get(&path) {
+                            target.DrawBitmap(
+                                bmp,
+                                Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
                         } else {
-                            &b_muted
-                        },
-                    );
+                            draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
+                        }
+                    }
+                    if !self.settings.taskbar_compact {
+                        let stem = std::path::Path::new(&path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("App");
+                        self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
+                    }
                 }
+                DeferredDrag::Group { group: g, anim_key } => {
+                    let min_x = self.drag_strip_x;
+                    let max_x = (strip_right_x - item_w).max(min_x);
+                    let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x);
+                    self.slot_anim_x.insert(anim_key, drag_x);
+                    let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
+                    unsafe {
+                        target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
+                        target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
 
-                if g.unread_count > 0 {
-                    let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
-                    let bx0 = draw_x + item_w - bw - 1.5;
-                    let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
-                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
-                    target.FillRoundedRectangle(&rr, &b_danger);
-                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
-                } else if (g.has_tray_alert || is_flashing)
-                    && ov_hicon == 0
-                    && !g.has_window_icon_badge
-                {
-                    let bx0 = draw_x + item_w - 13.5;
-                    let badge_r = D2D_RECT_F { left: bx0, top: 3.0, right: bx0 + 11.0, bottom: 14.0 };
-                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 5.5, radiusY: 5.5 };
-                    target.FillRoundedRectangle(&rr, &b_danger);
-                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.3, None);
-                } else if g.count > 1 {
-                    let bw = if g.count > 9 { 19.0 } else { 15.0 };
-                    let bx0 = draw_x + item_w - bw - 1.5;
-                    let badge_r = D2D_RECT_F { left: bx0, top: 2.5, right: bx0 + bw, bottom: 17.5 };
-                    let rr = D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.5, radiusY: 7.5 };
-                    target.FillRoundedRectangle(&rr, &b_accent);
-                    target.DrawRoundedRectangle(&rr, &b_badge_ring, 1.2, None);
+                        let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
+                        let iy = ((h - icon_px) * 0.5 - 3.0).round();
+                        if g.is_self {
+                            draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_fback, &b_ffront);
+                        } else {
+                            let is_dynamic_icon = g.dynamic_icon_hash != 0
+                                || (g.hicon != 0
+                                    && (g.hicon_is_dynamic
+                                        || self
+                                            .pid_initial_hicon
+                                            .get(&g.pid)
+                                            .map(|&init| init != g.hicon)
+                                            .unwrap_or(false)));
+                            let chosen_bmp = if g.dynamic_icon_hash != 0 {
+                                self.dynamic_icon_bitmap_cache
+                                    .get(&g.dynamic_icon_hash)
+                                    .or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                                    .or_else(|| self.icon_cache.get(&g.hicon))
+                            } else if is_dynamic_icon {
+                                self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
+                            } else {
+                                self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
+                            };
+                            if let Some(bmp) = chosen_bmp {
+                                target.DrawBitmap(
+                                    bmp,
+                                    Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            } else {
+                                draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
+                            }
+                        }
+                    }
+                    if !self.settings.taskbar_compact {
+                        self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
+                    }
                 }
-            }
-
-            if g.unread_count > 0 {
-                let bw = if g.unread_count > 9 { 20.0 } else { 15.0 };
-                let bx0 = draw_x + item_w - bw - 1.5;
-                let badge_txt = if g.unread_count > 99 { "99".to_string() } else { format!("{}", g.unread_count) };
-                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_white);
-            } else if g.count > 1 {
-                let bw = if g.count > 9 { 19.0 } else { 15.0 };
-                let bx0 = draw_x + item_w - bw - 1.5;
-                let badge_txt = if g.count > 99 { "99".to_string() } else { format!("{}", g.count) };
-                self.draw_str(&target, &badge_txt, &tiny_fmt, D2D_RECT_F { left: bx0, top: 2.0, right: bx0 + bw, bottom: 17.5 }, &b_badge_on_accent);
-            }
-
-            if !self.settings.taskbar_compact {
-                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: draw_x + icon_px + 16.0, top: 5.0, right: draw_x + item_w - 8.0, bottom: h - 7.0 }, &b_text);
-            }
-
-            x += stride;
-        }
-
-        if let Some(fx) = first_draggable_x {
-            self.drag_strip_x = fx;
-        }
-
-        // Draw lifted dragged icon on top of all neighbors, smoothly following the cursor 1:1
-        if let Some((g, _slot_x)) = deferred_drag {
-            let min_x = self.drag_strip_x;
-            let max_x = min_x + (draggable_count.saturating_sub(1) as f32) * stride;
-            let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x.max(min_x));
-            self.pid_anim_x.insert(g.pid, drag_x);
-            let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
-            unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
-
-                let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
-                let iy = ((h - icon_px) * 0.5 - 3.0).round();
-                let is_dynamic_icon = g.dynamic_icon_hash != 0
-                    || (g.hicon != 0
-                        && (g.hicon_is_dynamic
-                            || self
-                                .pid_initial_hicon
-                                .get(&g.pid)
-                                .map(|&init| init != g.hicon)
-                                .unwrap_or(false)));
-                let chosen_bmp = if g.dynamic_icon_hash != 0 {
-                    self.dynamic_icon_bitmap_cache
-                        .get(&g.dynamic_icon_hash)
-                        .or_else(|| self.pid_bitmap_cache.get(&g.pid))
-                        .or_else(|| self.icon_cache.get(&g.hicon))
-                } else if is_dynamic_icon {
-                    self.icon_cache.get(&g.hicon).or_else(|| self.pid_bitmap_cache.get(&g.pid))
-                } else {
-                    self.pid_bitmap_cache.get(&g.pid).or_else(|| self.icon_cache.get(&g.hicon))
-                };
-                if let Some(bmp) = chosen_bmp {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    draw_gear_icon(&target, ix + icon_px * 0.5, iy + icon_px * 0.5, &b_accent);
-                }
-            }
-            if !self.settings.taskbar_compact {
-                self.draw_str(&target, &g.title, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
-            }
-        }
-
-        if let Some(p) = deferred_pinned_drag {
-            let min_x = self.drag_pinned_strip_x;
-            let max_x = min_x + (self.drag_pinned_count.saturating_sub(1) as f32) * stride;
-            let drag_x = (self.drag_cur_x - self.drag_grab_offset_x).clamp(min_x, max_x.max(min_x));
-            let r = D2D_RECT_F { left: drag_x, top: 3.0, right: drag_x + item_w, bottom: h - 7.0 };
-            unsafe {
-                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_soft);
-                target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 }, &b_accent, 1.5, None);
-                let ix = (if self.settings.taskbar_compact { drag_x + (item_w - icon_px) * 0.5 } else { drag_x + 10.0 }).round();
-                let iy = ((h - icon_px) * 0.5 - 3.0).round();
-                if let Some(Some(bmp)) = self.pinned_icon_cache.get(&p) {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&D2D_RECT_F { left: ix, top: iy, right: ix + icon_px, bottom: iy + icon_px }),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    draw_folder_icon(&target, ix, iy + 2.0, icon_px / 20.0, &b_muted, &b_accent);
-                }
-            }
-            if !self.settings.taskbar_compact {
-                let stem = std::path::Path::new(&p)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("App");
-                self.draw_str(&target, stem, &text_fmt, D2D_RECT_F { left: drag_x + icon_px + 16.0, top: 3.0, right: drag_x + item_w - 8.0, bottom: h - 9.0 }, &b_text);
             }
         }
 
@@ -4345,93 +5323,26 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            if state.drag_self {
-                state.drag_cur_x = x;
-                if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
-                    state.dragging = true;
-                }
-                return LRESULT(0);
-            }
-            if let Some(ref dpath) = state.drag_pinned.clone() {
+            if let Some(drag_tgt) = state.drag_target.clone() {
                 state.drag_cur_x = x;
                 if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
                     state.dragging = true;
                 }
                 if state.dragging {
-                    let stride = state.drag_item_stride.max(40.0);
                     let drag_left = state.drag_cur_x - state.drag_grab_offset_x;
-                    let running_exes: Vec<String> = state
-                        .groups
-                        .iter()
-                        .filter(|g| !g.is_self && g.pid != 0)
-                        .filter_map(|g| get_process_exe_path(g.pid))
-                        .map(|p| p.to_string_lossy().to_lowercase())
-                        .collect();
-                    let unrunning_indices: Vec<usize> = state
-                        .settings
-                        .pinned_apps
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| {
-                            let low = p.to_lowercase();
-                            !running_exes.iter().any(|r| r == &low)
-                        })
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    if unrunning_indices.len() > 1 {
-                        let max_slot = unrunning_indices.len() - 1;
-                        let target_slot = (((drag_left - state.drag_pinned_strip_x) / stride).round()
-                            as isize)
-                            .clamp(0, max_slot as isize)
-                            as usize;
-                        let dpath_s = dpath.to_string_lossy();
-                        if let Some(cur_slot) = unrunning_indices.iter().position(|&pi| {
-                            state.settings.pinned_apps[pi].eq_ignore_ascii_case(&dpath_s)
-                        }) {
-                            if cur_slot != target_slot {
-                                let from_pi = unrunning_indices[cur_slot];
-                                let to_pi = unrunning_indices[target_slot];
-                                let moved = state.settings.pinned_apps.remove(from_pi);
-                                state.settings.pinned_apps.insert(to_pi, moved);
-                                state.pinned_order_dirty = true;
-                            }
-                        }
-                    }
-                    let _ = InvalidateRect(hwnd, None, false);
-                    return LRESULT(0);
-                }
-            }
-            if let Some(dpid) = state.drag_pid {
-                state.drag_cur_x = x;
-                if !state.dragging && (x - state.drag_start_x).abs() > 3.5 {
-                    state.dragging = true;
-                }
-                if state.dragging {
-                    let stride = state.drag_item_stride.max(40.0);
-                    let drag_left = state.drag_cur_x - state.drag_grab_offset_x;
-                    let max_idx = state.pid_order.len().saturating_sub(1);
-                    let target_idx = (((drag_left - state.drag_strip_x) / stride).round() as isize)
-                        .clamp(0, max_idx as isize) as usize;
-                    if let Some(i_from) = state.pid_order.iter().position(|&p| p == dpid) {
-                        if i_from != target_idx {
-                            let moved = state.pid_order.remove(i_from);
-                            state.pid_order.insert(target_idx, moved);
-                            state.groups.sort_by_key(|g| {
-                                if g.is_self {
-                                    (0usize, 0usize)
-                                } else {
-                                    let pos = state
-                                        .pid_order
-                                        .iter()
-                                        .position(|&p| p == g.pid)
-                                        .unwrap_or(usize::MAX);
-                                    (1usize, pos)
-                                }
-                            });
-                            if !state.anim_active {
-                                state.anim_active = true;
-                                let _ = SetTimer(hwnd, 6, 16, None);
-                            }
+                    let item_w = state.drag_item_w.max(40.0);
+                    if reorder_visible_live_slots(
+                        &mut state.live_slots,
+                        state.drag_strip_x,
+                        state.drag_vis_count.max(1),
+                        item_w,
+                        &drag_tgt,
+                        drag_left,
+                    ) {
+                        state.layout_order_dirty = true;
+                        if !state.anim_active {
+                            state.anim_active = true;
+                            let _ = SetTimer(hwnd, 6, 16, None);
                         }
                     }
                     let _ = InvalidateRect(hwnd, None, false);
@@ -4452,127 +5363,162 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            state.drag_pid = None;
-            state.drag_pinned = None;
-            state.drag_self = false;
-            state.drag_hwnd = HWND::default();
+            state.drag_target = None;
             state.dragging = false;
-            state.pinned_order_dirty = false;
+            state.layout_order_dirty = false;
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if state.drag_self {
-                // Snapshot drag state BEFORE ReleaseCapture() (which synchronously fires WM_CAPTURECHANGED!)
-                state.drag_self = false;
-                let click_target = finish_taskbar_button_gesture(&mut state.dragging, &mut state.drag_hwnd);
-                let _ = ReleaseCapture();
-                if let Some(target) = click_target {
-                    hide_all_flyouts(state);
-                    let fg = GetForegroundWindow();
-                    if !IsWindowVisible(target).as_bool() {
-                        let _ = ShowWindow(target, SW_SHOW);
-                        let _ = SetForegroundWindow(target);
-                    } else if target == fg && !IsIconic(target).as_bool() {
-                        if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                            let _ = ShowWindow(target, SW_HIDE);
-                        } else {
-                            let _ = ShowWindow(target, SW_MINIMIZE);
-                        }
-                    } else {
-                        if IsIconic(target).as_bool() {
-                            let _ = ShowWindow(target, SW_RESTORE);
-                        }
-                        let _ = SetForegroundWindow(target);
-                    }
-                    refresh_windows(state);
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-                return LRESULT(0);
-            }
-            if let Some(ppath) = state.drag_pinned.take() {
-                // Snapshot drag state BEFORE ReleaseCapture()!
-                let was_dragging = std::mem::replace(&mut state.dragging, false);
-                let order_dirty = std::mem::replace(&mut state.pinned_order_dirty, false);
-                let _ = ReleaseCapture();
-                if was_dragging {
-                    if order_dirty {
-                        save_pinned_order_from_taskbar(
-                            state.main_hwnd,
-                            state.settings.pinned_apps.clone(),
-                        );
-                    }
-                } else {
-                    hide_all_flyouts(state);
-                    open_shell_target(&ppath.to_string_lossy());
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-                return LRESULT(0);
-            }
-            if let Some(dpid) = state.drag_pid.take() {
-                // CRITICAL: Snapshot `state.dragging` & `state.drag_hwnd` BEFORE `ReleaseCapture()`!
-                // Win32 `ReleaseCapture()` synchronously sends `WM_CAPTURECHANGED`, which clears `state.dragging = false`!
+            if let Some(drag_tgt) = state.drag_target.take() {
+                // CRITICAL: Snapshot `state.dragging` & `state.layout_order_dirty` BEFORE `ReleaseCapture()`!
+                // Win32 `ReleaseCapture()` synchronously dispatches `WM_CAPTURECHANGED`, which clears `state.dragging`.
                 let was_dragging = state.dragging;
-                let click_target = finish_taskbar_button_gesture(&mut state.dragging, &mut state.drag_hwnd);
-                let _ = ReleaseCapture();
-                if was_dragging && !state.anim_active {
-                    state.anim_active = true;
-                    let _ = SetTimer(hwnd, 6, 16, None);
-                }
-                if let Some(target) = click_target {
-                    // If this app has 2+ open windows, show a glass window-switcher list on click!
-                    let multi_wins: Option<Vec<(HWND, String)>> = state
-                        .groups
-                        .iter()
-                        .find(|g| g.pid == dpid && g.windows.len() > 1)
-                        .map(|g| g.windows.clone());
+                let order_dirty = std::mem::replace(&mut state.layout_order_dirty, false);
 
-                    if let Some(wins) = multi_wins {
-                        let was_vis = IsWindowVisible(state.tm_hwnd).as_bool();
-                        hide_all_flyouts(state);
-                        if !was_vis {
-                            let fg = GetForegroundWindow();
-                            let mut items: Vec<TmItem> = Vec::with_capacity(wins.len() + 1);
-                            for (wh, wt) in wins.iter().take(14) {
-                                let short: String = wt.chars().take(28).collect();
-                                let prefix = if *wh == fg { "● " } else { "○ " };
-                                items.push(TmItem {
-                                    label: format!("{}{}", prefix, if short.is_empty() { "Окно" } else { &short }),
-                                    danger: false,
-                                    action: TmAction::Restore(*wh),
-                                });
+                match drag_tgt {
+                    DragTarget::Divider { .. } => {
+                        state.dragging = false;
+                        let _ = ReleaseCapture();
+                        if was_dragging {
+                            if order_dirty {
+                                persist_taskbar_layout(state);
                             }
-                            let all_hwnds: Vec<HWND> = wins.iter().map(|(wh, _)| *wh).collect();
-                            items.push(TmItem {
-                                label: format!("Закрыть все окна ({})", all_hwnds.len()),
-                                danger: true,
-                                action: TmAction::CloseAll(all_hwnds),
-                            });
-                            let mut tb_rect = RECT::default();
-                            let _ = GetWindowRect(hwnd, &mut tb_rect);
-                            let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                            show_task_menu(state.tm_hwnd, tb_rect.left + click_x, tb_rect.top, items);
-                        }
-                    } else {
-                        hide_all_flyouts(state);
-                        let fg = GetForegroundWindow();
-                        if !IsWindowVisible(target).as_bool() {
-                            let _ = ShowWindow(target, SW_SHOW);
-                            let _ = SetForegroundWindow(target);
-                        } else if target == fg && !IsIconic(target).as_bool() {
-                            if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                                let _ = ShowWindow(target, SW_HIDE);
-                            } else {
-                                let _ = ShowWindow(target, SW_MINIMIZE);
+                            if !state.anim_active {
+                                state.anim_active = true;
+                                let _ = SetTimer(hwnd, 6, 16, None);
                             }
                         } else {
-                            if IsIconic(target).as_bool() {
-                                let _ = ShowWindow(target, SW_RESTORE);
-                            }
-                            let _ = SetForegroundWindow(target);
-                            SwitchToThisWindow(target, true);
+                            hide_all_flyouts(state);
                         }
-                        refresh_windows(state);
+                    }
+                    DragTarget::PinnedUnrunning { path, .. } => {
+                        state.dragging = false;
+                        let _ = ReleaseCapture();
+                        if was_dragging {
+                            if order_dirty {
+                                persist_taskbar_layout(state);
+                            }
+                            if !state.anim_active {
+                                state.anim_active = true;
+                                let _ = SetTimer(hwnd, 6, 16, None);
+                            }
+                        } else {
+                            hide_all_flyouts(state);
+                            open_shell_target(&path.to_string_lossy());
+                        }
+                    }
+                    DragTarget::SelfExplorer { hwnd: mut target_h } => {
+                        let click_target =
+                            finish_taskbar_button_gesture(&mut state.dragging, &mut target_h);
+                        let _ = ReleaseCapture();
+                        if was_dragging {
+                            if order_dirty {
+                                persist_taskbar_layout(state);
+                            }
+                            if !state.anim_active {
+                                state.anim_active = true;
+                                let _ = SetTimer(hwnd, 6, 16, None);
+                            }
+                        } else if let Some(target) = click_target {
+                            hide_all_flyouts(state);
+                            let fg = GetForegroundWindow();
+                            if !IsWindowVisible(target).as_bool() {
+                                let _ = ShowWindow(target, SW_SHOW);
+                                let _ = SetForegroundWindow(target);
+                            } else if target == fg && !IsIconic(target).as_bool() {
+                                if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                                    let _ = ShowWindow(target, SW_HIDE);
+                                } else {
+                                    let _ = ShowWindow(target, SW_MINIMIZE);
+                                }
+                            } else {
+                                if IsIconic(target).as_bool() {
+                                    let _ = ShowWindow(target, SW_RESTORE);
+                                }
+                                let _ = SetForegroundWindow(target);
+                            }
+                            refresh_windows(state);
+                        }
+                    }
+                    DragTarget::Running { pid: dpid, hwnd: mut target_h }
+                    | DragTarget::PinnedRunning { pid: dpid, hwnd: mut target_h, .. } => {
+                        let click_target =
+                            finish_taskbar_button_gesture(&mut state.dragging, &mut target_h);
+                        let _ = ReleaseCapture();
+                        if was_dragging {
+                            if order_dirty {
+                                persist_taskbar_layout(state);
+                            }
+                            if !state.anim_active {
+                                state.anim_active = true;
+                                let _ = SetTimer(hwnd, 6, 16, None);
+                            }
+                        } else if let Some(target) = click_target {
+                            // If this app has 2+ open windows, show a glass window-switcher list on click!
+                            let multi_wins: Option<Vec<(HWND, String)>> = state
+                                .groups
+                                .iter()
+                                .find(|g| g.pid == dpid && g.windows.len() > 1)
+                                .map(|g| g.windows.clone());
+
+                            if let Some(wins) = multi_wins {
+                                let was_vis = IsWindowVisible(state.tm_hwnd).as_bool();
+                                hide_all_flyouts(state);
+                                if !was_vis {
+                                    let fg = GetForegroundWindow();
+                                    let mut items: Vec<TmItem> = Vec::with_capacity(wins.len() + 1);
+                                    for (wh, wt) in wins.iter().take(14) {
+                                        let short: String = wt.chars().take(28).collect();
+                                        let prefix = if *wh == fg { "● " } else { "○ " };
+                                        items.push(TmItem {
+                                            label: format!(
+                                                "{}{}",
+                                                prefix,
+                                                if short.is_empty() { "Окно" } else { &short }
+                                            ),
+                                            danger: false,
+                                            action: TmAction::Restore(*wh),
+                                        });
+                                    }
+                                    let all_hwnds: Vec<HWND> = wins.iter().map(|(wh, _)| *wh).collect();
+                                    items.push(TmItem {
+                                        label: format!("Закрыть все окна ({})", all_hwnds.len()),
+                                        danger: true,
+                                        action: TmAction::CloseAll(all_hwnds),
+                                    });
+                                    let mut tb_rect = RECT::default();
+                                    let _ = GetWindowRect(hwnd, &mut tb_rect);
+                                    let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                                    show_task_menu(
+                                        state.tm_hwnd,
+                                        tb_rect.left + click_x,
+                                        tb_rect.top,
+                                        items,
+                                    );
+                                }
+                            } else {
+                                hide_all_flyouts(state);
+                                let fg = GetForegroundWindow();
+                                if !IsWindowVisible(target).as_bool() {
+                                    let _ = ShowWindow(target, SW_SHOW);
+                                    let _ = SetForegroundWindow(target);
+                                } else if target == fg && !IsIconic(target).as_bool() {
+                                    if target == state.main_hwnd && state.settings.hide_windows_taskbar {
+                                        let _ = ShowWindow(target, SW_HIDE);
+                                    } else {
+                                        let _ = ShowWindow(target, SW_MINIMIZE);
+                                    }
+                                } else {
+                                    if IsIconic(target).as_bool() {
+                                        let _ = ShowWindow(target, SW_RESTORE);
+                                    }
+                                    let _ = SetForegroundWindow(target);
+                                    SwitchToThisWindow(target, true);
+                                }
+                                refresh_windows(state);
+                            }
+                        }
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
@@ -4597,16 +5543,26 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            // Middle-click on an app icon closes that window cleanly
+            // Middle-click on an app icon closes that window; middle-click on a divider removes it!
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let mut hit_act = None;
             for hit in &state.hits {
                 if x >= hit.left && x <= hit.right {
-                    if let TaskAction::ActivateWindow { hwnd: target, is_self, .. } = hit.action {
+                    hit_act = Some(hit.action.clone());
+                    break;
+                }
+            }
+            if let Some(act) = hit_act {
+                match act {
+                    TaskAction::ActivateWindow { hwnd: target, is_self, .. } => {
                         if !is_self && target != state.main_hwnd {
                             let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                     }
-                    break;
+                    TaskAction::Divider { id, .. } => {
+                        remove_divider_from_menu(hwnd, id);
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -4627,20 +5583,30 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let screen_x = tb_rect.left + phys_x as i32;
 
             let items: Vec<TmItem> = match chosen {
-                Some(TaskAction::ActivateWindow { hwnd: target, pid, is_self }) => {
+                Some(TaskAction::ActivateWindow {
+                    hwnd: target,
+                    pid,
+                    is_self,
+                    live_idx,
+                    ..
+                }) => {
                     let mut v = Vec::new();
-                    let grp_title = state
-                        .groups
-                        .iter()
-                        .find(|g| g.primary_hwnd == target)
+                    let grp_opt = state.groups.iter().find(|g| g.primary_hwnd == target);
+                    let grp_title = grp_opt
                         .map(|g| {
-                            let proc_name = get_process_exe_path(pid)
+                            let proc_name = g
+                                .exe_path
+                                .as_ref()
                                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
                                 .unwrap_or_default();
                             if proc_name.is_empty() {
                                 g.title.chars().take(28).collect::<String>()
                             } else {
-                                format!("{} — {}", proc_name, g.title.chars().take(20).collect::<String>())
+                                format!(
+                                    "{} — {}",
+                                    proc_name,
+                                    g.title.chars().take(20).collect::<String>()
+                                )
                             }
                         })
                         .unwrap_or_else(|| "Окно приложения".to_string());
@@ -4662,12 +5628,19 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let ex = GetWindowLongW(target, GWL_EXSTYLE) as u32;
                     let is_top = (ex & WS_EX_TOPMOST.0) != 0;
                     v.push(TmItem {
-                        label: if is_top { "✓ Поверх всех окон".to_string() } else { "Поверх всех окон".to_string() },
+                        label: if is_top {
+                            "✓ Поверх всех окон".to_string()
+                        } else {
+                            "Поверх всех окон".to_string()
+                        },
                         danger: false,
                         action: TmAction::ToggleTopMost(target),
                     });
                     if !is_self && pid != 0 {
-                        if let Some(exe_path) = get_process_exe_path(pid) {
+                        let exe_opt = grp_opt
+                            .and_then(|g| g.exe_path.clone())
+                            .or_else(|| get_process_exe_path(pid));
+                        if let Some(exe_path) = exe_opt {
                             let exe_str = exe_path.to_string_lossy().to_string();
                             let is_pinned = state
                                 .settings
@@ -4690,6 +5663,11 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             });
                         }
                     }
+                    v.push(TmItem {
+                        label: "➕ Разделитель справа".to_string(),
+                        danger: false,
+                        action: TmAction::InsertDividerAfterSlot(live_idx),
+                    });
                     if !is_self {
                         v.push(TmItem {
                             label: "Закрыть окно".to_string(),
@@ -4706,7 +5684,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     v
                 }
-                Some(TaskAction::LaunchPinned(path)) => {
+                Some(TaskAction::LaunchPinned { path, live_idx }) => {
                     let exe_str = path.to_string_lossy().to_string();
                     vec![
                         TmItem {
@@ -4720,11 +5698,43 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             action: TmAction::OpenExeFolder(path),
                         },
                         TmItem {
+                            label: "➕ Разделитель справа".to_string(),
+                            danger: false,
+                            action: TmAction::InsertDividerAfterSlot(live_idx),
+                        },
+                        TmItem {
                             label: "Открепить от панели".to_string(),
                             danger: true,
                             action: TmAction::TogglePin(exe_str),
                         },
                     ]
+                }
+                Some(TaskAction::Divider { id, live_idx }) => {
+                    let div_cnt = state
+                        .live_slots
+                        .iter()
+                        .filter(|s| matches!(s, LiveSlot::Divider(_)))
+                        .count();
+                    let mut v = vec![
+                        TmItem {
+                            label: "➕ Добавить разделитель рядом".to_string(),
+                            danger: false,
+                            action: TmAction::InsertDividerAfterSlot(live_idx),
+                        },
+                        TmItem {
+                            label: "🗑 Удалить разделитель".to_string(),
+                            danger: true,
+                            action: TmAction::RemoveDivider(id),
+                        },
+                    ];
+                    if div_cnt > 1 {
+                        v.push(TmItem {
+                            label: format!("🗑 Удалить все разделители ({})", div_cnt),
+                            danger: true,
+                            action: TmAction::ClearAllDividers,
+                        });
+                    }
+                    v
                 }
                 Some(TaskAction::TrayIconClick(entry)) => {
                     if entry.source == TrayIconSource::BackgroundApp || entry.callback_msg == 0 {
@@ -4787,6 +5797,11 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 _ => {
                     vec![
+                        TmItem {
+                            label: "➕ Добавить разделитель значков".to_string(),
+                            danger: false,
+                            action: TmAction::AddDividerAtX(x),
+                        },
                         TmItem {
                             label: "✂ Скриншот области (Rust Shot)".to_string(),
                             danger: false,
@@ -4942,39 +5957,49 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     TaskAction::ShowDesktop => {
                         toggle_show_desktop_state(state);
                     }
-                    TaskAction::LaunchPinned(path) => {
-                        state.drag_pid = None;
-                        state.drag_self = false;
-                        state.drag_pinned = Some(path);
+                    TaskAction::LaunchPinned { path, .. } => {
+                        let path_low = path.to_string_lossy().to_lowercase();
+                        state.drag_target = Some(DragTarget::PinnedUnrunning { path, path_low });
                         state.drag_start_x = x;
                         state.drag_cur_x = x;
                         state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
                         state.dragging = false;
-                        state.pinned_order_dirty = false;
+                        state.layout_order_dirty = false;
                         SetCapture(hwnd);
                     }
-                    TaskAction::ActivateWindow { hwnd: target, pid, is_self } => {
-                        state.drag_pinned = None;
-                        state.pinned_order_dirty = false;
-                        if !is_self && pid != 0 {
-                            state.drag_self = false;
-                            state.drag_pid = Some(pid);
-                            state.drag_hwnd = target;
-                            state.drag_start_x = x;
-                            state.drag_cur_x = x;
-                            state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
-                            state.dragging = false;
-                            SetCapture(hwnd);
+                    TaskAction::Divider { id, .. } => {
+                        state.drag_target = Some(DragTarget::Divider { id });
+                        state.drag_start_x = x;
+                        state.drag_cur_x = x;
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.dragging = false;
+                        state.layout_order_dirty = false;
+                        SetCapture(hwnd);
+                    }
+                    TaskAction::ActivateWindow {
+                        hwnd: target,
+                        pid,
+                        is_self,
+                        pinned_path_low,
+                        ..
+                    } => {
+                        state.drag_target = Some(if is_self {
+                            DragTarget::SelfExplorer { hwnd: target }
+                        } else if let Some(path_low) = pinned_path_low {
+                            DragTarget::PinnedRunning {
+                                path_low,
+                                pid,
+                                hwnd: target,
+                            }
                         } else {
-                            state.drag_pid = None;
-                            state.drag_self = true;
-                            state.drag_hwnd = target;
-                            state.drag_start_x = x;
-                            state.drag_cur_x = x;
-                            state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
-                            state.dragging = false;
-                            SetCapture(hwnd);
-                        }
+                            DragTarget::Running { pid, hwnd: target }
+                        });
+                        state.drag_start_x = x;
+                        state.drag_cur_x = x;
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.dragging = false;
+                        state.layout_order_dirty = false;
+                        SetCapture(hwnd);
                     }
                     TaskAction::OpenSettings => {
                         hide_all_flyouts(state);
@@ -5597,5 +6622,173 @@ mod tests {
         let mut click_hwnd = dummy_hwnd;
         let target = finish_taskbar_button_gesture(&mut dragging_click, &mut click_hwnd);
         assert_eq!(target, Some(dummy_hwnd));
+    }
+
+    fn dummy_group(pid: u32, exe: &str, is_self: bool) -> TaskGroup {
+        let exe_path = if exe.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(exe))
+        };
+        let exe_path_low = exe.to_lowercase();
+        let exe_name_low = exe_path
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        TaskGroup {
+            primary_hwnd: HWND(pid as usize as *mut c_void),
+            pid,
+            exe_path,
+            exe_path_low,
+            exe_name_low,
+            count: 1,
+            title: exe.to_string(),
+            windows: Vec::new(),
+            active: false,
+            hicon: 0,
+            hicon_small: 0,
+            hicon_is_dynamic: false,
+            dynamic_icon_hicon: 0,
+            dynamic_icon_hash: 0,
+            unread_count: 0,
+            has_window_icon_badge: false,
+            has_tray_alert: false,
+            is_self,
+        }
+    }
+
+    #[test]
+    fn pinned_and_running_apps_stay_inside_their_divider_blocks_across_launch_and_exit() {
+        let mut slots = vec![
+            LiveSlot::SelfExplorer,
+            LiveSlot::Divider(1),
+            LiveSlot::Pinned {
+                path: "C:\\Apps\\Firefox.exe".to_string(),
+                path_low: "c:\\apps\\firefox.exe".to_string(),
+            },
+            LiveSlot::Divider(2),
+            LiveSlot::GhostRun {
+                exe_low: "c:\\games\\steam\\steam.exe".to_string(),
+            },
+            LiveSlot::Pinned {
+                path: "C:\\Apps\\Telegram.exe".to_string(),
+                path_low: "c:\\apps\\telegram.exe".to_string(),
+            },
+        ];
+        let mut bound = HashMap::new();
+
+        // Launch Firefox (pinned in Block 1), Steam (unpinned but remembered in Block 2), and Notepad (brand new)
+        let groups = vec![
+            dummy_group(0, "", true),
+            dummy_group(101, "C:\\Apps\\Firefox.exe", false),
+            dummy_group(202, "C:\\Games\\Steam\\steam.exe", false),
+            dummy_group(303, "C:\\Windows\\notepad.exe", false),
+        ];
+        reconcile_slots_core(&mut slots, &mut bound, &groups);
+
+        // Firefox stays in-place between Divider(1) and Divider(2) without creating a duplicate Running slot!
+        assert_eq!(bound.get("c:\\apps\\firefox.exe"), Some(&101));
+        assert_eq!(
+            slots,
+            vec![
+                LiveSlot::SelfExplorer,
+                LiveSlot::Divider(1),
+                LiveSlot::Pinned {
+                    path: "C:\\Apps\\Firefox.exe".to_string(),
+                    path_low: "c:\\apps\\firefox.exe".to_string(),
+                },
+                LiveSlot::Divider(2),
+                LiveSlot::Running {
+                    pid: 202,
+                    exe_low: "c:\\games\\steam\\steam.exe".to_string(),
+                },
+                LiveSlot::Pinned {
+                    path: "C:\\Apps\\Telegram.exe".to_string(),
+                    path_low: "c:\\apps\\telegram.exe".to_string(),
+                },
+                LiveSlot::Running {
+                    pid: 303,
+                    exe_low: "c:\\windows\\notepad.exe".to_string(),
+                },
+            ]
+        );
+
+        // Close Steam -> converts back to invisible GhostRun in Block 2 so next launch returns to Block 2!
+        let groups_after_exit = vec![
+            dummy_group(0, "", true),
+            dummy_group(101, "C:\\Apps\\Firefox.exe", false),
+            dummy_group(303, "C:\\Windows\\notepad.exe", false),
+        ];
+        reconcile_slots_core(&mut slots, &mut bound, &groups_after_exit);
+        assert!(matches!(&slots[4], LiveSlot::GhostRun { exe_low } if exe_low == "c:\\games\\steam\\steam.exe"));
+        assert!(!slots[4].is_visible());
+    }
+
+    #[test]
+    fn heterogeneous_drag_reorder_moves_icons_and_dividers_without_oscillation() {
+        // Test wide 148px title-mode items crossing a thin 16px divider and vice-versa!
+        let item_w = 148.0;
+        let mut slots = vec![
+            LiveSlot::SelfExplorer,
+            LiveSlot::Divider(1),
+            LiveSlot::Running {
+                pid: 500,
+                exe_low: "c:\\apps\\code.exe".to_string(),
+            },
+        ];
+
+        // 1. Drag SelfExplorer (148px) right across Divider(1) (16px):
+        // Threshold = 0.0 + (16.0 + 6.0) * 0.5 + 1.5 = 12.5
+        let drag_self = DragTarget::SelfExplorer {
+            hwnd: HWND::default(),
+        };
+        assert!(reorder_visible_live_slots(
+            &mut slots,
+            0.0,
+            10,
+            item_w,
+            &drag_self,
+            14.0,
+        ));
+        assert_eq!(slots[0], LiveSlot::Divider(1));
+        assert_eq!(slots[1], LiveSlot::SelfExplorer);
+
+        // Holding cursor stationary at drag_left = 14.0 must NOT oscillate back!
+        assert!(!reorder_visible_live_slots(
+            &mut slots,
+            0.0,
+            10,
+            item_w,
+            &drag_self,
+            14.0,
+        ));
+        assert_eq!(slots[0], LiveSlot::Divider(1));
+        assert_eq!(slots[1], LiveSlot::SelfExplorer);
+
+        // 2. Drag Divider(1) (16px) right across BOTH SelfExplorer (148px) and Running(500) (148px) in one sweep!
+        let drag_div = DragTarget::Divider { id: 1 };
+        assert!(reorder_visible_live_slots(
+            &mut slots,
+            0.0,
+            10,
+            item_w,
+            &drag_div,
+            280.0,
+        ));
+        assert_eq!(
+            slots,
+            vec![
+                LiveSlot::SelfExplorer,
+                LiveSlot::Running {
+                    pid: 500,
+                    exe_low: "c:\\apps\\code.exe".to_string(),
+                },
+                LiveSlot::Divider(1),
+            ]
+        );
+
+        let (pins, layout) = serialize_live_slots(&slots);
+        assert!(pins.is_empty());
+        assert_eq!(layout, vec!["__SELF__", "run:c:\\apps\\code.exe", "|:1"]);
     }
 }

@@ -2388,25 +2388,11 @@ pub fn toggle_media_only_patefon_from_taskbar(main_hwnd: HWND) {
     }
 }
 
-pub fn toggle_pin_app_from_taskbar(main_hwnd: HWND, exe_path: String) {
-    if main_hwnd.0.is_null() {
-        return;
-    }
-    unsafe {
-        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
-        if !ptr.is_null() {
-            let st = &mut *ptr;
-            if let Some(pos) = st.settings.pinned_apps.iter().position(|p| p.eq_ignore_ascii_case(&exe_path)) {
-                st.settings.pinned_apps.remove(pos);
-            } else {
-                st.settings.pinned_apps.push(exe_path);
-            }
-            st.sync_settings(main_hwnd);
-        }
-    }
-}
-
-pub fn save_pinned_order_from_taskbar(main_hwnd: HWND, pinned_apps: Vec<String>) {
+pub fn save_taskbar_layout_from_taskbar(
+    main_hwnd: HWND,
+    pinned_apps: Vec<String>,
+    taskbar_layout: Vec<String>,
+) {
     if main_hwnd.0.is_null() {
         return;
     }
@@ -2415,7 +2401,41 @@ pub fn save_pinned_order_from_taskbar(main_hwnd: HWND, pinned_apps: Vec<String>)
         if !ptr.is_null() {
             let st = &mut *ptr;
             st.settings.pinned_apps = pinned_apps;
+            st.settings.taskbar_layout = taskbar_layout;
+            st.settings.normalize_taskbar_layout();
             st.settings.save();
+            sync_settings_window(
+                st.settings_hwnd,
+                &st.settings,
+                &st.update_label,
+                st.pending_release.is_some(),
+            );
+        }
+    }
+}
+
+pub fn trigger_add_taskbar_divider(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let tb = (*ptr).taskbar_hwnd;
+            crate::taskbar::append_divider_from_settings(tb);
+        }
+    }
+}
+
+pub fn trigger_clear_taskbar_dividers(main_hwnd: HWND) {
+    if main_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ptr = GetWindowLongPtrW(main_hwnd, GWLP_USERDATA) as *mut AppState;
+        if !ptr.is_null() {
+            let tb = (*ptr).taskbar_hwnd;
+            crate::taskbar::clear_all_dividers_from_menu(tb);
         }
     }
 }

@@ -19,13 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::punto::trigger_convert_selection_or_word;
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::{cycle_keyboard_layout, kill_process_by_pid, open_shell_target};
-use crate::taskbar::{set_weather_city_from_menu, toggle_show_desktop};
+use crate::taskbar::{
+    add_divider_at_x_from_menu, clear_all_dividers_from_menu, insert_divider_after_from_menu,
+    remove_divider_from_menu, set_weather_city_from_menu, toggle_pin_from_taskbar_menu,
+    toggle_show_desktop,
+};
 use crate::window::{
-    navigate_from_taskbar, toggle_pin_app_from_taskbar, toggle_punto_auto_from_taskbar,
-    toggle_settings_from_taskbar, toggle_taskbar_compact_from_taskbar,
-    toggle_taskbar_style_from_taskbar, trigger_region_shot_from_taskbar,
-    trigger_relaunch_admin_from_taskbar, trigger_restore_desktop_icons,
-    trigger_rollback_from_taskbar, trigger_save_desktop_icons,
+    navigate_from_taskbar, toggle_punto_auto_from_taskbar, toggle_settings_from_taskbar,
+    toggle_taskbar_compact_from_taskbar, toggle_taskbar_style_from_taskbar,
+    trigger_region_shot_from_taskbar, trigger_relaunch_admin_from_taskbar,
+    trigger_restore_desktop_icons, trigger_rollback_from_taskbar, trigger_save_desktop_icons,
 };
 
 #[derive(Clone)]
@@ -53,6 +56,10 @@ pub enum TmAction {
     PuntoConvert(HWND),
     TogglePuntoAuto,
     SetWeatherCity(String),
+    AddDividerAtX(f32),
+    InsertDividerAfterSlot(usize),
+    RemoveDivider(u32),
+    ClearAllDividers,
 }
 
 #[derive(Clone)]
@@ -431,7 +438,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     TmAction::TogglePin(exe) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        toggle_pin_app_from_taskbar(st.main_hwnd, exe);
+                        toggle_pin_from_taskbar_menu(st.tb_hwnd, exe);
                     }
                     TmAction::OpenExeFolder(path) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -521,6 +528,22 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::SetWeatherCity(city) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         set_weather_city_from_menu(st.tb_hwnd, city);
+                    }
+                    TmAction::AddDividerAtX(click_x) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        add_divider_at_x_from_menu(st.tb_hwnd, click_x);
+                    }
+                    TmAction::InsertDividerAfterSlot(slot_idx) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        insert_divider_after_from_menu(st.tb_hwnd, slot_idx);
+                    }
+                    TmAction::RemoveDivider(div_id) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        remove_divider_from_menu(st.tb_hwnd, div_id);
+                    }
+                    TmAction::ClearAllDividers => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        clear_all_dividers_from_menu(st.tb_hwnd);
                     }
                 }
             }

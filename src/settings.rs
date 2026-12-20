@@ -321,6 +321,7 @@ pub struct AppSettings {
     pub shot_hotkey_mods: u32,
     pub shot_hotkey_vk: u32,
     pub pinned_apps: Vec<String>,
+    pub taskbar_layout: Vec<String>,
 }
 
 pub fn format_hotkey_label(mods: u32, vk: u32, default_label: &str) -> String {
@@ -405,6 +406,7 @@ impl Default for AppSettings {
             shot_hotkey_mods: 0,
             shot_hotkey_vk: 0x2C, // VK_SNAPSHOT (PrintScreen)
             pinned_apps: Vec::new(),
+            taskbar_layout: Vec::new(),
         }
     }
 }
@@ -415,14 +417,141 @@ impl AppSettings {
             .map(|p| PathBuf::from(p).join("rust-explorer").join("config_v2.ini"))
     }
 
+    pub fn is_layout_divider_token(tok: &str) -> Option<u32> {
+        let t = tok.trim();
+        if t == "|" {
+            return Some(0);
+        }
+        if let Some(rest) = t.strip_prefix("|:") {
+            return Some(rest.trim().parse::<u32>().unwrap_or(0));
+        }
+        None
+    }
+
+    pub fn divider_count(&self) -> usize {
+        self.taskbar_layout
+            .iter()
+            .filter(|t| Self::is_layout_divider_token(t).is_some())
+            .count()
+    }
+
+    pub fn next_divider_id(&self) -> u32 {
+        let max_id = self
+            .taskbar_layout
+            .iter()
+            .filter_map(|t| Self::is_layout_divider_token(t))
+            .max()
+            .unwrap_or(0);
+        max_id.saturating_add(1).max(1)
+    }
+
+    pub fn normalize_taskbar_layout(&mut self) {
+        // Deduplicate pinned_apps case-insensitively (ignoring empty strings)
+        let mut clean_pins: Vec<String> = Vec::with_capacity(self.pinned_apps.len());
+        for p in &self.pinned_apps {
+            let trimmed = p.trim();
+            if !trimmed.is_empty()
+                && Self::is_layout_divider_token(trimmed).is_none()
+                && !trimmed.eq_ignore_ascii_case("__SELF__")
+                && !clean_pins.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                clean_pins.push(trimmed.to_string());
+            }
+        }
+        self.pinned_apps = clean_pins;
+
+        let was_empty = self.taskbar_layout.is_empty();
+        let mut out: Vec<String> = Vec::with_capacity(self.taskbar_layout.len() + self.pinned_apps.len() + 2);
+        let mut has_self = false;
+        let mut used_div_ids: Vec<u32> = Vec::new();
+        let mut next_div: u32 = 1;
+        let mut seen_pins_low: Vec<String> = Vec::new();
+        let mut seen_runs_low: Vec<String> = Vec::new();
+
+        for raw in &self.taskbar_layout {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("__SELF__") {
+                if !has_self {
+                    has_self = true;
+                    out.push("__SELF__".to_string());
+                }
+            } else if let Some(parsed_id) = Self::is_layout_divider_token(tok) {
+                let mut id = if parsed_id > 0 && !used_div_ids.contains(&parsed_id) {
+                    parsed_id
+                } else {
+                    while used_div_ids.contains(&next_div) {
+                        next_div += 1;
+                    }
+                    next_div
+                };
+                if id == 0 {
+                    id = 1;
+                }
+                used_div_ids.push(id);
+                next_div = next_div.max(id.saturating_add(1));
+                out.push(format!("|:{}", id));
+            } else if let Some(pin_raw) = tok.strip_prefix("pin:") {
+                let p = pin_raw.trim();
+                if let Some(canon) = self.pinned_apps.iter().find(|x| x.eq_ignore_ascii_case(p)) {
+                    let low = canon.to_lowercase();
+                    if !seen_pins_low.contains(&low) {
+                        seen_pins_low.push(low);
+                        out.push(format!("pin:{}", canon));
+                    }
+                }
+            } else if let Some(run_raw) = tok.strip_prefix("run:") {
+                let low = run_raw.trim().to_lowercase();
+                if !low.is_empty()
+                    && !self.pinned_apps.iter().any(|x| x.eq_ignore_ascii_case(&low))
+                    && !seen_runs_low.contains(&low)
+                    && seen_runs_low.len() < 64
+                {
+                    seen_runs_low.push(low.clone());
+                    out.push(format!("run:{}", low));
+                }
+            }
+        }
+
+        // Append any pinned_apps not yet represented in taskbar_layout
+        for p in &self.pinned_apps {
+            let low = p.to_lowercase();
+            if !seen_pins_low.contains(&low) {
+                seen_pins_low.push(low);
+                out.push(format!("pin:{}", p));
+            }
+        }
+
+        if !has_self {
+            if was_empty {
+                // Preserve exact v0.7.5 visual order on upgrade: pinned apps first, then Rust Explorer
+                out.push("__SELF__".to_string());
+            } else {
+                out.insert(0, "__SELF__".to_string());
+            }
+        }
+
+        self.taskbar_layout = out;
+    }
+
     pub fn load() -> Self {
-        let mut s = Self::default();
         let Some(path) = Self::config_path() else {
+            let mut s = Self::default();
+            s.normalize_taskbar_layout();
             return s;
         };
         let Ok(content) = std::fs::read_to_string(path) else {
+            let mut s = Self::default();
+            s.normalize_taskbar_layout();
             return s;
         };
+        Self::parse_ini(&content)
+    }
+
+    pub fn parse_ini(content: &str) -> Self {
+        let mut s = Self::default();
         for line in content.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim();
@@ -540,24 +669,27 @@ impl AppSettings {
                         }
                     }
                     "pinned_app" => {
-                        if !v.is_empty() && !s.pinned_apps.iter().any(|p| p.eq_ignore_ascii_case(v)) {
+                        if !v.is_empty()
+                            && Self::is_layout_divider_token(v).is_none()
+                            && !s.pinned_apps.iter().any(|p| p.eq_ignore_ascii_case(v))
+                        {
                             s.pinned_apps.push(v.to_string());
+                        }
+                    }
+                    "taskbar_item" => {
+                        if !v.is_empty() {
+                            s.taskbar_layout.push(v.to_string());
                         }
                     }
                     _ => {}
                 }
             }
         }
+        s.normalize_taskbar_layout();
         s
     }
 
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    pub fn to_ini_string(&self) -> String {
         let style = match self.taskbar_style {
             TaskbarStyle::FullWidth => "full",
             TaskbarStyle::FloatingDock => "dock",
@@ -613,6 +745,11 @@ impl AppSettings {
             data.push_str(p);
             data.push('\n');
         }
+        for item in &self.taskbar_layout {
+            data.push_str("taskbar_item=");
+            data.push_str(item);
+            data.push('\n');
+        }
         let _ = std::fmt::Write::write_fmt(&mut data, format_args!("dual_pane={}\n", self.dual_pane));
         if !self.drive_views.is_empty() {
             let encoded: Vec<String> = self
@@ -641,7 +778,17 @@ impl AppSettings {
             data.push_str(&encoded.join(","));
             data.push('\n');
         }
-        let _ = std::fs::write(path, data);
+        data
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, self.to_ini_string());
     }
 
     pub fn drive_letter_of(path: &Path) -> Option<char> {
@@ -781,6 +928,55 @@ mod tests {
         assert_eq!(
             s.sort_for_path(Path::new("C:\\Any"), SortColumn::Name, true),
             (SortColumn::Name, true)
+        );
+    }
+
+    #[test]
+    fn taskbar_layout_dividers_and_blocks_roundtrip_and_upgrade_cleanly() {
+        // 1. Legacy v0.7.5 config without taskbar_item= lines upgrades cleanly
+        let legacy_ini = "pinned_app=C:\\Apps\\Firefox.exe\npinned_app=C:\\Apps\\Telegram.exe\n";
+        let upgraded = AppSettings::parse_ini(legacy_ini);
+        assert_eq!(
+            upgraded.pinned_apps,
+            vec!["C:\\Apps\\Firefox.exe", "C:\\Apps\\Telegram.exe"]
+        );
+        assert_eq!(
+            upgraded.taskbar_layout,
+            vec![
+                "pin:C:\\Apps\\Firefox.exe",
+                "pin:C:\\Apps\\Telegram.exe",
+                "__SELF__"
+            ]
+        );
+        assert_eq!(upgraded.divider_count(), 0);
+
+        // 2. Multiple dividers, pinned blocks, and remembered unpinned app slots roundtrip intact
+        let mut s = upgraded;
+        s.taskbar_layout = vec![
+            "__SELF__".to_string(),
+            "|:1".to_string(),
+            "pin:C:\\Apps\\Firefox.exe".to_string(),
+            "run:c:\\games\\steam\\steam.exe".to_string(),
+            "|".to_string(), // bare divider auto-normalizes to unique ID |:2
+            "pin:C:\\Apps\\Telegram.exe".to_string(),
+        ];
+        s.normalize_taskbar_layout();
+        assert_eq!(s.divider_count(), 2);
+        assert_eq!(s.next_divider_id(), 3);
+
+        let dumped = s.to_ini_string();
+        let reloaded = AppSettings::parse_ini(&dumped);
+        assert_eq!(reloaded.divider_count(), 2);
+        assert_eq!(
+            reloaded.taskbar_layout,
+            vec![
+                "__SELF__",
+                "|:1",
+                "pin:C:\\Apps\\Firefox.exe",
+                "run:c:\\games\\steam\\steam.exe",
+                "|:2",
+                "pin:C:\\Apps\\Telegram.exe",
+            ]
         );
     }
 }
