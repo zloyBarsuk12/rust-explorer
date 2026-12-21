@@ -106,9 +106,11 @@ fn poll_loop(shared: Arc<SharedState>) {
 
     let mut last_wake = 0u64;
     loop {
-        let snap = poll_all_devices(&mut cache, &mut razer_seq);
-        if let Ok(mut guard) = shared.snapshot.lock() {
-            *guard = snap;
+        if !crate::sys_controls::is_fullscreen_game_active() {
+            let snap = poll_all_devices(&mut cache, &mut razer_seq);
+            if let Ok(mut guard) = shared.snapshot.lock() {
+                *guard = snap;
+            }
         }
 
         if let Ok(mut w) = shared.wake_lock.lock() {

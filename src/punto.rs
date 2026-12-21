@@ -744,13 +744,6 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             let ev_ms = (kb.time as u64).max(1);
 
-            let fg_now = GetForegroundWindow().0 as isize;
-            let prev_fg = HOOK_LAST_FG.swap(fg_now, Ordering::Relaxed);
-            if prev_fg != 0 && prev_fg != fg_now {
-                // Foreground window changed (Alt+Tab, UAC, RDP switch) -> drop any cached hook down-times!
-                clear_all_hook_mod_timestamps();
-            }
-
             update_hook_modifier_timestamp(kb.vkCode, is_down, is_up, ev_ms);
 
             if is_up && kb.vkCode != 0 {
@@ -765,6 +758,36 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
 
             if is_down && !is_recording_active() {
+                // ZERO-SYSCALL FAST PATH FOR GAMES & NORMAL TYPING:
+                // Check atomic hotkey virtual keys & Punto auto-switch flag BEFORE calling
+                // GetForegroundWindow() or 11x GetAsyncKeyState() on every WASD keypress!
+                let vk_u32 = kb.vkCode;
+                let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
+                let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
+                let p_vk = if PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
+                    0
+                } else {
+                    PUNTO_HK_VK.load(Ordering::Relaxed)
+                };
+                let is_hotkey_candidate = vk_u32 == VK_SNAPSHOT.0 as u32
+                    || (s_vk != 0 && vk_u32 == s_vk)
+                    || (l_vk != 0 && vk_u32 == l_vk)
+                    || (p_vk != 0 && vk_u32 == p_vk);
+                let auto_typing_active = PUNTO_AUTO_ENABLED.load(Ordering::Relaxed)
+                    && !crate::sys_controls::is_fullscreen_game_active();
+
+                if !is_hotkey_candidate && !auto_typing_active {
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+
+                let fg_now = GetForegroundWindow().0 as isize;
+                let prev_fg = HOOK_LAST_FG.swap(fg_now, Ordering::Relaxed);
+                if prev_fg != 0 && prev_fg != fg_now {
+                    // Foreground window changed (Alt+Tab, UAC, RDP switch) -> drop any cached hook down-times!
+                    clear_all_hook_mod_timestamps();
+                    update_hook_modifier_timestamp(kb.vkCode, true, false, ev_ms);
+                }
+
                 let vk = VIRTUAL_KEY(kb.vkCode as u16);
                 let key_down = |k: VIRTUAL_KEY| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0;
                 let async_ctrl =
@@ -801,7 +824,6 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 //    so Windows 11 Snipping Tool / OneDrive / Yandex Disk / games / browser grabs can NEVER
                 //    steal PrintScreen or custom chords like Ctrl+Q!
                 if !win {
-                    let s_vk = SHOT_HK_VK.load(Ordering::Relaxed);
                     let s_mods = SHOT_HK_MODS.load(Ordering::Relaxed);
                     let custom_match = s_vk != 0 && kb.vkCode == s_vk && cur_mods == s_mods;
                     let prtsc_region = kb.vkCode == VK_SNAPSHOT.0 as u32 && cur_mods == 0;
@@ -833,7 +855,6 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
                 if !PUNTO_BUSY.load(Ordering::Relaxed) {
                     // 2. User-configured custom layout switch hotkey (e.g. CapsLock, F8, Ctrl+Space)
-                    let l_vk = LAYOUT_HK_VK.load(Ordering::Relaxed);
                     if l_vk != 0 && !win && kb.vkCode == l_vk && cur_mods == LAYOUT_HK_MODS.load(Ordering::Relaxed) {
                         SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
                         if alt {
@@ -853,23 +874,20 @@ unsafe extern "system" fn punto_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
 
                     // 3. User-configured Punto conversion hotkey (fallback if not registered via RegisterHotKey)
-                    if !PUNTO_HK_NATIVE.load(Ordering::Relaxed) {
-                        let p_vk = PUNTO_HK_VK.load(Ordering::Relaxed);
-                        if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
-                            SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
-                            if alt {
-                                tap_mask_menu();
-                            }
-                            trigger_convert_selection_or_word();
-                            return LRESULT(1);
+                    if p_vk != 0 && !win && kb.vkCode == p_vk && cur_mods == PUNTO_HK_MODS.load(Ordering::Relaxed) {
+                        SWALLOW_UP_VK.store(kb.vkCode, Ordering::Relaxed);
+                        if alt {
+                            tap_mask_menu();
                         }
+                        trigger_convert_selection_or_word();
+                        return LRESULT(1);
                     }
 
-                    if !PUNTO_AUTO_ENABLED.load(Ordering::Relaxed) {
+                    if !auto_typing_active {
                         return CallNextHookEx(None, code, wparam, lparam);
                     }
 
-                    let fg = GetForegroundWindow().0 as isize;
+                    let fg = fg_now;
                     if let Ok(mut buf) = WORD_BUF.try_lock() {
                         if buf.fg_hwnd != fg {
                             buf.fg_hwnd = fg;

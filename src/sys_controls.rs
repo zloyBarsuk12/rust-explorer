@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -256,8 +256,40 @@ static NOW_PLAYING: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
 static MEDIA_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static MEDIA_POLLER_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 static MEDIA_ONLY_PATEFON: AtomicBool = AtomicBool::new(true);
+static MEDIA_WIDGET_ENABLED: AtomicBool = AtomicBool::new(true);
+static FULLSCREEN_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_AUDIO_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
 static CACHED_AUDIO_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+static CACHED_PATEFON_HWND: AtomicIsize = AtomicIsize::new(0);
+static CACHED_PATEFON_PID: AtomicU32 = AtomicU32::new(0);
+static CACHED_PATEFON_AUDIO_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_PATEFON_MISS_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_fullscreen_game_active(active: bool) {
+    let prev = FULLSCREEN_GAME_ACTIVE.swap(active, Ordering::Relaxed);
+    if prev && !active {
+        // Exiting fullscreen game -> refresh media state promptly once taskbar returns
+        LAST_PATEFON_MISS_MS.store(0, Ordering::Relaxed);
+        if let Some(th) = MEDIA_POLLER_THREAD.get() {
+            th.unpark();
+        }
+    }
+}
+
+pub fn is_fullscreen_game_active() -> bool {
+    FULLSCREEN_GAME_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_media_widget_enabled(enabled: bool) {
+    let prev = MEDIA_WIDGET_ENABLED.swap(enabled, Ordering::Relaxed);
+    if !prev && enabled {
+        trigger_media_poll_now();
+    }
+}
+
+pub fn is_media_widget_enabled() -> bool {
+    MEDIA_WIDGET_ENABLED.load(Ordering::Relaxed)
+}
 
 pub fn get_cached_audio_peak() -> f32 {
     f32::from_bits(CACHED_AUDIO_PEAK_BITS.load(Ordering::Relaxed))
@@ -266,6 +298,7 @@ pub fn get_cached_audio_peak() -> f32 {
 /// Wakes the media poller thread immediately so track title, playback status, and timeline
 /// refresh within ~100ms after Play/Pause/Next/Prev or mode toggle.
 pub fn trigger_media_poll_now() {
+    LAST_PATEFON_MISS_MS.store(0, Ordering::Relaxed);
     if let Some(th) = MEDIA_POLLER_THREAD.get() {
         th.unpark();
     }
@@ -313,10 +346,44 @@ unsafe fn is_auxiliary_chromium_or_ime_class(cls: &str) -> bool {
 }
 
 fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
+    find_patefon_window_and_pid_ex(false)
+}
+
+fn find_patefon_window_and_pid_ex(force_rescan: bool) -> Option<(HWND, u32)> {
+    // 1. O(1) cached HWND + PID liveness check (~0.0005ms, zero EnumWindows / zero OpenProcess!)
+    let cached_raw = CACHED_PATEFON_HWND.load(Ordering::Relaxed);
+    let cached_pid = CACHED_PATEFON_PID.load(Ordering::Relaxed);
+    if cached_raw != 0 && cached_pid != 0 {
+        let h = HWND(cached_raw as *mut std::ffi::c_void);
+        let mut live_pid = 0u32;
+        let still_valid = unsafe {
+            IsWindow(h).as_bool() && {
+                GetWindowThreadProcessId(h, Some(&mut live_pid));
+                live_pid == cached_pid
+            }
+        };
+        if still_valid {
+            return Some((h, cached_pid));
+        }
+        CACHED_PATEFON_HWND.store(0, Ordering::Relaxed);
+        CACHED_PATEFON_PID.store(0, Ordering::Relaxed);
+        CACHED_PATEFON_AUDIO_PID.store(0, Ordering::Relaxed);
+    }
+
+    // 2. Negative-lookup cooldown: when Патефонъ is not running, do NOT scan all windows every second!
+    let now_ms = unsafe { GetTickCount64() };
+    if !force_rescan {
+        let last_miss = LAST_PATEFON_MISS_MS.load(Ordering::Relaxed);
+        if last_miss != 0 && now_ms.saturating_sub(last_miss) < 5_000 {
+            return None;
+        }
+    }
+
     struct Ctx {
         best_score: u8,
         best_hwnd: isize,
         best_pid: u32,
+        pid_cache: HashMap<u32, bool>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -335,9 +402,6 @@ fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
         if is_auxiliary_chromium_or_ime_class(&cls) {
             return TRUE;
         }
-        let exe_match = get_process_exe_path(p)
-            .map(|ep| is_patefon_id(&ep.to_string_lossy()))
-            .unwrap_or(false);
         let mut tbuf = [0u16; 160];
         let tlen = GetWindowTextW(hwnd, &mut tbuf);
         let title_match = if tlen > 0 {
@@ -345,6 +409,16 @@ fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
             is_patefon_id(&t)
         } else {
             false
+        };
+        // Query OpenProcess + QueryFullProcessImageNameW at most ONCE per unique PID!
+        let exe_match = if title_match {
+            true
+        } else {
+            *ctx.pid_cache.entry(p).or_insert_with(|| {
+                get_process_exe_path(p)
+                    .map(|ep| is_patefon_id(&ep.to_string_lossy()))
+                    .unwrap_or(false)
+            })
         };
         if !exe_match && !title_match {
             return TRUE;
@@ -383,13 +457,18 @@ fn find_patefon_window_and_pid() -> Option<(HWND, u32)> {
         best_score: 0,
         best_hwnd: 0,
         best_pid: 0,
+        pid_cache: HashMap::with_capacity(64),
     };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
     if ctx.best_hwnd != 0 {
+        CACHED_PATEFON_HWND.store(ctx.best_hwnd, Ordering::Relaxed);
+        CACHED_PATEFON_PID.store(ctx.best_pid, Ordering::Relaxed);
+        LAST_PATEFON_MISS_MS.store(0, Ordering::Relaxed);
         Some((HWND(ctx.best_hwnd as *mut std::ffi::c_void), ctx.best_pid))
     } else {
+        LAST_PATEFON_MISS_MS.store(now_ms.max(1), Ordering::Relaxed);
         None
     }
 }
@@ -456,10 +535,10 @@ pub fn parse_patefon_state_tsv(
     })
 }
 
-fn read_patefon_state_file() -> Option<NowPlayingInfo> {
+fn read_patefon_state_file(pat_alive: bool) -> Option<NowPlayingInfo> {
     static LAST_VALID: Mutex<Option<NowPlayingInfo>> = Mutex::new(None);
     // Guarantee Патефонъ process/window is actually running before trusting any temp state file
-    if find_patefon_window_and_pid().is_none() {
+    if !pat_alive {
         if let Ok(mut g) = LAST_VALID.lock() {
             *g = None;
         }
@@ -1095,8 +1174,7 @@ fn is_browser_app_id(id: &str) -> bool {
     l.contains("firefox") || l.contains("chrome") || l.contains("msedge") || l.contains("opera") || l.contains("yandex.browser") || l.contains("brave")
 }
 
-fn get_patefon_window_track() -> Option<(String, String)> {
-    let (hwnd, _) = find_patefon_window_and_pid()?;
+fn get_patefon_window_track_from_hwnd(hwnd: HWND) -> Option<(String, String)> {
     let mut buf = [0u16; 256];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
     if len <= 0 {
@@ -1107,6 +1185,11 @@ fn get_patefon_window_track() -> Option<(String, String)> {
         return None;
     }
     Some(parse_window_track_title(&raw_t, "Патефонъ"))
+}
+
+fn get_patefon_window_track() -> Option<(String, String)> {
+    let (hwnd, _) = find_patefon_window_and_pid()?;
+    get_patefon_window_track_from_hwnd(hwnd)
 }
 
 fn smtc_session_matches_patefon_title(
@@ -1202,14 +1285,16 @@ fn pick_best_smtc_session(
     Some((s, playing, eff_id))
 }
 
-fn query_now_playing_once() -> NowPlayingInfo {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+fn query_now_playing_once(
+    cached_smtc_mgr: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+) -> NowPlayingInfo {
+    let only_patefon = is_media_only_patefon();
+    let pat_win = find_patefon_window_and_pid();
+
     // 0. Direct millisecond timeline bridge from Патефонъ v1.2.16+ (bypasses Chromium's empty SMTC EndTime!)
     let mut patefon_paused_fallback: Option<NowPlayingInfo> = None;
-    if let Some(p_info) = read_patefon_state_file() {
-        if is_media_only_patefon() || p_info.playing {
+    if let Some(p_info) = read_patefon_state_file(pat_win.is_some()) {
+        if only_patefon || p_info.playing {
             return p_info;
         }
         if !p_info.title.is_empty() || !p_info.artist.is_empty() {
@@ -1217,86 +1302,105 @@ fn query_now_playing_once() -> NowPlayingInfo {
         }
     }
 
-    let patefon_win_track = get_patefon_window_track();
+    // CRITICAL ZERO-CPU FAST EXIT:
+    // In "Only Патефонъ" mode (default), if Патефонъ is NOT running, NEVER touch WinRT SMTC
+    // (`NPSMSvc` DCOM/RPC — avoids Windows 11 NPSMSvc CPU spin & WinRT MTA worker thread churn!)
+    // and NEVER enumerate WASAPI sessions!
+    if only_patefon && pat_win.is_none() {
+        *cached_smtc_mgr = None;
+        return NowPlayingInfo::default();
+    }
 
-    // 1. Try Windows SMTC first if there is an actively Playing session (or dedicated player session)
+    let patefon_win_track = pat_win.and_then(|(h, _)| get_patefon_window_track_from_hwnd(h));
+
+    // 1. Try Windows SMTC using a cached SessionManager (re-requesting only if None or invalidated)
     let mut smtc_paused_fallback: Option<NowPlayingInfo> = patefon_paused_fallback;
-    if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
-        if let Ok(mgr) = op.get() {
-            if let Some((session, smtc_playing, app_id)) =
-                pick_best_smtc_session(&mgr, patefon_win_track.as_ref())
-            {
-                if let Ok(prop_op) = session.TryGetMediaPropertiesAsync() {
-                    if let Ok(props) = prop_op.get() {
-                        let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
-                        let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
-                        if !title.is_empty() || !artist.is_empty() {
-                            let is_pat = is_patefon_id(&app_id);
-                            // If Chromium's SMTC status momentarily lags while Патефонъ is audibly outputting samples, detect it
-                            let playing = smtc_playing
-                                || (is_pat && get_player_audio_peak_level() > 0.0025);
-                            let (raw_pos, raw_dur) = session
-                                .GetTimelineProperties()
-                                .ok()
-                                .map(|tl| {
-                                    let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-                                    let base_pos = tl
-                                        .Position()
-                                        .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
-                                        .unwrap_or(0);
-                                    let end = tl
-                                        .EndTime()
-                                        .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
-                                        .unwrap_or(0);
-                                    // WinRT SMTC Position() is recorded at LastUpdatedTime() (UTC FILETIME ticks).
-                                    // Advance by wall-clock elapsed time ONLY when playback status is Playing!
-                                    let live_pos = if playing && end > 0 {
-                                        let last_upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
-                                        let now_ft = unsafe { GetSystemTimeAsFileTime() };
-                                        let now_univ = (((now_ft.dwHighDateTime as u64) << 32)
-                                            | (now_ft.dwLowDateTime as u64))
-                                            as i64;
-                                        if last_upd > 0 && now_univ > last_upd {
-                                            let delta_ms = ((now_univ - last_upd) / 10_000) as u64;
-                                            if delta_ms <= end.saturating_add(5_000) {
-                                                base_pos.saturating_add(delta_ms).min(end)
-                                            } else {
-                                                base_pos.min(end)
-                                            }
+    if cached_smtc_mgr.is_none() {
+        *cached_smtc_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()
+            .and_then(|op| op.get().ok());
+    }
+    if let Some(ref mgr) = *cached_smtc_mgr {
+        if mgr.GetSessions().is_err() {
+            *cached_smtc_mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .ok()
+                .and_then(|op| op.get().ok());
+        }
+    }
+    if let Some(ref mgr) = *cached_smtc_mgr {
+        if let Some((session, smtc_playing, app_id)) =
+            pick_best_smtc_session(mgr, patefon_win_track.as_ref())
+        {
+            if let Ok(prop_op) = session.TryGetMediaPropertiesAsync() {
+                if let Ok(props) = prop_op.get() {
+                    let title = props.Title().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
+                    let artist = props.Artist().map(|h| h.to_string().trim().to_string()).unwrap_or_default();
+                    if !title.is_empty() || !artist.is_empty() {
+                        let is_pat = is_patefon_id(&app_id);
+                        // If Chromium's SMTC status momentarily lags while Патефонъ is audibly outputting samples, detect it
+                        let playing = smtc_playing
+                            || (is_pat && get_player_audio_peak_level() > 0.0025);
+                        let (raw_pos, raw_dur) = session
+                            .GetTimelineProperties()
+                            .ok()
+                            .map(|tl| {
+                                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                                let base_pos = tl
+                                    .Position()
+                                    .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
+                                    .unwrap_or(0);
+                                let end = tl
+                                    .EndTime()
+                                    .map(|t| ((t.Duration - start) / 10_000).max(0) as u64)
+                                    .unwrap_or(0);
+                                // WinRT SMTC Position() is recorded at LastUpdatedTime() (UTC FILETIME ticks).
+                                // Advance by wall-clock elapsed time ONLY when playback status is Playing!
+                                let live_pos = if playing && end > 0 {
+                                    let last_upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
+                                    let now_ft = unsafe { GetSystemTimeAsFileTime() };
+                                    let now_univ = (((now_ft.dwHighDateTime as u64) << 32)
+                                        | (now_ft.dwLowDateTime as u64))
+                                        as i64;
+                                    if last_upd > 0 && now_univ > last_upd {
+                                        let delta_ms = ((now_univ - last_upd) / 10_000) as u64;
+                                        if delta_ms <= end.saturating_add(5_000) {
+                                            base_pos.saturating_add(delta_ms).min(end)
                                         } else {
                                             base_pos.min(end)
                                         }
                                     } else {
-                                        base_pos
-                                    };
-                                    (live_pos, end)
-                                })
-                                .unwrap_or((0, 0));
-                            let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline_smart(
-                                &title,
-                                &artist,
-                                raw_pos,
-                                raw_dur,
-                                playing,
-                                is_pat,
-                            );
-                            let info = NowPlayingInfo {
-                                title,
-                                artist,
-                                player: friendly_player_name(&app_id),
-                                playing,
-                                position_ms: pos_ms,
-                                duration_ms: dur_ms,
-                                updated_at_ms,
-                            };
-                            // Trust SMTC directly whenever it is playing OR we are in Patefon-only
-                            // mode (prevents Electron's WebAudio AudioContext from overriding Paused!).
-                            if playing || is_media_only_patefon() {
-                                return info;
-                            }
-                            if smtc_paused_fallback.is_none() {
-                                smtc_paused_fallback = Some(info);
-                            }
+                                        base_pos.min(end)
+                                    }
+                                } else {
+                                    base_pos
+                                };
+                                (live_pos, end)
+                            })
+                            .unwrap_or((0, 0));
+                        let (pos_ms, dur_ms, updated_at_ms) = resolve_track_timeline_smart(
+                            &title,
+                            &artist,
+                            raw_pos,
+                            raw_dur,
+                            playing,
+                            is_pat,
+                        );
+                        let info = NowPlayingInfo {
+                            title,
+                            artist,
+                            player: friendly_player_name(&app_id),
+                            playing,
+                            position_ms: pos_ms,
+                            duration_ms: dur_ms,
+                            updated_at_ms,
+                        };
+                        // Trust SMTC directly whenever it is playing OR we are in Patefon-only
+                        // mode (prevents Electron's WebAudio AudioContext from overriding Paused!).
+                        if playing || only_patefon {
+                            return info;
+                        }
+                        if smtc_paused_fallback.is_none() {
+                            smtc_paused_fallback = Some(info);
                         }
                     }
                 }
@@ -1362,6 +1466,10 @@ fn get_player_audio_peak_level() -> f32 {
     if !is_media_only_patefon() {
         return get_audio_peak_level();
     }
+    let Some((_, pat_main_pid)) = find_patefon_window_and_pid() else {
+        return 0.0;
+    };
+    let cached_audio_pid = CACHED_PATEFON_AUDIO_PID.load(Ordering::Relaxed);
     unsafe {
         let Ok(enumerator): Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -1389,9 +1497,17 @@ fn get_player_audio_peak_level() -> f32 {
             if pid == 0 {
                 continue;
             }
-            let is_pat = get_process_exe_path(pid)
-                .map(|p| is_patefon_id(&p.to_string_lossy()))
-                .unwrap_or(false);
+            let is_pat = if pid == pat_main_pid || (cached_audio_pid != 0 && pid == cached_audio_pid) {
+                true
+            } else {
+                let matched = get_process_exe_path(pid)
+                    .map(|p| is_patefon_id(&p.to_string_lossy()))
+                    .unwrap_or(false);
+                if matched {
+                    CACHED_PATEFON_AUDIO_PID.store(pid, Ordering::Relaxed);
+                }
+                matched
+            };
             if !is_pat {
                 continue;
             }
@@ -1411,36 +1527,53 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
         return;
     }
     let raw_tb = tb_hwnd.0 as isize;
-    // Lightweight background audio peak & master volume sampler (0 COM calls on the UI thread!)
+    // Lightweight background audio peak & master volume sampler (0 COM calls during fullscreen games!)
     std::thread::spawn(|| {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let mut vol_tick = 0u32;
+        let mut last_vol_poll: Option<Instant> = None;
         loop {
-            if vol_tick % 4 == 0 {
-                let _ = get_master_audio();
+            if is_fullscreen_game_active() {
+                CACHED_AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(2000));
+                continue;
             }
-            vol_tick = vol_tick.wrapping_add(1);
-            let playing = NOW_PLAYING
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|i| i.playing))
-                .unwrap_or(false);
+            let should_poll_vol = last_vol_poll
+                .map(|t| t.elapsed() >= Duration::from_millis(2400))
+                .unwrap_or(true);
+            if should_poll_vol {
+                let _ = get_master_audio();
+                last_vol_poll = Some(Instant::now());
+            }
+            let playing = is_media_widget_enabled()
+                && NOW_PLAYING
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|i| i.playing))
+                    .unwrap_or(false);
             if playing {
                 let peak = get_player_audio_peak_level();
                 CACHED_AUDIO_PEAK_BITS.store(peak.to_bits(), Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(80));
             } else {
                 CACHED_AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                std::thread::sleep(Duration::from_millis(1200));
             }
         }
     });
     std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
         let _ = MEDIA_POLLER_THREAD.set(std::thread::current());
+        let mut cached_smtc_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         loop {
-            let info = query_now_playing_once();
+            if is_fullscreen_game_active() || !is_media_widget_enabled() {
+                std::thread::park_timeout(Duration::from_millis(2500));
+                continue;
+            }
+            let info = query_now_playing_once(&mut cached_smtc_mgr);
             let is_pl = info.playing;
             let changed = if let Ok(mut g) = NOW_PLAYING.lock() {
                 if g.as_ref() != Some(&info) {
@@ -1462,8 +1595,8 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
                     );
                 }
             }
-            let wait_ms = if is_pl { 850 } else { 1400 };
-            std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
+            let wait_ms = if is_pl { 1000 } else { 2000 };
+            std::thread::park_timeout(Duration::from_millis(wait_ms));
         }
     });
 }
@@ -1730,7 +1863,7 @@ fn find_main_hwnd_for_pid(target_pid: u32) -> Option<HWND> {
 /// over the network, or paused before first Play, and is completely immune to foreground apps
 /// (Firefox/Chrome/Telegram) stealing global `VK_MEDIA_*` keys or Windows SMTC focus.
 fn try_direct_patefon_media_key(kind: u8) -> bool {
-    let Some((hwnd, _)) = find_patefon_window_and_pid() else {
+    let Some((hwnd, _)) = find_patefon_window_and_pid_ex(true) else {
         return false;
     };
     // 1. Dedicated Win32 hookWindowMessage channel (Патефонъ v1.2.15+, handled in PreHandleMSG)
@@ -2525,9 +2658,14 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
         let mut tracked: HashMap<u32, (u64, Instant, u32)> = HashMap::new();
         let mut last_recovery: Option<Instant> = None;
         let mut session_recoveries: u32 = 0;
+        let mut sweep_tick: u32 = 0;
 
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            if is_fullscreen_game_active() {
+                // Zero EnumProcesses / OpenProcess / EnumWindows interference while a game runs!
+                continue;
+            }
             if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
                 hide_foreign_windows_taskbar();
             }
@@ -2548,8 +2686,28 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
                 continue;
             }
 
-            let pids = find_explorer_pids();
-            tracked.retain(|pid, _| pids.contains(pid));
+            sweep_tick = sweep_tick.wrapping_add(1);
+            // Fast path (5 out of 6 ticks): inspect only the known desktop Progman owner PID (~0.002ms, 0 EnumProcesses!).
+            // Every 30s (sweep_tick % 6 == 0): run full EnumProcesses sweep to catch any orphaned secondary explorer.exe.
+            let pids = if sweep_tick % 6 == 0 {
+                find_explorer_pids()
+            } else {
+                let mut fast = Vec::with_capacity(2);
+                if let Some(dpid) = crate::desktop_icons::desktop_owner_pid() {
+                    if dpid != 0 {
+                        fast.push(dpid);
+                    }
+                }
+                for &kpid in tracked.keys() {
+                    if !fast.contains(&kpid) {
+                        fast.push(kpid);
+                    }
+                }
+                fast
+            };
+            if sweep_tick % 6 == 0 {
+                tracked.retain(|pid, _| pids.contains(pid));
+            }
             let now = Instant::now();
 
             for pid in pids {
@@ -2840,5 +2998,18 @@ mod tests {
         assert_eq!(evaluate_explorer_watchdog(false, 75.0, 1), (false, 2));
         assert_eq!(evaluate_explorer_watchdog(false, 75.0, 2), (false, 3));
         assert_eq!(evaluate_explorer_watchdog(false, 75.0, 3), (true, 4));
+    }
+
+    #[test]
+    fn fullscreen_game_and_media_widget_flags_roundtrip_cleanly() {
+        set_fullscreen_game_active(true);
+        assert!(is_fullscreen_game_active());
+        set_fullscreen_game_active(false);
+        assert!(!is_fullscreen_game_active());
+
+        set_media_widget_enabled(false);
+        assert!(!is_media_widget_enabled());
+        set_media_widget_enabled(true);
+        assert!(is_media_widget_enabled());
     }
 }

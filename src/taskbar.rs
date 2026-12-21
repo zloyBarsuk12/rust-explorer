@@ -1796,6 +1796,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).fp_hwnd = create_fan_popover(main_hwnd, hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd, settings.hide_windows_taskbar);
         set_media_only_patefon(settings.media_only_patefon);
+        crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         start_media_info_poller(hwnd);
         let _ = RegisterShellHookWindow(hwnd);
         (*state_ptr).shellhook_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -1805,7 +1806,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         sync_live_slots_from_settings(&mut *state_ptr);
         refresh_windows(&mut *state_ptr);
-        let _ = SetTimer(hwnd, 1, 800, None);
+        let _ = SetTimer(hwnd, 1, 1200, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
         if settings.widget_weather {
             trigger_weather_fetch(hwnd, &settings.weather_city);
@@ -1835,6 +1836,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         sync_live_slots_from_settings(state);
         set_tray_host_hide_windows_bar(settings.hide_windows_taskbar);
         set_media_only_patefon(settings.media_only_patefon);
+        crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         state.loaded_theme = None;
         if settings.widget_weather && state.weather_str.is_empty() {
             trigger_weather_fetch(hwnd, &settings.weather_city);
@@ -4970,11 +4972,10 @@ fn is_rect_fullscreen_on_monitor(
     true
 }
 
-unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarState) -> bool {
-    if !state.settings.taskbar_enabled {
-        return false;
-    }
-    // Never hide while any Rust Shell flyout/menu is open
+/// Returns `(on_taskbar_monitor, on_any_monitor)` so multi-monitor setups both hide the taskbar
+/// when covered AND pause background heavy pollers whenever a fullscreen game runs on ANY monitor!
+unsafe fn detect_fullscreen_app_status(tb_hwnd: HWND, state: &TaskbarState) -> (bool, bool) {
+    // Never treat foreground as fullscreen while any Rust Shell flyout/menu is open
     for h in [
         state.start_hwnd,
         state.cc_hwnd,
@@ -4984,7 +4985,7 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
         state.fp_hwnd,
     ] {
         if !h.0.is_null() && IsWindowVisible(h).as_bool() {
-            return false;
+            return (false, false);
         }
     }
 
@@ -4996,29 +4997,29 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
         || !IsWindowVisible(fg).as_bool()
         || IsIconic(fg).as_bool()
     {
-        return false;
+        return (false, false);
     }
 
     let mut fg_pid = 0u32;
     GetWindowThreadProcessId(fg, Some(&mut fg_pid));
     if fg_pid == 0 || fg_pid == std::process::id() {
-        return false;
+        return (false, false);
     }
 
     let mut cbuf = [0u16; 128];
     let clen = GetClassNameW(fg, &mut cbuf) as usize;
     let cls = String::from_utf16_lossy(&cbuf[..clen]);
     if is_desktop_or_shell_fullscreen_excluded(&cls) {
-        return false;
+        return (false, false);
     }
 
     // Ignore click-through OSD overlays (NVIDIA Share, Discord/Steam overlay) & non-app toolwindows
     let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
-        return false;
+        return (false, false);
     }
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
-        return false;
+        return (false, false);
     }
 
     // Ignore Windows shell/input experience hosts (e.g. explorer.exe, TextInputHost.exe at boot)
@@ -5026,22 +5027,21 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_lowercase()))
     {
         if is_shell_system_host_exe(&exe_low) {
-            return false;
+            return (false, false);
         }
     }
 
-    let tb_mon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTOPRIMARY);
     let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    if tb_mon.is_invalid() || fg_mon != tb_mon {
-        return false;
+    if fg_mon.is_invalid() {
+        return (false, false);
     }
 
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !GetMonitorInfoW(tb_mon, &mut mi).as_bool() {
-        return false;
+    if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
+        return (false, false);
     }
 
     let mut win_rc = RECT::default();
@@ -5053,40 +5053,53 @@ unsafe fn is_fullscreen_app_on_taskbar_monitor(tb_hwnd: HWND, state: &TaskbarSta
     )
     .is_ok();
     if !got_dwm && GetWindowRect(fg, &mut win_rc).is_err() {
-        return false;
+        return (false, false);
     }
 
     let style = GetWindowLongW(fg, GWL_STYLE) as u32;
     let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
     let zoomed = IsZoomed(fg).as_bool();
 
-    if is_rect_fullscreen_on_monitor(win_rc, mi.rcMonitor, mi.rcWork, has_caption, zoomed) {
-        return true;
-    }
+    let mut is_fs = is_rect_fullscreen_on_monitor(win_rc, mi.rcMonitor, mi.rcWork, has_caption, zoomed);
 
     // Fallback: some borderless games have slightly wider GetWindowRect than DWM extended bounds.
-    // Avoid synchronous SHQueryUserNotificationState() on the UI thread (can block on shell IPC at boot).
-    let mut raw_rc = RECT::default();
-    if got_dwm && GetWindowRect(fg, &mut raw_rc).is_ok() {
-        if !has_caption
+    if !is_fs && got_dwm && !has_caption {
+        let mut raw_rc = RECT::default();
+        if GetWindowRect(fg, &mut raw_rc).is_ok()
             && is_rect_fullscreen_on_monitor(raw_rc, mi.rcMonitor, mi.rcWork, false, zoomed)
         {
-            return true;
+            is_fs = true;
         }
     }
 
-    false
+    if !is_fs {
+        return (false, false);
+    }
+
+    let tb_mon = MonitorFromWindow(tb_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    let on_tb_mon = state.settings.taskbar_enabled && !tb_mon.is_invalid() && fg_mon == tb_mon;
+    (on_tb_mon, true)
 }
 
 unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
+    let (fs_tb, fs_any) = detect_fullscreen_app_status(hwnd, state);
+    crate::sys_controls::set_fullscreen_game_active(fs_any);
+
     if !state.settings.taskbar_enabled {
         state.hidden_for_fullscreen = false;
         return;
     }
-    let fs = is_fullscreen_app_on_taskbar_monitor(hwnd, state);
-    if fs {
+    if fs_tb {
         if !state.hidden_for_fullscreen || IsWindowVisible(hwnd).as_bool() {
             state.hidden_for_fullscreen = true;
+            if state.viz_timer_active {
+                state.viz_timer_active = false;
+                let _ = KillTimer(hwnd, 7);
+            }
+            if state.anim_active {
+                state.anim_active = false;
+                let _ = KillTimer(hwnd, 6);
+            }
             hide_all_flyouts(state);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -5101,6 +5114,7 @@ unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        refresh_windows(state);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -5209,7 +5223,9 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             update_media_card_info(np.clone());
             state.now_playing = np;
-            let _ = InvalidateRect(hwnd, None, false);
+            if !state.hidden_for_fullscreen {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -5228,11 +5244,13 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_TIMER => {
             if wparam.0 == 6 {
-                let _ = InvalidateRect(hwnd, None, false);
+                if !state.hidden_for_fullscreen {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 return LRESULT(0);
             }
             if wparam.0 == 7 {
-                if state.audio_playing {
+                if state.audio_playing && !state.hidden_for_fullscreen {
                     state.vinyl_angle = (state.vinyl_angle + 0.11) % std::f32::consts::TAU;
                     let peak = get_cached_audio_peak();
                     let target_lvl = (peak * 1.45).clamp(0.0, 1.0);
@@ -5247,11 +5265,20 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
             } else if wparam.0 == 4 {
-                if state.settings.widget_weather {
+                if state.settings.widget_weather && !crate::sys_controls::is_fullscreen_game_active() {
                     trigger_weather_fetch(hwnd, &state.settings.weather_city);
                 }
                 return LRESULT(0);
             }
+
+            sync_fullscreen_visibility(hwnd, state);
+            // Zero-CPU gaming mode: while hidden behind a fullscreen app, do NOT check DPI/display
+            // rect mismatches (prevents tearing down Direct2D targets / spawning GPU driver threads
+            // when a game switches display resolution!), do NOT enumerate windows, and do NOT repaint!
+            if state.hidden_for_fullscreen {
+                return LRESULT(0);
+            }
+
             // Bulletproof RDP / monitor / DPI verification: compare actual HWND rect against expected rect!
             let cur_sw = GetSystemMetrics(SM_CXSCREEN).max(800);
             let cur_sh = GetSystemMetrics(SM_CYSCREEN).max(600);
@@ -5269,9 +5296,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     || (cur_rc.top - exp_y).abs() > 2
                     || ((cur_rc.right - cur_rc.left) - exp_w).abs() > 2
                     || ((cur_rc.bottom - cur_rc.top) - exp_h).abs() > 2);
-            sync_fullscreen_visibility(hwnd, state);
             let hidden_unexpectedly = state.settings.taskbar_enabled
-                && !state.hidden_for_fullscreen
                 && !IsWindowVisible(hwnd).as_bool();
             let dpi_changed = (eff_dpi - state.dpi).abs() > 1.0;
 
@@ -5281,21 +5306,24 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if state.settings.taskbar_enabled && state.settings.hide_windows_taskbar {
                 hide_foreign_windows_taskbar();
             }
-            if !state.hidden_for_fullscreen {
-                refresh_windows(state);
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            refresh_windows(state);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_APP_WEATHER => {
             if lparam.0 != 0 {
                 let txt = *Box::from_raw(lparam.0 as *mut String);
                 state.weather_str = txt;
-                let _ = InvalidateRect(hwnd, None, false);
+                if !state.hidden_for_fullscreen {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
         WM_APP_TRAY_REFRESH => {
+            if state.hidden_for_fullscreen {
+                return LRESULT(0);
+            }
             let visible_pids: Vec<u32> = state
                 .groups
                 .iter()

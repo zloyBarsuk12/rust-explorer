@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::{s, w};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -107,7 +106,53 @@ struct WpnTracker {
 }
 
 static WPN_TRACKER: Mutex<Option<WpnTracker>> = Mutex::new(None);
-static WPN_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WPN_WORKER: OnceLock<Arc<(Mutex<(bool, Option<Instant>)>, Condvar)>> = OnceLock::new();
+
+fn wake_wpn_worker_throttled() {
+    if crate::sys_controls::is_fullscreen_game_active() {
+        return;
+    }
+    let pair = WPN_WORKER.get_or_init(|| {
+        let p = Arc::new((Mutex::new((false, None::<Instant>)), Condvar::new()));
+        let bg = Arc::clone(&p);
+        let _ = std::thread::Builder::new()
+            .name("rust-shell-wpn".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while !guard.0 {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        guard.0 = false;
+                    }
+                    if !crate::sys_controls::is_fullscreen_game_active() {
+                        run_wpn_sqlite_poll_worker();
+                    }
+                }
+            });
+        p
+    });
+    let (lock, cvar) = &**pair;
+    if let Ok(mut st) = lock.lock() {
+        let due = st
+            .1
+            .map(|t| t.elapsed() >= Duration::from_millis(3000))
+            .unwrap_or(true);
+        if due {
+            st.0 = true;
+            st.1 = Some(Instant::now());
+            cvar.notify_one();
+        }
+    }
+}
 
 fn current_filetime_i64() -> i64 {
     unsafe {
@@ -257,15 +302,7 @@ pub fn poll_wpn_notifications() -> WpnPollSnapshot {
         }
     };
 
-    if WPN_POLL_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
-        std::thread::spawn(|| {
-            run_wpn_sqlite_poll_worker();
-            WPN_POLL_IN_FLIGHT.store(false, Ordering::Release);
-        });
-    }
+    wake_wpn_worker_throttled();
 
     snapshot
 }

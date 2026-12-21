@@ -1951,6 +1951,9 @@ impl AppState {
         unsafe {
             ensure_all_hotkeys(hwnd, &self.settings, &mut self.hotkeys, true);
         }
+        crate::fan_control::set_fan_telemetry_needed(
+            self.settings.widget_thermal || self.settings.desk_widget_hw,
+        );
         configure_fan_control(
             &self.settings.fan_control_path,
             &self.settings.fan_active_profile,
@@ -2164,8 +2167,15 @@ pub fn run(
             st.settings.explorer_watchdog,
             hide_native,
         );
+        // Start silently as taskbar/shell without popping the file-manager window unless explicitly requested!
+        let hide_on_start = !explicit_open_window
+            && (start_hidden
+                || shell_mode
+                || (st.settings.taskbar_enabled && st.settings.silent_shell_start));
         st.ensure_visible_panes_started();
-        st.start_dir_watcher(start_dir);
+        if !hide_on_start {
+            st.start_dir_watcher(start_dir);
+        }
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();
         st.desktop_widgets = create_desktop_widgets(hwnd, &st.settings);
@@ -2183,11 +2193,6 @@ pub fn run(
         if st.settings.auto_check_updates {
             let _ = SetTimer(hwnd, TIMER_AUTO_UPDATE, 6000, None);
         }
-        // Start silently as taskbar/shell without popping the file-manager window unless explicitly requested!
-        let hide_on_start = !explicit_open_window
-            && (start_hidden
-                || shell_mode
-                || (st.settings.taskbar_enabled && st.settings.silent_shell_start));
         if !hide_on_start {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
@@ -2774,8 +2779,10 @@ unsafe extern "system" fn wnd_proc(
                 state.start_update_check(hwnd, true);
             } else if wparam.0 == TIMER_DIR_RELOAD {
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
-                state.reload_current_silent();
-                let _ = InvalidateRect(hwnd, None, false);
+                if IsWindowVisible(hwnd).as_bool() {
+                    state.reload_current_silent();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             } else if wparam.0 == TIMER_FILE_OP_UI {
                 if state.active_file_op.is_some() {
                     state.file_op_anim_tick = state.file_op_anim_tick.wrapping_add(1);
@@ -2800,21 +2807,19 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == TIMER_HOTKEY_WATCHDOG {
                 state.hotkeys.watchdog_ticks = state.hotkeys.watchdog_ticks.wrapping_add(1);
                 if state.hotkeys.watchdog_ticks == 1 {
-                    let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 5000, None);
+                    let _ = SetTimer(hwnd, TIMER_HOTKEY_WATCHDOG, 15000, None);
                 }
-                // Every 30s re-assert screenshot RegisterHotKey bindings in case Win11/OneDrive/RDP invalidated them
-                if state.hotkeys.watchdog_ticks % 6 == 0 {
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_REGION);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_FULL);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
-                    state.hotkeys.shot_prt_sc = false;
-                    state.hotkeys.shot_full = false;
-                    state.hotkeys.shot_custom = false;
-                }
-                ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, false);
-                if state.hotkeys.watchdog_ticks % 2 == 0 {
-                    refresh_punto_hook();
-                } else {
+                if !crate::sys_controls::is_fullscreen_game_active() {
+                    // Every 60s re-assert screenshot RegisterHotKey bindings in case Win11/OneDrive/RDP invalidated them
+                    if state.hotkeys.watchdog_ticks % 4 == 0 {
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_REGION);
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_FULL);
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_SHOT_CUSTOM);
+                        state.hotkeys.shot_prt_sc = false;
+                        state.hotkeys.shot_full = false;
+                        state.hotkeys.shot_custom = false;
+                    }
+                    ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, false);
                     ensure_punto_hook_alive();
                 }
             } else if wparam.0 == TIMER_DESKTOP_ICONS_RESTORE {
@@ -2877,9 +2882,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_DIR_CHANGED => {
-            // Throttle live folder reloads to 1.1s while a heavy copy/zip is streaming so we never thrash USB/SSD!
-            let delay = if state.active_file_op.is_some() { 1100 } else { 250 };
-            let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, delay, None);
+            // Only reload when the file-manager window is actually visible (never thrash disk/CPU while hidden behind shell/games!)
+            if IsWindowVisible(hwnd).as_bool() && !crate::sys_controls::is_fullscreen_game_active() {
+                let delay = if state.active_file_op.is_some() { 1100 } else { 300 };
+                let _ = SetTimer(hwnd, TIMER_DIR_RELOAD, delay, None);
+            }
             LRESULT(0)
         }
         WM_DEVICECHANGE => {
@@ -3078,6 +3085,20 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW => {
+            if wparam.0 != 0 {
+                let cur_dir = state.pane().saved_path.clone();
+                state.start_dir_watcher(cur_dir.clone());
+                if !is_this_pc_path(&cur_dir) && state.active_file_op.is_none() {
+                    state.reload_current_silent();
+                }
+            } else {
+                state.watch_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
+                let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if state.recording_hotkey.take().is_some() {
                 set_hotkey_recording(false);
@@ -3086,6 +3107,9 @@ unsafe extern "system" fn wnd_proc(
                 && (state.shell_mode
                     || (state.settings.taskbar_enabled && state.settings.hide_windows_taskbar));
             if hide_only {
+                state.watch_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
+                let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 return LRESULT(0);

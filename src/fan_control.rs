@@ -136,6 +136,9 @@ struct DataServerProfileCache {
 static SNAPSHOT: OnceLock<Mutex<ThermalSnapshot>> = OnceLock::new();
 static DS_CACHE: OnceLock<Mutex<DataServerProfileCache>> = OnceLock::new();
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+static FAN_TELEMETRY_NEEDED: AtomicBool = AtomicBool::new(true);
+static CACHED_FANCONTROL_PID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 static DATASERVER_PORT: AtomicU16 = AtomicU16::new(8765);
 static CONFIGURED_EXE: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_PROFILE_STORE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -182,7 +185,12 @@ pub fn configure_fan_control(exe_path: &str, active_profile: &str, port: u16) {
     }
 }
 
+pub fn set_fan_telemetry_needed(needed: bool) {
+    FAN_TELEMETRY_NEEDED.store(needed, Ordering::Relaxed);
+}
+
 pub fn start_telemetry_poller(settings: &AppSettings) {
+    set_fan_telemetry_needed(settings.widget_thermal || settings.desk_widget_hw);
     configure_fan_control(
         &settings.fan_control_path,
         &settings.fan_active_profile,
@@ -194,9 +202,13 @@ pub fn start_telemetry_poller(settings: &AppSettings) {
     std::thread::spawn(|| {
         let mut tick: u32 = 0;
         loop {
-            refresh_snapshot_now(tick % 10 == 0);
-            tick = tick.wrapping_add(1);
-            std::thread::sleep(Duration::from_millis(2000));
+            if !crate::sys_controls::is_fullscreen_game_active()
+                && FAN_TELEMETRY_NEEDED.load(Ordering::Relaxed)
+            {
+                refresh_snapshot_now(tick % 10 == 0);
+                tick = tick.wrapping_add(1);
+            }
+            std::thread::sleep(Duration::from_millis(3000));
         }
     });
 }
@@ -695,6 +707,20 @@ fn read_hwinfo_shared_memory() -> Option<(Option<f32>, Option<f32>, Vec<FanChann
 // ---------------- FANCONTROL.EXE DISCOVERY & PROFILES ----------------
 
 fn find_running_fancontrol() -> Option<PathBuf> {
+    let cached_pid = CACHED_FANCONTROL_PID.load(Ordering::Relaxed);
+    if cached_pid != 0 {
+        if let Some(p) = get_process_exe_path(cached_pid) {
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case("FanControl.exe"))
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+        CACHED_FANCONTROL_PID.store(0, Ordering::Relaxed);
+    }
+
     let mut pids = vec![0u32; 2048];
     let mut bytes_ret = 0u32;
     unsafe {
@@ -719,6 +745,7 @@ fn find_running_fancontrol() -> Option<PathBuf> {
                 .map(|n| n.eq_ignore_ascii_case("FanControl.exe"))
                 .unwrap_or(false)
             {
+                CACHED_FANCONTROL_PID.store(pid, Ordering::Relaxed);
                 return Some(p);
             }
         }

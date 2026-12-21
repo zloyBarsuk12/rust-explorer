@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -16,8 +16,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
@@ -158,6 +158,18 @@ static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static TRAY_HOST_CREATE_LOCK: Mutex<()> = Mutex::new(());
 static SUPPLEMENTAL_TRAY_CACHE: Mutex<Option<(Instant, Vec<TrayIconEntry>)>> = Mutex::new(None);
 static SUPPLEMENTAL_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static SUPPLEMENTAL_WORKER: OnceLock<Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
+
+#[derive(Clone)]
+struct CachedNotifyRegRule {
+    raw_exe: String,
+    res_low: String,
+    raw_tip: String,
+    promoted: bool,
+}
+
+static NOTIFY_REG_CACHE: Mutex<Option<((u32, u32, u32), Vec<CachedNotifyRegRule>)>> =
+    Mutex::new(None);
 static HOST_NATIVE_TRAY_WHEN_HIDDEN: AtomicBool = AtomicBool::new(true);
 static EXPLORER_DESKTOP_BOOTING: AtomicBool = AtomicBool::new(false);
 static TRAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1055,7 +1067,7 @@ pub fn rebroadcast_taskbar_created() {
 ///    (exact registered tray apps with real tooltips & `IsPromoted` ordering — zero helper junk!).
 /// 4. Strict hidden-window fallback only if tiers 1–3 return nothing.
 fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
-    const TTL: Duration = Duration::from_secs(5);
+    const TTL: Duration = Duration::from_secs(12);
     let mut need_refresh = true;
     let cached = if let Ok(guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
         if let Some((ts, ref items)) = *guard {
@@ -1071,36 +1083,71 @@ fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
     };
 
     if need_refresh
+        && !crate::sys_controls::is_fullscreen_game_active()
         && SUPPLEMENTAL_REFRESH_IN_FLIGHT
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     {
-        std::thread::spawn(|| {
-            let mut seen_pids = HashSet::new();
-            let mut seen_exes = HashSet::new();
-            let mut merged = collect_explorer_toolbar_icons();
-            for it in &merged {
-                if it.pid != 0 {
-                    seen_pids.insert(it.pid);
-                }
-                if let Some(ref p) = it.exe_path {
-                    seen_exes.insert(p.to_string_lossy().to_lowercase());
-                }
-            }
-            let win11 = collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
-            merged.extend(win11);
+        let pair = SUPPLEMENTAL_WORKER.get_or_init(|| {
+            let p = Arc::new((Mutex::new(false), Condvar::new()));
+            let bg = Arc::clone(&p);
+            let _ = std::thread::Builder::new()
+                .name("rust-shell-tray-supp".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*bg;
+                    loop {
+                        {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            while !*guard {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                            *guard = false;
+                        }
+                        if !crate::sys_controls::is_fullscreen_game_active() {
+                            let mut seen_pids = HashSet::new();
+                            let mut seen_exes = HashSet::new();
+                            let mut merged = collect_explorer_toolbar_icons();
+                            for it in &merged {
+                                if it.pid != 0 {
+                                    seen_pids.insert(it.pid);
+                                }
+                                if let Some(ref p) = it.exe_path {
+                                    seen_exes.insert(p.to_string_lossy().to_lowercase());
+                                }
+                            }
+                            let win11 =
+                                collect_win11_notify_icon_settings(&seen_pids, &seen_exes);
+                            merged.extend(win11);
 
-            let mut changed = false;
-            if let Ok(mut guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
-                let prev_len = guard.as_ref().map(|(_, v)| v.len()).unwrap_or(usize::MAX);
-                changed = prev_len != merged.len();
-                *guard = Some((Instant::now(), merged));
-            }
-            SUPPLEMENTAL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
-            if changed {
-                notify_ui_refresh();
-            }
+                            let mut changed = false;
+                            if let Ok(mut guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
+                                let prev_len =
+                                    guard.as_ref().map(|(_, v)| v.len()).unwrap_or(usize::MAX);
+                                changed = prev_len != merged.len();
+                                *guard = Some((Instant::now(), merged));
+                            }
+                            SUPPLEMENTAL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                            if changed {
+                                notify_ui_refresh();
+                            }
+                        } else {
+                            SUPPLEMENTAL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                        }
+                    }
+                });
+            p
         });
+        let (lock, cvar) = &**pair;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_one();
+        }
     }
 
     cached
@@ -1611,45 +1658,39 @@ fn enumerate_running_exes() -> HashMap<String, (u32, PathBuf, isize)> {
     running
 }
 
-fn collect_win11_notify_icon_settings(
-    already_pids: &HashSet<u32>,
-    already_exes: &HashSet<String>,
-) -> Vec<TrayIconEntry> {
-    let mut root = HKEY::default();
-    let open_ok = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Control Panel\\NotifyIconSettings"),
-            0,
-            KEY_READ,
-            &mut root,
+fn load_or_get_cached_notify_reg_rules(root: HKEY) -> Vec<CachedNotifyRegRule> {
+    let mut subkeys: u32 = 0;
+    let mut ft = FILETIME::default();
+    let info_ok = unsafe {
+        RegQueryInfoKeyW(
+            root,
+            PWSTR::null(),
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut ft),
         )
-        .is_ok()
+        == ERROR_SUCCESS
     };
-    if !open_ok {
-        return Vec::new();
-    }
-
-    let running = enumerate_running_exes();
-    if running.is_empty() {
-        unsafe {
-            let _ = RegCloseKey(root);
+    let stamp = (subkeys, ft.dwHighDateTime, ft.dwLowDateTime);
+    if info_ok && subkeys > 0 {
+        if let Ok(guard) = NOTIFY_REG_CACHE.lock() {
+            if let Some((prev_stamp, ref rules)) = *guard {
+                if prev_stamp == stamp {
+                    return rules.clone();
+                }
+            }
         }
-        return Vec::new();
     }
 
-    struct RegCand {
-        pid: u32,
-        hwnd_raw: isize,
-        exe_path: PathBuf,
-        tooltip: String,
-        raw_tooltip: String,
-        promoted: bool,
-    }
-
-    let mut matched: HashMap<String, RegCand> = HashMap::new();
+    let mut rules = Vec::with_capacity(subkeys.min(512) as usize);
     let mut idx: u32 = 0;
-
     loop {
         let mut name_buf = [0u16; 256];
         let mut name_len: u32 = name_buf.len() as u32;
@@ -1683,19 +1724,79 @@ fn collect_win11_notify_icon_settings(
         if !opened {
             continue;
         }
-
         let raw_exe = reg_query_string(sub, w!("ExecutablePath"));
         let raw_tip = reg_query_string(sub, w!("InitialTooltip")).unwrap_or_default();
         let promoted = reg_query_dword(sub, w!("IsPromoted")).unwrap_or(0) != 0;
         unsafe {
             let _ = RegCloseKey(sub);
         }
+        if let Some(raw_exe) = raw_exe {
+            let res_low = resolve_known_folder_path(&raw_exe).to_lowercase();
+            rules.push(CachedNotifyRegRule {
+                raw_exe,
+                res_low,
+                raw_tip,
+                promoted,
+            });
+        }
+    }
 
-        let Some(raw_exe) = raw_exe else {
-            continue;
-        };
-        let resolved = resolve_known_folder_path(&raw_exe);
-        let res_low = resolved.to_lowercase();
+    if info_ok {
+        if let Ok(mut guard) = NOTIFY_REG_CACHE.lock() {
+            *guard = Some((stamp, rules.clone()));
+        }
+    }
+    rules
+}
+
+fn collect_win11_notify_icon_settings(
+    already_pids: &HashSet<u32>,
+    already_exes: &HashSet<String>,
+) -> Vec<TrayIconEntry> {
+    let mut root = HKEY::default();
+    let open_ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\NotifyIconSettings"),
+            0,
+            KEY_READ,
+            &mut root,
+        )
+        .is_ok()
+    };
+    if !open_ok {
+        return Vec::new();
+    }
+
+    let rules = load_or_get_cached_notify_reg_rules(root);
+    unsafe {
+        let _ = RegCloseKey(root);
+    }
+    if rules.is_empty() {
+        return Vec::new();
+    }
+
+    let running = enumerate_running_exes();
+    if running.is_empty() {
+        return Vec::new();
+    }
+
+    struct RegCand {
+        pid: u32,
+        hwnd_raw: isize,
+        exe_path: PathBuf,
+        tooltip: String,
+        raw_tooltip: String,
+        promoted: bool,
+    }
+
+    let mut matched: HashMap<String, RegCand> = HashMap::new();
+
+    for rule in rules {
+        let raw_exe = rule.raw_exe;
+        let res_low = rule.res_low;
+        let raw_tip = rule.raw_tip;
+        let promoted = rule.promoted;
 
         // Match exact resolved path against live running processes (or suffix match if an
         // unrecognized KnownFolder GUID was used).
@@ -1760,10 +1861,6 @@ fn collect_win11_notify_icon_settings(
                 },
             );
         }
-    }
-
-    unsafe {
-        let _ = RegCloseKey(root);
     }
 
     let mut entries: Vec<RegCand> = matched.into_values().collect();

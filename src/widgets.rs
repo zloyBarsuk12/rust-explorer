@@ -42,9 +42,9 @@ impl WidgetKind {
 
     fn timer_ms(self) -> u32 {
         match self {
-            Self::Clock => 1000,
-            Self::Hardware => 2000,
-            Self::Drives => 6000,
+            Self::Clock => 5000,
+            Self::Hardware => 3000,
+            Self::Drives => 20000,
         }
     }
 
@@ -111,6 +111,7 @@ struct WidgetState {
     drag_start_win: POINT,
     width: u32,
     height: u32,
+    last_clock_stamp: (u16, u16),
     utf16_buf: Vec<u16>,
 }
 
@@ -303,6 +304,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         drag_start_win: POINT::default(),
         width: pw.max(1) as u32,
         height: ph.max(1) as u32,
+        last_clock_stamp: (u16::MAX, u16::MAX),
         utf16_buf: Vec::with_capacity(128),
     });
     let ptr = Box::into_raw(state);
@@ -509,6 +511,7 @@ impl WidgetState {
         match self.kind {
             WidgetKind::Clock => {
                 let st = unsafe { GetLocalTime() };
+                self.last_clock_stamp = (st.wHour, st.wMinute);
                 self.draw_str(&target, "ЧАСЫ · АПТАЙМ", &hdr_fmt, D2D_RECT_F { left: 16.0, top: 10.0, right: w - 28.0, bottom: 26.0 }, &b_muted);
                 unsafe {
                     target.FillEllipse(
@@ -680,11 +683,21 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_TIMER => {
-            if IsWindowVisible(hwnd).as_bool() {
-                if st.kind == WidgetKind::Drives {
-                    spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
+            if IsWindowVisible(hwnd).as_bool() && !crate::sys_controls::is_fullscreen_game_active() {
+                match st.kind {
+                    WidgetKind::Clock => {
+                        let now = GetLocalTime();
+                        if (now.wHour, now.wMinute) != st.last_clock_stamp {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                    WidgetKind::Drives => {
+                        spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
+                    }
+                    WidgetKind::Hardware => {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
