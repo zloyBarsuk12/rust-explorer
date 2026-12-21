@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -146,6 +146,7 @@ struct PaneState {
     needs_initial_load: bool,
     load_req_id: u64,
     preserve_sel_on_load: Option<(Option<usize>, f32)>,
+    focus_child_on_load: Option<String>,
     scroll_y: f32,
     selected_vis: Option<usize>,
     selected_set: HashSet<usize>,
@@ -168,6 +169,7 @@ impl PaneState {
             needs_initial_load: false,
             load_req_id: 0,
             preserve_sel_on_load: None,
+            focus_child_on_load: None,
             scroll_y: 0.0,
             selected_vis: None,
             selected_set: HashSet::new(),
@@ -193,6 +195,7 @@ impl PaneState {
             needs_initial_load: !is_tpc,
             load_req_id: 0,
             preserve_sel_on_load: None,
+            focus_child_on_load: None,
             scroll_y: 0.0,
             selected_vis: None,
             selected_set: HashSet::new(),
@@ -630,12 +633,19 @@ impl AppState {
     }
 
     fn viewport_height_for_pane(&self, pane_idx: usize) -> f32 {
-        let vm = self.pane_view_mode(pane_idx);
-        let dual_hdr = if self.settings.dual_pane { 28.0 } else { 0.0 };
-        let extra = if vm == ViewMode::List {
-            dual_hdr + COL_HEADER_H + 6.0
+        let p_idx = pane_idx.min(1);
+        let vm = self.pane_view_mode(p_idx);
+        let dual_hdr = if self.settings.dual_pane {
+            PANE_DRIVE_BAR_H + PANE_CRUMB_BAR_H
         } else {
-            dual_hdr + 16.0
+            0.0
+        };
+        let on_tpc = is_this_pc_path(&self.tab().panes[p_idx].listing.current_path);
+        let up_row = if on_tpc { 0.0 } else { PANE_UP_ROW_H };
+        let extra = if vm == ViewMode::List {
+            dual_hdr + COL_HEADER_H + up_row + 6.0
+        } else {
+            dual_hdr + up_row + 16.0
         };
         (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
     }
@@ -793,7 +803,12 @@ impl AppState {
 
     fn ensure_visible(&mut self, vis_idx: usize) {
         let p_idx = self.active_pane_idx();
-        if is_this_pc_path(&self.pane().listing.current_path) {
+        self.ensure_visible_for_pane(p_idx, vis_idx);
+    }
+
+    fn ensure_visible_for_pane(&mut self, pane_idx: usize, vis_idx: usize) {
+        let p_idx = pane_idx.min(1);
+        if is_this_pc_path(&self.tab().panes[p_idx].listing.current_path) {
             return;
         }
         let vh = self.viewport_height_for_pane(p_idx);
@@ -815,13 +830,13 @@ impl AppState {
             }
             ViewMode::List => ((vis_idx as f32) * row_h, (vis_idx as f32 + 1.0) * row_h),
         };
-        let cur = self.pane().scroll_y;
+        let cur = self.tab().panes[p_idx].scroll_y;
         if top < cur {
-            self.pane_mut().scroll_y = top;
+            self.tab_mut().panes[p_idx].scroll_y = top;
         } else if bot > cur + vh {
-            self.pane_mut().scroll_y = bot - vh;
+            self.tab_mut().panes[p_idx].scroll_y = bot - vh;
         }
-        self.clamp_scroll();
+        self.clamp_scroll_for_pane(p_idx);
     }
 
     fn spawn_async_preview(&mut self, full_path: PathBuf, is_dir: bool, size: u64) {
@@ -1042,13 +1057,26 @@ impl AppState {
         };
         let sh = self.settings.show_hidden;
         let loaded_path = listing.current_path.clone();
+        let mut focus_vis_after_load: Option<usize> = None;
         {
             let pane = &mut self.tabs[tab_idx].panes[p_idx];
             pane.loading = false;
             pane.loading_ticks = 0;
             pane.listing = listing;
             pane.apply_filter(&q, sh);
-            if let Some((prev_sel, prev_scroll)) = pane.preserve_sel_on_load.take() {
+            if let Some(child_name) = pane.focus_child_on_load.take() {
+                let found_vi = pane.visible_indices.iter().position(|&ei| {
+                    pane.listing
+                        .entries
+                        .get(ei)
+                        .map(|e| pane.listing.name_of(e).eq_ignore_ascii_case(&child_name))
+                        .unwrap_or(false)
+                });
+                if let Some(vi) = found_vi {
+                    pane.select_single(vi);
+                    focus_vis_after_load = Some(vi);
+                }
+            } else if let Some((prev_sel, prev_scroll)) = pane.preserve_sel_on_load.take() {
                 if !pane.visible_indices.is_empty() {
                     let restored = prev_sel
                         .map(|s| s.min(pane.visible_indices.len() - 1))
@@ -1059,7 +1087,11 @@ impl AppState {
             }
         }
         if tab_idx == self.active_tab {
-            self.clamp_scroll_for_pane(p_idx);
+            if let Some(vi) = focus_vis_after_load {
+                self.ensure_visible_for_pane(p_idx, vi);
+            } else {
+                self.clamp_scroll_for_pane(p_idx);
+            }
         }
         if is_active {
             if !is_reload || self.active_file_op.is_none() {
@@ -1115,6 +1147,21 @@ impl AppState {
 
         let sh = self.settings.show_hidden;
         let tab_id = self.tabs[tab_idx].id;
+        let prev_drive_letter = extract_drive_letter(&self.tabs[tab_idx].panes[p_idx].listing.current_path);
+        let auto_focus_child = if !is_reload {
+            exited_child_for_target(&self.tabs[tab_idx].panes[p_idx].listing.current_path, &path)
+        } else {
+            None
+        };
+        let matching_drive_idx = if is_this_pc_path(&path) {
+            prev_drive_letter.and_then(|ch| {
+                self.drives
+                    .iter()
+                    .position(|d| d.label.chars().next().map(|c| c.to_ascii_uppercase()) == Some(ch))
+            })
+        } else {
+            None
+        };
         let req_id = {
             let pane = &mut self.tabs[tab_idx].panes[p_idx];
             if !is_reload && push_history && !pane.in_benchmark && pane.listing.current_path != path {
@@ -1131,10 +1178,15 @@ impl AppState {
             if is_this_pc_path(&path) {
                 pane.loading = false;
                 pane.preserve_sel_on_load = None;
+                pane.focus_child_on_load = None;
                 pane.listing = DirListing::new_empty(path.clone());
                 pane.apply_filter("", sh);
+                if let Some(di) = matching_drive_idx {
+                    pane.select_single(di);
+                }
                 0
             } else {
+                pane.focus_child_on_load = auto_focus_child;
                 if is_reload {
                     pane.preserve_sel_on_load = Some((pane.selected_vis, pane.scroll_y));
                 } else {
@@ -1338,13 +1390,27 @@ impl AppState {
         }
     }
 
-    fn navigate_active(&mut self, path: PathBuf, push_history: bool) {
+    fn navigate_pane(&mut self, pane_idx: usize, path: PathBuf, push_history: bool) {
+        let p_idx = if self.settings.dual_pane {
+            pane_idx.min(1)
+        } else {
+            0
+        };
+        if self.settings.dual_pane && self.tab().active_pane != p_idx {
+            self.tab_mut().active_pane = p_idx;
+            self.sync_active_drive_prefs();
+        }
+        self.hover_paste_armed = false;
         self.search_query.clear();
         self.search_focused = false;
         self.context_menu = None;
         let tab_idx = self.active_tab;
-        let p_idx = self.active_pane_idx();
         self.request_pane_load(tab_idx, p_idx, path, push_history, false);
+    }
+
+    fn navigate_active(&mut self, path: PathBuf, push_history: bool) {
+        let p_idx = self.active_pane_idx();
+        self.navigate_pane(p_idx, path, push_history);
     }
 
     fn activate_selected(&mut self, hwnd: HWND) {
@@ -1378,39 +1444,93 @@ impl AppState {
     }
 
     fn go_back(&mut self) {
-        if let Some(prev) = self.pane_mut().back_stack.pop() {
-            let cur = self.pane().listing.current_path.clone();
-            self.pane_mut().forward_stack.push(cur);
-            self.navigate_active(prev, false);
+        let p_idx = self.active_pane_idx();
+        self.go_back_pane(p_idx);
+    }
+
+    fn go_back_pane(&mut self, pane_idx: usize) {
+        let p_idx = if self.settings.dual_pane {
+            pane_idx.min(1)
+        } else {
+            0
+        };
+        if let Some(prev) = self.tab_mut().panes[p_idx].back_stack.pop() {
+            let cur = self.tab().panes[p_idx].listing.current_path.clone();
+            self.tab_mut().panes[p_idx].forward_stack.push(cur);
+            self.navigate_pane(p_idx, prev, false);
         }
     }
 
     fn go_forward(&mut self) {
-        if let Some(next) = self.pane_mut().forward_stack.pop() {
-            let cur = self.pane().listing.current_path.clone();
-            self.pane_mut().back_stack.push(cur);
-            self.navigate_active(next, false);
+        let p_idx = self.active_pane_idx();
+        self.go_forward_pane(p_idx);
+    }
+
+    fn go_forward_pane(&mut self, pane_idx: usize) {
+        let p_idx = if self.settings.dual_pane {
+            pane_idx.min(1)
+        } else {
+            0
+        };
+        if let Some(next) = self.tab_mut().panes[p_idx].forward_stack.pop() {
+            let cur = self.tab().panes[p_idx].listing.current_path.clone();
+            self.tab_mut().panes[p_idx].back_stack.push(cur);
+            self.navigate_pane(p_idx, next, false);
         }
     }
 
     fn go_up(&mut self) {
-        if self.pane().in_benchmark {
-            let saved = self.pane().saved_path.clone();
-            self.navigate_active(saved, false);
+        let p_idx = self.active_pane_idx();
+        self.go_up_pane(p_idx);
+    }
+
+    fn go_up_pane(&mut self, pane_idx: usize) {
+        let p_idx = if self.settings.dual_pane {
+            pane_idx.min(1)
+        } else {
+            0
+        };
+        if self.tab().panes[p_idx].in_benchmark {
+            let saved = self.tab().panes[p_idx].saved_path.clone();
+            self.navigate_pane(p_idx, saved, false);
             return;
         }
-        let cur = &self.pane().listing.current_path;
-        if is_this_pc_path(cur) {
+        let cur = self.tab().panes[p_idx].listing.current_path.clone();
+        if is_this_pc_path(&cur) {
             return;
         }
         if let Some(parent) = cur.parent() {
             if !parent.as_os_str().is_empty() && parent != cur {
                 let pbuf = parent.to_path_buf();
-                self.navigate_active(pbuf, true);
+                self.navigate_pane(p_idx, pbuf, true);
                 return;
             }
         }
-        self.navigate_active(PathBuf::from(THIS_PC_SENTINEL), true);
+        self.navigate_pane(p_idx, PathBuf::from(THIS_PC_SENTINEL), true);
+    }
+
+    fn go_root(&mut self) {
+        let p_idx = self.active_pane_idx();
+        self.go_root_pane(p_idx);
+    }
+
+    fn go_root_pane(&mut self, pane_idx: usize) {
+        let p_idx = if self.settings.dual_pane {
+            pane_idx.min(1)
+        } else {
+            0
+        };
+        if self.tab().panes[p_idx].in_benchmark {
+            let saved = self.tab().panes[p_idx].saved_path.clone();
+            self.navigate_pane(p_idx, saved, false);
+            return;
+        }
+        let cur = self.tab().panes[p_idx].listing.current_path.clone();
+        if let Some(root) = drive_root_of_path(&cur) {
+            if root != cur {
+                self.navigate_pane(p_idx, root, true);
+            }
+        }
     }
 
     fn open_context_menu(&mut self, lx: f32, ly: f32, target: Option<(PathBuf, bool)>) {
@@ -3303,6 +3423,8 @@ unsafe extern "system" fn wnd_proc(
                 view_mode: p0_vm,
                 loading: p0.loading,
                 loading_ticks: p0.loading_ticks,
+                can_back: !p0.back_stack.is_empty(),
+                can_forward: !p0.forward_stack.is_empty(),
             };
             let secondary_data = if dual {
                 Some(PaneRenderData {
@@ -3316,6 +3438,8 @@ unsafe extern "system" fn wnd_proc(
                     view_mode: p1_vm,
                     loading: p1.loading,
                     loading_ticks: p1.loading_ticks,
+                    can_back: !p1.back_stack.is_empty(),
+                    can_forward: !p1.forward_stack.is_empty(),
                 })
             } else {
                 None
@@ -3772,11 +3896,8 @@ unsafe extern "system" fn wnd_proc(
             state.search_focused = false;
 
             if let Some(action) = clicked {
-                // Ensure clicking column-sort headers or cancel-load buttons inside an inactive dual pane focuses that pane first
-                if matches!(
-                    action,
-                    ClickAction::SortBy(_) | ClickAction::NavBack | ClickAction::NavPath(_)
-                ) {
+                // Ensure clicking column-sort headers inside an inactive dual pane focuses that pane first
+                if matches!(action, ClickAction::SortBy(_)) {
                     if let Some(p_idx) = state.dual_pane_at_point(lx, ly) {
                         state.focus_pane(p_idx, false);
                     }
@@ -3845,8 +3966,14 @@ unsafe extern "system" fn wnd_proc(
                     ClickAction::NavBack => state.go_back(),
                     ClickAction::NavForward => state.go_forward(),
                     ClickAction::NavUp => state.go_up(),
+                    ClickAction::NavRoot => state.go_root(),
                     ClickAction::RefreshBtn => state.execute_context_action(hwnd, ContextAction::Refresh),
                     ClickAction::NavPath(p) => state.navigate_active(p, true),
+                    ClickAction::PaneNavBack(p) => state.go_back_pane(p),
+                    ClickAction::PaneNavForward(p) => state.go_forward_pane(p),
+                    ClickAction::PaneNavUp(p) => state.go_up_pane(p),
+                    ClickAction::PaneNavRoot(p) => state.go_root_pane(p),
+                    ClickAction::PaneNavPath { pane, path } => state.navigate_pane(pane, path, true),
                     ClickAction::ToggleSidebar => {
                         state.sidebar_collapsed = !state.sidebar_collapsed;
                         state.clamp_scroll();
@@ -4140,6 +4267,22 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_XBUTTONDOWN => {
+            if !state.settings_open && state.prompt.is_none() {
+                state.context_menu = None;
+                let target_p = state
+                    .dual_pane_under_cursor(hwnd)
+                    .unwrap_or_else(|| state.active_pane_idx());
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if xbtn == 1 {
+                    state.go_back_pane(target_p);
+                } else if xbtn == 2 {
+                    state.go_forward_pane(target_p);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(1)
+        }
         WM_LBUTTONDBLCLK => {
             if !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() {
                 let phys_x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -4148,17 +4291,24 @@ unsafe extern "system" fn wnd_proc(
                 let ly = phys_y / state.scale();
                 for h in state.hits.iter().rev() {
                     if h.contains(lx, ly) {
-                        if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
-                            let p_idx = pane.min(1);
-                            let switched_pane = state.tab().active_pane != p_idx;
-                            state.tab_mut().active_pane = p_idx;
-                            if switched_pane {
-                                let wp = state.pane().saved_path.clone();
-                                state.start_dir_watcher(wp);
+                        match h.action {
+                            ClickAction::SelectEntry { pane, visible_idx } => {
+                                state.focus_pane(pane, false);
+                                state.pane_mut().select_single(visible_idx);
+                                state.activate_selected(hwnd);
+                                let _ = InvalidateRect(hwnd, None, false);
                             }
-                            state.pane_mut().select_single(visible_idx);
-                            state.activate_selected(hwnd);
-                            let _ = InvalidateRect(hwnd, None, false);
+                            ClickAction::FocusPaneBody(pane) => {
+                                // Double-click on empty folder whitespace -> Go Up (or Ctrl + Double-Click -> Drive Root!)
+                                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                                if ctrl {
+                                    state.go_root_pane(pane);
+                                } else {
+                                    state.go_up_pane(pane);
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            _ => {}
                         }
                         break;
                     }
@@ -4397,6 +4547,16 @@ unsafe extern "system" fn wnd_proc(
                 state.pane_mut().apply_filter(&q, sh);
                 state.refresh_inspector();
                 state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            if ctrl && vk == 0xDC {
+                // Ctrl + \ (VK_OEM_5) -> jump directly to drive root (e.g. F:\)
+                if let Some(hov_pane) = state.dual_pane_under_cursor(hwnd) {
+                    state.go_root_pane(hov_pane);
+                } else {
+                    state.go_root();
+                }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -4700,6 +4860,22 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn exited_child_for_target(cur_path: &Path, target_path: &Path) -> Option<String> {
+    if is_this_pc_path(cur_path) || is_this_pc_path(target_path) || cur_path == target_path {
+        return None;
+    }
+    let rel = cur_path.strip_prefix(target_path).ok()?;
+    for comp in rel.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn dual_pane_index_for_x(c_left: f32, c_right: f32, dual_split: f32, lx: f32) -> Option<usize> {
     if lx < c_left || lx > c_right {
         return None;
@@ -4724,6 +4900,45 @@ mod tests {
         assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 693.0), None); // splitter grip
         assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 920.0), Some(1)); // right pane
         assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 1250.0), None); // inspector
+    }
+
+    #[test]
+    fn hybrid_navigation_breadcrumbs_root_and_exited_folder_memory_work() {
+        let deep = PathBuf::from(r"F:\buhlo\data\logs");
+        assert_eq!(drive_root_of_path(&deep), Some(PathBuf::from(r"F:\")));
+        assert!(!is_at_drive_root(&deep));
+        assert!(is_at_drive_root(Path::new(r"F:\")));
+
+        let crumbs = split_path_breadcrumbs(&deep);
+        assert_eq!(crumbs.len(), 4);
+        assert_eq!(crumbs[0], ("F:".to_string(), PathBuf::from(r"F:\")));
+        assert_eq!(crumbs[1], ("buhlo".to_string(), PathBuf::from(r"F:\buhlo")));
+        assert_eq!(
+            crumbs[2],
+            ("data".to_string(), PathBuf::from(r"F:\buhlo\data"))
+        );
+        assert_eq!(
+            crumbs[3],
+            ("logs".to_string(), PathBuf::from(r"F:\buhlo\data\logs"))
+        );
+
+        // Going Up 1 level remembers "logs"; jumping straight to Root F:\ remembers "buhlo"!
+        assert_eq!(
+            exited_child_for_target(&deep, Path::new(r"F:\buhlo\data")),
+            Some("logs".to_string())
+        );
+        assert_eq!(
+            exited_child_for_target(&deep, Path::new(r"F:\buhlo")),
+            Some("data".to_string())
+        );
+        assert_eq!(
+            exited_child_for_target(&deep, Path::new(r"F:\")),
+            Some("buhlo".to_string())
+        );
+        assert_eq!(
+            exited_child_for_target(Path::new(r"F:\buhlo"), &deep),
+            None
+        );
     }
 
     #[test]
