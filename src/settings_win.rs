@@ -1184,6 +1184,21 @@ impl SettingsWinState {
 }
 
 unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        sw_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            if msg == WM_PAINT {
+                let _ = ValidateRect(hwnd, None);
+            }
+            crate::log_fault("RECOVERED_SETTINGS_WNDPROC", &format!("msg=0x{msg:04X}"));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWinState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);

@@ -3970,7 +3970,7 @@ impl TaskbarState {
                                 target.PopAxisAlignedClip();
 
                                 let bar_r = (rail_l + (rail_r - rail_l) * prog)
-                                    .clamp(rail_l + 2.5, rail_r);
+                                    .clamp(rail_l + 2.5, rail_r.max(rail_l + 2.5));
                                 target.FillRoundedRectangle(
                                     &D2D1_ROUNDED_RECT {
                                         rect: D2D_RECT_F {
@@ -5129,6 +5129,21 @@ unsafe fn hide_all_flyouts(state: &TaskbarState) {
 }
 
 unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        taskbar_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            if msg == WM_PAINT {
+                let _ = ValidateRect(hwnd, None);
+            }
+            crate::log_fault("RECOVERED_TASKBAR_WNDPROC", &format!("msg=0x{msg:04X}"));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         let ptr = cs.lpCreateParams as *mut TaskbarState;
@@ -5931,7 +5946,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             }
                             let sw_px = ((START_W as f32) * scale).round() as i32;
                             let sh_px = ((START_H as f32) * scale).round() as i32;
-                            let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, sw - sw_px - 10);
+                            let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, (sw - sw_px - 10).max(10));
                             let sy = (tb_rect.top - sh_px - 10).max(10);
                             let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, sw_px, sh_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.start_hwnd);
@@ -5951,7 +5966,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             }
                             let cw_px = ((CC_W as f32) * scale).round() as i32;
                             let ch_px = ((CC_H as f32) * scale).round() as i32;
-                            let cx = (tb_rect.left + (btn_right * scale) as i32 - cw_px).clamp(10, sw - cw_px - 10);
+                            let cx = (tb_rect.left + (btn_right * scale) as i32 - cw_px).clamp(10, (sw - cw_px - 10).max(10));
                             let cy = (tb_rect.top - ch_px - 10).max(10);
                             let _ = SetWindowPos(state.cc_hwnd, HWND_TOPMOST, cx, cy, cw_px, ch_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cc_hwnd);
@@ -5969,7 +5984,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             }
                             let kw_px = ((CAL_W as f32) * scale).round() as i32;
                             let kh_px = ((CAL_H as f32) * scale).round() as i32;
-                            let cx = (tb_rect.right - kw_px - 8).clamp(10, sw - kw_px - 10);
+                            let cx = (tb_rect.right - kw_px - 8).clamp(10, (sw - kw_px - 10).max(10));
                             let cy = (tb_rect.top - kh_px - 10).max(10);
                             let _ = SetWindowPos(state.cal_hwnd, HWND_TOPMOST, cx, cy, kw_px, kh_px, SWP_SHOWWINDOW);
                             let _ = SetForegroundWindow(state.cal_hwnd);
@@ -5990,7 +6005,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         state.drag_target = Some(DragTarget::PinnedUnrunning { path, path_low });
                         state.drag_start_x = x;
                         state.drag_cur_x = x;
-                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, (btn_right - btn_left).max(0.0));
                         state.dragging = false;
                         state.layout_order_dirty = false;
                         SetCapture(hwnd);
@@ -5999,7 +6014,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         state.drag_target = Some(DragTarget::Divider { id });
                         state.drag_start_x = x;
                         state.drag_cur_x = x;
-                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, (btn_right - btn_left).max(0.0));
                         state.dragging = false;
                         state.layout_order_dirty = false;
                         SetCapture(hwnd);
@@ -6024,7 +6039,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         });
                         state.drag_start_x = x;
                         state.drag_cur_x = x;
-                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, btn_right - btn_left);
+                        state.drag_grab_offset_x = (x - btn_left).clamp(0.0, (btn_right - btn_left).max(0.0));
                         state.dragging = false;
                         state.layout_order_dirty = false;
                         SetCapture(hwnd);

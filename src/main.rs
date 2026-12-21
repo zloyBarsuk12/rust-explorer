@@ -22,13 +22,17 @@ mod window;
 mod wpn_badges;
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
+use windows::Win32::System::Diagnostics::Debug::{
+    SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
 };
 use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -37,6 +41,117 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+static SHELL_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static IS_CRASH_RESPAWN: AtomicBool = AtomicBool::new(false);
+static STARTUP_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fault_log_path() -> PathBuf {
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        let dir = PathBuf::from(ad).join("rust-explorer");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("panic.log");
+    }
+    std::env::temp_dir().join("rust-explorer-panic.log")
+}
+
+pub fn log_fault(tag: &str, detail: &str) {
+    let path = fault_log_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.prev"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            f,
+            "[ts={} v={} pid={}] {}: {}",
+            now_unix_secs(),
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            tag,
+            detail
+        );
+    }
+}
+
+unsafe extern "system" fn unhandled_seh_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    let (code, addr) = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+        let rec = &*(*info).ExceptionRecord;
+        (rec.ExceptionCode.0 as u32, rec.ExceptionAddress as usize)
+    } else {
+        (0, 0)
+    };
+    log_fault(
+        "SEH_UNHANDLED",
+        &format!("code=0x{code:08X} addr=0x{addr:X}"),
+    );
+
+    release_single_instance_mutex();
+
+    let uptime = now_unix_secs().saturating_sub(STARTUP_EPOCH_SECS.load(Ordering::Relaxed));
+    let rapid_loop = IS_CRASH_RESPAWN.load(Ordering::Relaxed) && uptime < 15;
+    if SHELL_MODE_ACTIVE.load(Ordering::Relaxed) && !rapid_loop && taskbar::is_rust_shell_registered() {
+        if let Ok(exe) = std::env::current_exe() {
+            if std::process::Command::new(exe)
+                .args(["--shell-mode", "--background", "--crash-respawn"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .is_ok()
+            {
+                return 1; // EXCEPTION_EXECUTE_HANDLER
+            }
+        }
+    }
+
+    // Emergency fallback: never leave the user without a taskbar even if respawn was skipped or failed!
+    if SHELL_MODE_ACTIVE.load(Ordering::Relaxed) {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            if !tray.0.is_null() {
+                let _ = ShowWindow(tray, SW_SHOW);
+            }
+        }
+    }
+    1 // EXCEPTION_EXECUTE_HANDLER
+}
+
+fn install_crash_and_panic_guards() {
+    STARTUP_EPOCH_SECS.store(now_unix_secs(), Ordering::Relaxed);
+    std::panic::set_hook(Box::new(|info| {
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        log_fault(
+            "RUST_PANIC",
+            &format!("thread='{thread_name}' at {loc} -> {payload}"),
+        );
+    }));
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(unhandled_seh_filter));
+    }
+}
 
 /// Releases the single-instance mutex BEFORE spawning a self-update or UAC-elevated replacement
 /// so the new process acquires ownership immediately with zero race or High->Medium IL access error.
@@ -114,6 +229,7 @@ fn perform_uninstall() {
 }
 
 fn main() {
+    install_crash_and_panic_guards();
     updater::cleanup_old_binary();
 
     let mut shell_mode = false;
@@ -122,6 +238,9 @@ fn main() {
     let mut open_dir: Option<PathBuf> = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
+            "--crash-respawn" => {
+                IS_CRASH_RESPAWN.store(true, Ordering::Relaxed);
+            }
             "--rollback-shell" | "--rollback" => {
                 taskbar::rollback_shell();
                 return;
@@ -213,10 +332,19 @@ fn main() {
     if let Some(hm) = acquired_handle {
         SINGLE_INSTANCE_MUTEX.store(hm.0 as isize, Ordering::SeqCst);
     }
+    SHELL_MODE_ACTIVE.store(shell_mode, Ordering::Relaxed);
 
-    if let Err(err) = window::run(shell_mode, start_hidden, explicit_open_window, open_dir) {
-        eprintln!("Fatal error: {err}");
+    match std::panic::catch_unwind(|| window::run(shell_mode, start_hidden, explicit_open_window, open_dir)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            log_fault("FATAL_RUN_ERR", &format!("{err}"));
+            eprintln!("Fatal error: {err}");
+        }
+        Err(_) => {
+            log_fault("MAIN_LOOP_UNWIND", "top-level window::run unwound");
+        }
     }
 
+    SHELL_MODE_ACTIVE.store(false, Ordering::Relaxed);
     release_single_instance_mutex();
 }

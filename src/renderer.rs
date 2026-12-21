@@ -1765,7 +1765,7 @@ impl Renderer {
             let drv_avail_h = (drv_bot - drv_top).max(32.0);
             let drv_content_h = (frame.drives.len() as f32) * 33.0;
             if drv_content_h > drv_avail_h + 4.0 {
-                let thumb_h = ((drv_avail_h / drv_content_h) * drv_avail_h).clamp(20.0, drv_avail_h);
+                let thumb_h = ((drv_avail_h / drv_content_h) * drv_avail_h).clamp(20.0, drv_avail_h.max(20.0));
                 let max_sc = (drv_content_h - drv_avail_h).max(1.0);
                 let ratio = (frame.sidebar_scroll_y / max_sc).clamp(0.0, 1.0);
                 let ty = drv_top + ratio * (drv_avail_h - thumb_h);
@@ -2077,8 +2077,9 @@ impl Renderer {
                     let phase = ((fob.anim_tick % 20) as f32) / 20.0;
                     let seg_w = (track_w * 0.34).max(32.0);
                     let travel = track_w + seg_w;
-                    let fx0 = (bar_track.left - seg_w + travel * phase).clamp(bar_track.left, bar_track.right);
-                    let fx1 = (bar_track.left + travel * phase).clamp(bar_track.left, bar_track.right);
+                    let bt_r = bar_track.right.max(bar_track.left);
+                    let fx0 = (bar_track.left - seg_w + travel * phase).clamp(bar_track.left, bt_r);
+                    let fx1 = (bar_track.left + travel * phase).clamp(bar_track.left, bt_r);
                     if fx1 > fx0 + 1.0 {
                         target.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
@@ -2945,8 +2946,9 @@ impl Renderer {
             let phase = ((loading_anim_tick % 24) as f32) / 24.0;
             let bar_w = (pw * 0.28).clamp(64.0, 220.0);
             let travel = pw + bar_w;
-            let bx0 = (bounds.left - bar_w + travel * phase).clamp(bounds.left, bounds.right);
-            let bx1 = (bounds.left + travel * phase).clamp(bounds.left, bounds.right);
+            let br_max = bounds.right.max(bounds.left);
+            let bx0 = (bounds.left - bar_w + travel * phase).clamp(bounds.left, br_max);
+            let bx1 = (bounds.left + travel * phase).clamp(bounds.left, br_max);
             if bx1 > bx0 + 1.0 {
                 unsafe {
                     target.FillRoundedRectangle(
@@ -3116,7 +3118,12 @@ impl Renderer {
 
             unsafe {
                 target.PushAxisAlignedClip(
-                    &D2D_RECT_F { left: bounds.left, top: list_top, right: bounds.right, bottom: bounds.bottom },
+                    &D2D_RECT_F {
+                        left: bounds.left,
+                        top: list_top,
+                        right: bounds.right.max(bounds.left),
+                        bottom: bounds.bottom.max(list_top),
+                    },
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
             }
@@ -3124,7 +3131,7 @@ impl Renderer {
             let row_h = row_h_for_scale(self.loaded_font_scale, icon_scale);
             let total = pane.visible_indices.len();
             let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
-            let vis_rows = (((bounds.bottom - list_top) / row_h).ceil() as usize) + 2;
+            let vis_rows = (((bounds.bottom - list_top).max(0.0) / row_h).ceil() as usize) + 2;
             let end_vis = (first_vis + vis_rows).min(total);
             let icon_px = (20.0 * icon_scale.clamp(0.85, 1.40)).round();
             let text_left_off = 22.0 + icon_px + 10.0;
@@ -3218,11 +3225,12 @@ impl Renderer {
                 }
             }
 
-            // Thin Windows 11 Scrollbar Thumb
-            let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
+            // Thin Windows 11 Scrollbar Thumb (safe even when pane height is collapsed/minimized)
+            let raw_avail_h = bounds.bottom - list_top - 6.0;
+            let avail_h = raw_avail_h.max(24.0);
             let content_h = (total as f32) * row_h;
-            if content_h > avail_h + 2.0 {
-                let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
+            if raw_avail_h >= 24.0 && content_h > avail_h + 2.0 {
+                let thumb_h = ((avail_h / content_h) * avail_h).clamp(18.0, avail_h);
                 let max_sc = (content_h - avail_h).max(1.0);
                 let ratio = (pane.scroll_y / max_sc).clamp(0.0, 1.0);
                 let ty = list_top + 3.0 + ratio * (avail_h - thumb_h);
@@ -3263,8 +3271,8 @@ impl Renderer {
                     &D2D_RECT_F {
                         left: bounds.left,
                         top: clip_top,
-                        right: bounds.right,
-                        bottom: bounds.bottom,
+                        right: bounds.right.max(bounds.left),
+                        bottom: bounds.bottom.max(clip_top),
                     },
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
@@ -3277,7 +3285,7 @@ impl Renderer {
             let step_y = tile_h + TILE_GAP;
             let total = pane.visible_indices.len();
             let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
-            let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
+            let vis_rows = (((bounds.bottom - list_top).max(0.0) / step_y).ceil() as usize) + 2;
             let start_vi = first_row * cols;
             let end_vi = ((first_row + vis_rows) * cols).min(total);
             let icon_box = (tile_h - 18.0).clamp(32.0, 56.0);
@@ -3419,10 +3427,11 @@ impl Renderer {
             }
 
             let total_rows = (total + cols - 1) / cols;
-            let avail_h = (bounds.bottom - list_top - 6.0).max(20.0);
+            let raw_avail_h = bounds.bottom - list_top - 6.0;
+            let avail_h = raw_avail_h.max(24.0);
             let content_h = (total_rows as f32) * step_y;
-            if content_h > avail_h + 2.0 {
-                let thumb_h = ((avail_h / content_h) * avail_h).clamp(24.0, avail_h);
+            if raw_avail_h >= 24.0 && content_h > avail_h + 2.0 {
+                let thumb_h = ((avail_h / content_h) * avail_h).clamp(18.0, avail_h);
                 let max_sc = (content_h - avail_h).max(1.0);
                 let ratio = (pane.scroll_y / max_sc).clamp(0.0, 1.0);
                 let ty = list_top + 3.0 + ratio * (avail_h - thumb_h);
@@ -3463,8 +3472,8 @@ impl Renderer {
                     &D2D_RECT_F {
                         left: bounds.left,
                         top: clip_top,
-                        right: bounds.right,
-                        bottom: bounds.bottom,
+                        right: bounds.right.max(bounds.left),
+                        bottom: bounds.bottom.max(clip_top),
                     },
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );

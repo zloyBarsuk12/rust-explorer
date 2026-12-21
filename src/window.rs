@@ -2921,6 +2921,29 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            if msg == WM_PAINT {
+                let _ = ValidateRect(hwnd, None);
+            }
+            crate::log_fault(
+                "RECOVERED_EXPLORER_WNDPROC",
+                &format!("msg=0x{msg:04X} isolated without killing shell taskbar"),
+            );
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
@@ -3360,11 +3383,19 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
-            state.width = (lparam.0 & 0xFFFF) as u32;
-            state.height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            state.clamp_scroll();
-            state.renderer.resize(state.width, state.height, state.dpi);
-            let _ = InvalidateRect(hwnd, None, false);
+            // SIZE_MINIMIZED == 1: keep valid pre-minimize dimensions and skip minimized 0x0 resize/paint
+            if wparam.0 == 1 {
+                return LRESULT(0);
+            }
+            let nw = (lparam.0 & 0xFFFF) as u32;
+            let nh = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if nw > 0 && nh > 0 {
+                state.width = nw;
+                state.height = nh;
+                state.clamp_scroll();
+                state.renderer.resize(state.width, state.height, state.dpi);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -3394,6 +3425,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            if IsIconic(hwnd).as_bool() || state.width == 0 || state.height == 0 {
+                let _ = ValidateRect(hwnd, None);
+                return LRESULT(0);
+            }
             let tab_views: Vec<TabViewInfo> = state
                 .tabs
                 .iter()
@@ -4953,5 +4988,26 @@ mod tests {
         assert!(!pane.selected_set.contains(&0));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn minimized_or_collapsed_pane_scrollbar_clamp_never_panics() {
+        for phys_h in [0u32, 1, 120, 240, 280, 720] {
+            let h = (phys_h as f32).max(240.0);
+            let body_top = HEADER_TOTAL_H;
+            let body_bot = h - STATUS_H;
+            let list_top = body_top
+                + PANE_DRIVE_BAR_H
+                + PANE_CRUMB_BAR_H
+                + COL_HEADER_H
+                + PANE_UP_ROW_H
+                + 2.0;
+            let raw_avail_h = body_bot - list_top - 6.0;
+            let avail_h = raw_avail_h.max(24.0);
+            let content_h = 640.0_f32;
+            assert!(avail_h >= 18.0);
+            let thumb_h = ((avail_h / content_h) * avail_h).clamp(18.0, avail_h);
+            assert!((18.0..=avail_h).contains(&thumb_h));
+        }
     }
 }
