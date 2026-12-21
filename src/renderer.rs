@@ -128,6 +128,7 @@ pub enum ClickAction {
     OpenTerminalHere,
     NewFolderBtn,
     FocusPane(usize),
+    FocusPaneBody(usize),
     SelectEntry { pane: usize, visible_idx: usize },
     ContextItem(ContextAction),
     PromptConfirm,
@@ -2438,6 +2439,17 @@ impl Renderer {
 
         let mut list_top = bounds.top;
         let pw = (bounds.right - bounds.left).max(80.0);
+
+        // Full-pane background hit region (pushed FIRST so headers, column sorts, and entries take priority
+        // during reverse hit-testing, while clicking anywhere in an empty folder / whitespace focuses this pane!).
+        hits.push(HitRegion {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+            is_titlebar_control: false,
+            action: ClickAction::FocusPaneBody(pane_id),
+        });
 
         if show_pane_path_bar {
             let p_str = if is_this_pc_path(&pane.listing.current_path) {

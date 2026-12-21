@@ -345,6 +345,7 @@ struct AppState {
     sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
+    hover_paste_armed: bool,
     loading_anim_tick: u32,
     preview_req_id: u64,
     active_file_op: Option<ActiveFileOp>,
@@ -647,6 +648,54 @@ impl AppState {
         let show_insp = self.settings.show_inspector && w >= min_for_insp && self.inspector_cache.is_some();
         let right = if show_insp { w - INSPECTOR_W } else { w };
         (left, right.max(left + 80.0))
+    }
+
+    /// Returns `Some(0)` (left pane) or `Some(1)` (right pane) when dual-pane mode is active and
+    /// logical coordinates `(lx, ly)` fall inside either pane's canvas (excluding the 5px splitter).
+    fn dual_pane_at_point(&self, lx: f32, ly: f32) -> Option<usize> {
+        if !self.settings.dual_pane || self.settings_open || self.prompt.is_some() {
+            return None;
+        }
+        if ly < HEADER_TOTAL_H || ly > self.logical_height() - STATUS_H {
+            return None;
+        }
+        let (c_left, c_right) = self.content_x_bounds();
+        dual_pane_index_for_x(c_left, c_right, self.dual_split, lx)
+    }
+
+    fn dual_pane_under_cursor(&self, hwnd: HWND) -> Option<usize> {
+        if !self.settings.dual_pane || hwnd.0.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+                return None;
+            }
+            let scale = self.scale();
+            self.dual_pane_at_point(pt.x as f32 / scale, pt.y as f32 / scale)
+        }
+    }
+
+    fn focus_pane(&mut self, pane_idx: usize, clear_selection: bool) {
+        let p_idx = pane_idx.min(1);
+        let switched = self.tab().active_pane != p_idx;
+        if switched {
+            self.tab_mut().active_pane = p_idx;
+            self.sync_active_drive_prefs();
+            let main_vis = !self.main_hwnd.0.is_null()
+                && unsafe { IsWindowVisible(self.main_hwnd).as_bool() };
+            if main_vis && !self.pane().loading {
+                let wp = self.pane().saved_path.clone();
+                self.start_dir_watcher(wp);
+            }
+        }
+        if clear_selection {
+            let p = self.pane_mut();
+            p.selected_vis = None;
+            p.selected_set.clear();
+        }
+        self.refresh_inspector();
     }
 
     fn pane_width_for(&self, pane_idx: usize) -> f32 {
@@ -1480,6 +1529,7 @@ impl AppState {
                     Vec::new()
                 };
                 if clipboard_copy_files(hwnd, &list, false) {
+                    self.hover_paste_armed = true;
                     if list.len() > 1 {
                         self.show_toast(hwnd, format!("Скопировано объектов: {}", list.len()));
                     } else {
@@ -1497,6 +1547,7 @@ impl AppState {
                     Vec::new()
                 };
                 if clipboard_copy_files(hwnd, &list, true) {
+                    self.hover_paste_armed = true;
                     if list.len() > 1 {
                         self.show_toast(hwnd, format!("Вырезано объектов: {}", list.len()));
                     } else {
@@ -1505,6 +1556,7 @@ impl AppState {
                 }
             }
             ContextAction::Paste | ContextAction::PasteIntoFolder => {
+                self.hover_paste_armed = false;
                 let dst_dir = if act == ContextAction::PasteIntoFolder {
                     match cm_target {
                         Some((ref p, true)) if !is_this_pc_path(p) => p.clone(),
@@ -1520,6 +1572,17 @@ impl AppState {
                     if clip_paths.is_empty() {
                         self.show_toast(hwnd, "В буфере обмена нет файлов");
                     } else {
+                        let other_pane_reload = if self.settings.dual_pane {
+                            let other_idx = 1 - self.active_pane_idx();
+                            let other_dir = self.tab().panes[other_idx].listing.current_path.clone();
+                            if !is_this_pc_path(&other_dir) {
+                                Some((self.active_tab, other_idx, other_dir))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let op_title = if is_move { "Перемещение" } else { "Копирование" };
                         self.launch_bg_file_op(hwnd, op_title, false, true, move |op_id, prog| {
                             let rep = copy_or_move_paths_with_progress(
@@ -1555,7 +1618,11 @@ impl AppState {
                                     && rep.partial_errors == 0
                                     && !rep.cancelled,
                                 reload_active: rep.completed > 0,
-                                reload_other_pane: None,
+                                reload_other_pane: if rep.completed > 0 {
+                                    other_pane_reload
+                                } else {
+                                    None
+                                },
                                 refresh_drives: rep.completed > 0,
                             }
                         });
@@ -2102,6 +2169,7 @@ pub fn run(
         sidebar_scroll_y: 0.0,
         dual_split: 0.50,
         dragging_dual_split: false,
+        hover_paste_armed: false,
         loading_anim_tick: 0,
         preview_req_id: 0,
         active_file_op: None,
@@ -3552,6 +3620,16 @@ unsafe extern "system" fn wnd_proc(
             }
 
             let mut dirty = false;
+            // After Copy/Cut in dual-pane mode, simply hovering over the target pane (even an empty
+            // folder!) automatically highlights & focuses that pane as the destination for Paste!
+            if state.hover_paste_armed && state.context_menu.is_none() {
+                if let Some(hov_p) = state.dual_pane_at_point(lx, ly) {
+                    if state.tab().active_pane != hov_p {
+                        state.focus_pane(hov_p, false);
+                        dirty = true;
+                    }
+                }
+            }
             if let Some(ref mut cm) = state.context_menu {
                 let new_cm_h = hovered_cm_act.and_then(|act| cm.items.iter().position(|i| i.action == act));
                 if cm.hover_idx != new_cm_h {
@@ -3589,16 +3667,12 @@ unsafe extern "system" fn wnd_proc(
             }
 
             let mut target_item = None;
+            let mut hit_entry = false;
             for h in state.hits.iter().rev() {
                 if h.contains(lx, ly) {
                     if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
-                        let p_idx = pane.min(1);
-                        let switched_pane = state.tab().active_pane != p_idx;
-                        state.tab_mut().active_pane = p_idx;
-                        if switched_pane {
-                            let wp = state.pane().saved_path.clone();
-                            state.start_dir_watcher(wp);
-                        }
+                        hit_entry = true;
+                        state.focus_pane(pane, false);
                         let already_sel = state.pane().selected_set.contains(&visible_idx);
                         if !already_sel {
                             state.pane_mut().select_single(visible_idx);
@@ -3608,6 +3682,18 @@ unsafe extern "system" fn wnd_proc(
                         state.refresh_inspector();
                         target_item = state.selected_path_and_dir();
                         break;
+                    }
+                }
+            }
+            // Right-clicking on empty folder whitespace in Left/Right pane MUST focus that pane
+            // so "Вставить" / "Создать папку" targets the clicked pane instead of the old one!
+            if !hit_entry {
+                if let Some(p_idx) = state.dual_pane_at_point(lx, ly) {
+                    state.focus_pane(p_idx, true);
+                } else {
+                    let (c_left, c_right) = state.content_x_bounds();
+                    if lx >= c_left && lx <= c_right && ly <= state.logical_height() - STATUS_H {
+                        state.focus_pane(state.active_pane_idx(), true);
                     }
                 }
             }
@@ -3686,6 +3772,15 @@ unsafe extern "system" fn wnd_proc(
             state.search_focused = false;
 
             if let Some(action) = clicked {
+                // Ensure clicking column-sort headers or cancel-load buttons inside an inactive dual pane focuses that pane first
+                if matches!(
+                    action,
+                    ClickAction::SortBy(_) | ClickAction::NavBack | ClickAction::NavPath(_)
+                ) {
+                    if let Some(p_idx) = state.dual_pane_at_point(lx, ly) {
+                        state.focus_pane(p_idx, false);
+                    }
+                }
                 match action {
                     ClickAction::SelectTab(i) => {
                         if i < state.tabs.len() {
@@ -3842,23 +3937,17 @@ unsafe extern "system" fn wnd_proc(
                         state.execute_context_action(hwnd, ContextAction::NewFolder);
                     }
                     ClickAction::FocusPane(p) => {
-                        let p_idx = p.min(1);
-                        if state.tab().active_pane != p_idx {
-                            state.tab_mut().active_pane = p_idx;
-                            state.sync_active_drive_prefs();
-                            let wp = state.pane().saved_path.clone();
-                            state.start_dir_watcher(wp);
-                        }
-                        state.refresh_inspector();
+                        state.hover_paste_armed = false;
+                        state.focus_pane(p, false);
+                    }
+                    ClickAction::FocusPaneBody(p) => {
+                        state.hover_paste_armed = false;
+                        state.focus_pane(p, true);
                     }
                     ClickAction::SelectEntry { pane, visible_idx } => {
                         if !state.settings_open {
-                            let p_idx = pane.min(1);
-                            if state.tab().active_pane != p_idx {
-                                state.tab_mut().active_pane = p_idx;
-                                let wp = state.pane().saved_path.clone();
-                                state.start_dir_watcher(wp);
-                            }
+                            state.hover_paste_armed = false;
+                            state.focus_pane(pane, false);
                             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                             let p = state.pane_mut();
@@ -4286,6 +4375,11 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if ctrl && vk == VK_V.0 {
+                // In dual-pane mode, hovering over Left or Right pane (even an empty folder without clicking!)
+                // automatically focuses that pane and pastes directly into it!
+                if let Some(hov_pane) = state.dual_pane_under_cursor(hwnd) {
+                    state.focus_pane(hov_pane, false);
+                }
                 state.execute_context_action(hwnd, ContextAction::Paste);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -4307,6 +4401,9 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if ctrl && vk == VK_N.0 {
+                if let Some(hov_pane) = state.dual_pane_under_cursor(hwnd) {
+                    state.focus_pane(hov_pane, false);
+                }
                 state.execute_context_action(hwnd, ContextAction::NewFolder);
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -4603,9 +4700,31 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn dual_pane_index_for_x(c_left: f32, c_right: f32, dual_split: f32, lx: f32) -> Option<usize> {
+    if lx < c_left || lx > c_right {
+        return None;
+    }
+    let split = dual_split.clamp(0.24, 0.76);
+    let mid = c_left + (c_right - c_left) * split;
+    if (lx - mid).abs() <= 5.0 {
+        return None;
+    }
+    Some(if lx < mid { 0 } else { 1 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_pane_hit_mapping_distinguishes_left_right_splitter_and_margins() {
+        // Content area 206..1180 with 50% split -> mid = 693.0
+        assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 120.0), None); // sidebar
+        assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 350.0), Some(0)); // left empty pane
+        assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 693.0), None); // splitter grip
+        assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 920.0), Some(1)); // right pane
+        assert_eq!(dual_pane_index_for_x(206.0, 1180.0, 0.50, 1250.0), None); // inspector
+    }
 
     #[test]
     fn pane_reload_keeps_selected_vis_and_selected_set_in_sync() {
