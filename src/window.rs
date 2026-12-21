@@ -3644,12 +3644,16 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_XBUTTONDOWN => {
             if !state.settings_open && state.prompt.is_none() {
+                state.context_menu = None;
+                let target_p = state
+                    .dual_pane_under_cursor(hwnd)
+                    .unwrap_or_else(|| state.active_pane_idx());
                 let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
                 if xbtn == 1 {
-                    state.go_back();
+                    state.go_back_pane(target_p);
                     let _ = InvalidateRect(hwnd, None, false);
                 } else if xbtn == 2 {
-                    state.go_forward();
+                    state.go_forward_pane(target_p);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -4266,22 +4270,6 @@ unsafe extern "system" fn wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
-        }
-        WM_XBUTTONDOWN => {
-            if !state.settings_open && state.prompt.is_none() {
-                state.context_menu = None;
-                let target_p = state
-                    .dual_pane_under_cursor(hwnd)
-                    .unwrap_or_else(|| state.active_pane_idx());
-                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                if xbtn == 1 {
-                    state.go_back_pane(target_p);
-                } else if xbtn == 2 {
-                    state.go_forward_pane(target_p);
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-            }
-            LRESULT(1)
         }
         WM_LBUTTONDBLCLK => {
             if !state.settings_open && state.context_menu.is_none() && state.prompt.is_none() {
