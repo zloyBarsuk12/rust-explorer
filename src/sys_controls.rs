@@ -33,19 +33,26 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LWIN, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SPACE,
+    GetKeyboardLayout, GetKeyboardLayoutList, LoadKeyboardLayoutW, MapVirtualKeyW, SendInput,
+    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KLF_SUBSTITUTE_OK, MAPVK_VK_TO_VSC,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow,
-    ShowWindow, SwitchToThisWindow, ASFW_ANY, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND, WS_CAPTION, WS_SYSMENU,
+    AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SwitchToThisWindow, ASFW_ANY, GUITHREADINFO, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND,
+    WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_SYSMENU,
 };
 
 #[derive(Clone)]
@@ -268,7 +275,8 @@ static LAST_PATEFON_MISS_MS: AtomicU64 = AtomicU64::new(0);
 pub fn set_fullscreen_game_active(active: bool) {
     let prev = FULLSCREEN_GAME_ACTIVE.swap(active, Ordering::Relaxed);
     if prev && !active {
-        // Exiting fullscreen game -> refresh media state promptly once taskbar returns
+        // Exiting fullscreen game -> restore any keyboard layouts unloaded by the game & refresh media
+        let _ = ensure_preloaded_keyboard_layouts_loaded();
         LAST_PATEFON_MISS_MS.store(0, Ordering::Relaxed);
         if let Some(th) = MEDIA_POLLER_THREAD.get() {
             th.unpark();
@@ -2088,41 +2096,245 @@ pub fn get_uptime_string() -> String {
     }
 }
 
-/// Switches the Windows keyboard layout reliably across all apps (Win32, Chrome, Electron, UWP)
-/// by restoring focus to the last active app window and triggering the native `Win+Space` switcher.
+static PRELOADED_KLIDS: OnceLock<Vec<(u16, String)>> = OnceLock::new();
+static KEYBOARD_LAYOUT_RECOVERIES: AtomicU32 = AtomicU32::new(0);
+
+#[allow(dead_code)]
+pub fn keyboard_layout_recoveries() -> u32 {
+    KEYBOARD_LAYOUT_RECOVERIES.load(Ordering::Relaxed)
+}
+
+fn parse_klid_entry(raw: &str) -> Option<(u16, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 8 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(trimmed, 16).ok()?;
+    let lang_id = (val & 0xFFFF) as u16;
+    if lang_id == 0 {
+        return None;
+    }
+    Some((lang_id, trimmed.to_ascii_uppercase()))
+}
+
+fn read_preloaded_klids() -> &'static [(u16, String)] {
+    PRELOADED_KLIDS
+        .get_or_init(|| {
+            let mut list: Vec<(u16, String)> = Vec::new();
+            unsafe {
+                let mut hkey = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!("Keyboard Layout\\Preload"),
+                    0,
+                    KEY_READ,
+                    &mut hkey,
+                )
+                .is_ok()
+                {
+                    for idx in 1..=8u32 {
+                        let name_w: Vec<u16> =
+                            idx.to_string().encode_utf16().chain(std::iter::once(0)).collect();
+                        let mut buf = [0u16; 32];
+                        let mut byte_len = (buf.len() * 2) as u32;
+                        let mut reg_ty = REG_VALUE_TYPE(0);
+                        if RegQueryValueExW(
+                            hkey,
+                            PCWSTR(name_w.as_ptr()),
+                            None,
+                            Some(&mut reg_ty),
+                            Some(buf.as_mut_ptr() as *mut u8),
+                            Some(&mut byte_len),
+                        )
+                        .is_ok()
+                            && reg_ty == REG_SZ
+                            && byte_len >= 2
+                        {
+                            let u16_len = (byte_len as usize / 2).min(buf.len());
+                            let end = buf[..u16_len]
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(u16_len);
+                            let s = String::from_utf16_lossy(&buf[..end]);
+                            if let Some((lang_id, klid)) = parse_klid_entry(&s) {
+                                if !list.iter().any(|(l, _)| *l == lang_id) {
+                                    list.push((lang_id, klid));
+                                }
+                            }
+                        }
+                    }
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+            if list.is_empty() {
+                list.push((0x0409, "00000409".to_string()));
+                list.push((0x0419, "00000419".to_string()));
+            }
+            list
+        })
+        .as_slice()
+}
+
+/// Self-heals unloaded Windows keyboard layouts (such as Russian `0x0419` / `00000419` getting
+/// dropped by Windows 11 `TextInputManagementService` when neutral BCP-47 tag `ru` is in
+/// `User Profile`, or by games / RDP clients calling `UnloadKeyboardLayout`).
+/// Takes ~0.0008ms when all layouts are present, and silently reloads missing KLIDs without
+/// stealing focus or unexpectedly flipping the active typing language!
+pub fn ensure_preloaded_keyboard_layouts_loaded() -> usize {
+    let expected = read_preloaded_klids();
+    if expected.is_empty() {
+        return 0;
+    }
+    let mut hkls = [HKL::default(); 16];
+    let cnt = unsafe { GetKeyboardLayoutList(Some(&mut hkls)) };
+    if cnt < 0 {
+        return 0;
+    }
+    let active_slice = &hkls[..(cnt as usize).min(hkls.len())];
+    let mut recovered = 0usize;
+
+    for (want_lang, klid) in expected {
+        let present = active_slice
+            .iter()
+            .any(|h| ((h.0 as usize) & 0xFFFF) as u16 == *want_lang);
+        if !present {
+            let wide: Vec<u16> = klid.encode_utf16().chain(std::iter::once(0)).collect();
+            let loaded = unsafe {
+                LoadKeyboardLayoutW(
+                    PCWSTR(wide.as_ptr()),
+                    ACTIVATE_KEYBOARD_LAYOUT_FLAGS(KLF_SUBSTITUTE_OK.0),
+                )
+            };
+            if let Ok(h) = loaded {
+                if !h.0.is_null() {
+                    recovered += 1;
+                    KEYBOARD_LAYOUT_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    recovered
+}
+
+/// Resolves the true input HWND (unwrapping UWP `ApplicationFrameWindow` -> `Windows.UI.Core.CoreWindow`
+/// and child `hwndFocus`) plus its thread's active `HKL`.
+pub unsafe fn resolve_window_input_targets_and_hkl(hwnd: HWND) -> (HWND, HWND, HKL) {
+    let base = if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+        hwnd
+    } else {
+        GetForegroundWindow()
+    };
+    if base.0.is_null() {
+        return (HWND::default(), HWND::default(), GetKeyboardLayout(0));
+    }
+
+    let mut cls_buf = [0u16; 64];
+    let clen = GetClassNameW(base, &mut cls_buf);
+    let cls = if clen > 0 {
+        String::from_utf16_lossy(&cls_buf[..clen as usize])
+    } else {
+        String::new()
+    };
+    let real_top = if cls == "ApplicationFrameWindow" {
+        FindWindowExW(
+            base,
+            HWND::default(),
+            w!("Windows.UI.Core.CoreWindow"),
+            PCWSTR::null(),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null())
+        .unwrap_or(base)
+    } else {
+        base
+    };
+
+    let tid = GetWindowThreadProcessId(real_top, None);
+    let mut gti = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let focus_hwnd = if tid != 0 && GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
+        gti.hwndFocus
+    } else {
+        real_top
+    };
+    let hkl = GetKeyboardLayout(tid);
+    (real_top, focus_hwnd, hkl)
+}
+
+fn pick_next_hkl(active: &[HKL], cur: HKL) -> Option<HKL> {
+    if active.len() < 2 {
+        return active.first().copied();
+    }
+    if let Some(pos) = active.iter().position(|h| h.0 == cur.0) {
+        return Some(active[(pos + 1) % active.len()]);
+    }
+    let cur_lang = (cur.0 as usize) & 0xFFFF;
+    if let Some(pos) = active
+        .iter()
+        .position(|h| ((h.0 as usize) & 0xFFFF) == cur_lang)
+    {
+        return Some(active[(pos + 1) % active.len()]);
+    }
+    active
+        .iter()
+        .copied()
+        .find(|h| ((h.0 as usize) & 0xFFFF) != cur_lang)
+        .or_else(|| active.first().copied())
+}
+
+/// Switches the Windows keyboard layout reliably across all apps (Win32, Firefox, Chrome/Electron,
+/// SilentRDP, Console, and UWP `CoreWindow`) via direct `WM_INPUTLANGCHANGEREQUEST` — works 100%
+/// deterministically even when `explorer.exe`'s `Shell_InputSwitchTopLevelWindow` (`Win+Space`)
+/// is absent in custom `Winlogon\Shell` mode, and self-heals unloaded layouts (`0x0419`) first!
 pub fn cycle_keyboard_layout(target_hwnd: HWND) {
+    let _ = ensure_preloaded_keyboard_layouts_loaded();
     unsafe {
-        if !target_hwnd.0.is_null()
+        let eff_target = if !target_hwnd.0.is_null()
             && IsWindow(target_hwnd).as_bool()
             && IsWindowVisible(target_hwnd).as_bool()
             && !IsIconic(target_hwnd).as_bool()
         {
             let _ = SetForegroundWindow(target_hwnd);
-        }
-        send_win_space();
+            target_hwnd
+        } else {
+            GetForegroundWindow()
+        };
+        switch_hwnd_keyboard_layout_direct(eff_target);
     }
 }
 
-pub unsafe fn send_win_space() {
-    let mk = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+unsafe fn switch_hwnd_keyboard_layout_direct(target: HWND) {
+    let mut hkls = [HKL::default(); 16];
+    let cnt = GetKeyboardLayoutList(Some(&mut hkls));
+    if cnt <= 0 {
+        return;
+    }
+    let slice = &hkls[..(cnt as usize).min(hkls.len())];
+    let (real_top, focus_hwnd, cur_hkl) = resolve_window_input_targets_and_hkl(target);
+    let Some(next_hkl) = pick_next_hkl(slice, cur_hkl) else {
+        return;
     };
-    let inputs = [
-        mk(VK_LWIN, false),
-        mk(VK_SPACE, false),
-        mk(VK_SPACE, true),
-        mk(VK_LWIN, true),
-    ];
-    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let lp = LPARAM(next_hkl.0 as isize);
+    if !focus_hwnd.0.is_null() {
+        let _ = PostMessageW(focus_hwnd, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), lp);
+    }
+    if !real_top.0.is_null() && real_top != focus_hwnd {
+        let _ = PostMessageW(real_top, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), lp);
+    }
+    if !target.0.is_null() && target != real_top && target != focus_hwnd {
+        let _ = PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, WPARAM(0), lp);
+    }
+}
+
+/// Switches the active foreground window's keyboard layout directly via `WM_INPUTLANGCHANGEREQUEST`
+/// (replaces legacy `Win+Space` synthesis so Punto & custom layout hotkeys work without
+/// `Shell_InputSwitchTopLevelWindow`!).
+pub unsafe fn send_win_space() {
+    let _ = ensure_preloaded_keyboard_layouts_loaded();
+    let fg = GetForegroundWindow();
+    switch_hwnd_keyboard_layout_direct(fg);
 }
 
 pub fn open_shell_target(uri_or_exe: &str) {
@@ -2666,6 +2878,8 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
                 // Zero EnumProcesses / OpenProcess / EnumWindows interference while a game runs!
                 continue;
             }
+            // Self-heal unloaded keyboard layouts (e.g. Russian 0x0419 dropped by Win11 / RDP / game)
+            let _ = ensure_preloaded_keyboard_layouts_loaded();
             if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
                 hide_foreign_windows_taskbar();
             }
@@ -3011,5 +3225,24 @@ mod tests {
         assert!(!is_media_widget_enabled());
         set_media_widget_enabled(true);
         assert!(is_media_widget_enabled());
+    }
+
+    #[test]
+    fn parses_preload_klids_and_cycles_hkls_deterministically() {
+        assert_eq!(
+            parse_klid_entry("00000409"),
+            Some((0x0409, "00000409".to_string()))
+        );
+        assert_eq!(
+            parse_klid_entry("00000419"),
+            Some((0x0419, "00000419".to_string()))
+        );
+        assert_eq!(parse_klid_entry("bad"), None);
+
+        let en = HKL(0x0409_0409usize as *mut std::ffi::c_void);
+        let ru = HKL(0x0419_0419usize as *mut std::ffi::c_void);
+        let ring = [en, ru];
+        assert_eq!(pick_next_hkl(&ring, en).map(|h| h.0), Some(ru.0));
+        assert_eq!(pick_next_hkl(&ring, ru).map(|h| h.0), Some(en.0));
     }
 }

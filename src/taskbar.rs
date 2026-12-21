@@ -21,7 +21,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1795,6 +1795,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
         (*state_ptr).fp_hwnd = create_fan_popover(main_hwnd, hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd, settings.hide_windows_taskbar);
+        let _ = crate::sys_controls::ensure_preloaded_keyboard_layouts_loaded();
         set_media_only_patefon(settings.media_only_patefon);
         crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         start_media_info_poller(hwnd);
@@ -2150,8 +2151,7 @@ fn refresh_windows(state: &mut TaskbarState) {
     }
 
     unsafe {
-        let tid = GetWindowThreadProcessId(state.last_external_fg, None);
-        let hkl = GetKeyboardLayout(tid);
+        let (_, _, hkl) = crate::sys_controls::resolve_window_input_targets_and_hkl(state.last_external_fg);
         let lang_id = (hkl.0 as usize) & 0xFFFF;
         state.lang_code = if lang_id == 0x0419 { "RU" } else { "EN" };
     }
@@ -5803,7 +5803,7 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 Some(TaskAction::SwitchLanguage) => {
                     vec![
                         TmItem {
-                            label: "Сменить раскладку (Win+Space)".to_string(),
+                            label: "Сменить раскладку (RU ↔ EN)".to_string(),
                             danger: false,
                             action: TmAction::SwitchLanguage(state.last_external_fg),
                         },
