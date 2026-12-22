@@ -410,17 +410,16 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = AllowSetForegroundWindow(ASFW_ANY);
                         if !IsWindowVisible(t).as_bool() {
-                            let _ = ShowWindow(t, SW_SHOW);
+                            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(t, SW_SHOW);
                         }
                         if IsIconic(t).as_bool() {
-                            let _ = ShowWindow(t, SW_RESTORE);
+                            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(t, SW_RESTORE);
                         }
-                        let _ = SetForegroundWindow(t);
-                        SwitchToThisWindow(t, true);
+                        crate::taskbar::focus_responsive_window(t);
                     }
                     TmAction::Minimize(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        let _ = ShowWindow(t, SW_MINIMIZE);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(t, SW_MINIMIZE);
                     }
                     TmAction::ToggleTopMost(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -433,7 +432,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                     }
                     TmAction::TogglePin(exe) => {
@@ -516,7 +515,7 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     TmAction::PuntoConvert(target) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         if !target.0.is_null() && IsWindow(target).as_bool() {
-                            let _ = SetForegroundWindow(target);
+                            crate::taskbar::focus_responsive_window(target);
                         }
                         trigger_convert_selection_or_word();
                         let _ = SetTimer(st.tb_hwnd, 3, 280, None);

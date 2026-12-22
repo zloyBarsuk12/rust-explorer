@@ -1025,12 +1025,11 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             let target = HWND(st.toast.owner_hwnd as *mut c_void);
             if !target.0.is_null() && IsWindow(target).as_bool() {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = ShowWindow(target, SW_SHOW);
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_SHOW);
                 if IsIconic(target).as_bool() {
-                    let _ = ShowWindow(target, SW_RESTORE);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_RESTORE);
                 }
-                let _ = SetForegroundWindow(target);
-                SwitchToThisWindow(target, true);
+                crate::taskbar::focus_responsive_window(target);
             }
             LRESULT(0)
         }

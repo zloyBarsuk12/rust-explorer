@@ -2,6 +2,7 @@
 
 mod desktop_icons;
 mod fan_control;
+mod gpu_sensor;
 mod graphics;
 mod icons;
 mod listing;

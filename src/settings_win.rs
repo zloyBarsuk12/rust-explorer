@@ -266,6 +266,9 @@ pub fn show_settings_window(sw_hwnd: HWND, tab: Option<usize>) {
             let st = &mut *ptr;
             if let Some(t) = tab {
                 st.active_tab = t.min(5);
+                if IsWindowVisible(sw_hwnd).as_bool() {
+                    crate::fan_control::set_settings_panel(st.active_tab == 3);
+                }
             }
             let d = GetDpiForWindow(sw_hwnd);
             if d > 0 && (d as f32 - st.dpi).abs() > 1.0 {
@@ -1351,6 +1354,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     SwAction::SelectTab(t) => {
                         st.active_tab = t;
+                        crate::fan_control::set_settings_panel(t == 3);
                         st.recording_hotkey = None;
                         set_hotkey_recording(false);
                     }
@@ -1465,7 +1469,20 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 != 0 => {
+            crate::fan_control::set_settings_panel(st.active_tab == 3);
+            let _ = SetTimer(hwnd, 77, 1500, None);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER if wparam.0 == 77 => {
+            if st.active_tab == 3 {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_SHOWWINDOW if wparam.0 == 0 => {
+            let _ = KillTimer(hwnd, 77);
+            crate::fan_control::set_settings_panel(false);
             st.target = None;
             st.loaded_theme = None;
             st.b_bg = None;

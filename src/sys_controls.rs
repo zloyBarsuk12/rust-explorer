@@ -49,8 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    PrivateExtractIconsW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, ASFW_ANY, GUITHREADINFO, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG,
+    PrivateExtractIconsW, SendMessageTimeoutW, ShowWindow,
+    ASFW_ANY, GUITHREADINFO, GWL_STYLE, GW_OWNER, HICON, SMTO_ABORTIFHUNG,
     SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_APPCOMMAND,
     WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_SYSMENU,
 };
@@ -1621,13 +1621,12 @@ pub fn focus_active_media_player() {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(hwnd, SW_SHOW);
                 }
                 if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(hwnd, SW_RESTORE);
                 }
-                let _ = SetForegroundWindow(hwnd);
-                SwitchToThisWindow(hwnd, true);
+                crate::taskbar::focus_responsive_window(hwnd);
             }
         }
     });
@@ -2296,7 +2295,7 @@ pub fn cycle_keyboard_layout(target_hwnd: HWND) {
             && IsWindowVisible(target_hwnd).as_bool()
             && !IsIconic(target_hwnd).as_bool()
         {
-            let _ = SetForegroundWindow(target_hwnd);
+            crate::taskbar::focus_responsive_window(target_hwnd);
             target_hwnd
         } else {
             GetForegroundWindow()

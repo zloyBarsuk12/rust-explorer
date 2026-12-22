@@ -1321,7 +1321,10 @@ fn collect_explorer_toolbar_icons() -> Vec<TrayIconEntry> {
                     Some(&mut btn_ok),
                 )
                 .0 != 0;
-                if !sent || btn_ok == 0 {
+                if !sent {
+                    break;
+                }
+                if btn_ok == 0 {
                     continue;
                 }
                 let mut btn = std::mem::zeroed::<TbButton64>();
@@ -2093,13 +2096,12 @@ pub fn send_tray_icon_click(
                     || (style & WS_SYSMENU.0) != 0
                     || (style & WS_THICKFRAME.0) != 0;
                 if looks_like_main {
-                    let _ = ShowWindow(target, SW_SHOW);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_SHOW);
                     if IsIconic(target).as_bool() {
-                        let _ = ShowWindow(target, SW_RESTORE);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_RESTORE);
                     }
-                    let _ = SetForegroundWindow(target);
-                    SwitchToThisWindow(target, true);
-                    restored = IsWindowVisible(target).as_bool();
+                    crate::taskbar::focus_responsive_window(target);
+                    restored = true;
                 }
             }
             if !restored {
@@ -2128,7 +2130,7 @@ pub fn send_tray_icon_click(
     }
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = SetForegroundWindow(target);
+        // A tray callback can be a hidden message window. Only post to it.
 
         if entry.version >= 4 {
             let wp = WPARAM((((sy as u32 & 0xFFFF) << 16) | (sx as u32 & 0xFFFF)) as usize);

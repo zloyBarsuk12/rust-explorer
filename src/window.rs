@@ -414,6 +414,22 @@ struct AppState {
 }
 
 const TIMER_SUSPEND: usize = 84;
+const TIMER_SETTLE: usize = 85;
+
+// Ask the LFH to decommit unused caches once after a window transition.
+unsafe fn release_idle_heap() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn HeapSetInformation(
+            heap: *mut std::ffi::c_void,
+            kind: i32,
+            info: *mut u32,
+            size: usize,
+        ) -> i32;
+    }
+    let mut optimize = [1u32, 0]; // HEAP_OPTIMIZE_RESOURCES_INFORMATION
+    HeapSetInformation(std::ptr::null_mut(), 3, optimize.as_mut_ptr(), 8);
+}
 const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
 const TIMER_DIR_RELOAD: usize = 79;
@@ -2249,9 +2265,7 @@ impl AppState {
         unsafe {
             ensure_all_hotkeys(hwnd, &self.settings, &mut self.hotkeys, true);
         }
-        crate::fan_control::set_fan_telemetry_needed(
-            self.settings.widget_thermal || self.settings.desk_widget_hw,
-        );
+        crate::fan_control::set_fan_telemetry_needed(&self.settings);
         configure_fan_control(
             &self.settings.fan_control_path,
             &self.settings.fan_active_profile,
@@ -3124,7 +3138,12 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_SUSPEND {
+            if wparam.0 == TIMER_SETTLE {
+                let _ = KillTimer(hwnd, TIMER_SETTLE);
+                if IsWindowVisible(hwnd).as_bool() && state.active_file_op.is_none() && !state.any_pane_loading() {
+                    release_idle_heap();
+                }
+            } else if wparam.0 == TIMER_SUSPEND {
                 if !IsWindowVisible(hwnd).as_bool()
                     && state.active_file_op.is_none()
                     && state.prompt.is_none()
@@ -3136,6 +3155,7 @@ unsafe fn wnd_proc_inner(
                             pane.suspend_large();
                         }
                     }
+                    release_idle_heap();
                 }
             } else if wparam.0 == TIMER_TOAST_CLEAR {
                 let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
@@ -3461,6 +3481,7 @@ unsafe fn wnd_proc_inner(
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
                 let _ = KillTimer(hwnd, TIMER_SUSPEND);
+                let _ = SetTimer(hwnd, TIMER_SETTLE, 3000, None);
                 let initial = state.pane().needs_initial_load;
                 state.ensure_visible_panes_started();
                 let cur_dir = state.pane().saved_path.clone();
@@ -3472,7 +3493,8 @@ unsafe fn wnd_proc_inner(
                     state.reload_current_silent();
                 }
             } else {
-                let _ = SetTimer(hwnd, TIMER_SUSPEND, 30000, None);
+                let _ = KillTimer(hwnd, TIMER_SETTLE);
+                let _ = SetTimer(hwnd, TIMER_SUSPEND, 8000, None);
                 state.renderer = None;
                 state.invalidate_media();
                 state.watch_gen.fetch_add(1, Ordering::SeqCst);

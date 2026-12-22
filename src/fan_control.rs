@@ -137,8 +137,23 @@ static SNAPSHOT: OnceLock<Mutex<ThermalSnapshot>> = OnceLock::new();
 static DS_CACHE: OnceLock<Mutex<DataServerProfileCache>> = OnceLock::new();
 static POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 static FAN_TELEMETRY_NEEDED: AtomicBool = AtomicBool::new(true);
-static CACHED_FANCONTROL_PID: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+static HW_WIDGET: AtomicBool = AtomicBool::new(false);
+static FAN_PANEL: AtomicBool = AtomicBool::new(false);
+static SETTINGS_PANEL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_settings_panel(visible: bool) {
+    SETTINGS_PANEL.store(visible, Ordering::Relaxed);
+    if visible {
+        trigger_immediate_rescan();
+    }
+}
+
+fn details_needed() -> bool {
+    HW_WIDGET.load(Ordering::Relaxed)
+        || FAN_PANEL.load(Ordering::Relaxed)
+        || SETTINGS_PANEL.load(Ordering::Relaxed)
+}
+static CACHED_FANCONTROL_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DATASERVER_PORT: AtomicU16 = AtomicU16::new(8765);
 static CONFIGURED_EXE: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_PROFILE_STORE: OnceLock<Mutex<String>> = OnceLock::new();
@@ -185,12 +200,13 @@ pub fn configure_fan_control(exe_path: &str, active_profile: &str, port: u16) {
     }
 }
 
-pub fn set_fan_telemetry_needed(needed: bool) {
-    FAN_TELEMETRY_NEEDED.store(needed, Ordering::Relaxed);
+pub fn set_fan_telemetry_needed(settings: &AppSettings) {
+    HW_WIDGET.store(settings.desk_widget_hw, Ordering::Relaxed);
+    FAN_TELEMETRY_NEEDED.store(settings.widget_thermal, Ordering::Relaxed);
 }
 
 pub fn start_telemetry_poller(settings: &AppSettings) {
-    set_fan_telemetry_needed(settings.widget_thermal || settings.desk_widget_hw);
+    set_fan_telemetry_needed(settings);
     configure_fan_control(
         &settings.fan_control_path,
         &settings.fan_active_profile,
@@ -203,7 +219,7 @@ pub fn start_telemetry_poller(settings: &AppSettings) {
         let mut tick: u32 = 0;
         loop {
             if !crate::sys_controls::is_fullscreen_game_active()
-                && FAN_TELEMETRY_NEEDED.load(Ordering::Relaxed)
+                && (FAN_TELEMETRY_NEEDED.load(Ordering::Relaxed) || details_needed())
             {
                 refresh_snapshot_now(tick % 10 == 0);
                 tick = tick.wrapping_add(1);
@@ -1019,20 +1035,31 @@ fn fetch_local_http_json(port: u16, path: &str, auth_header: Option<&str>) -> Op
             .collect()
     });
     unsafe {
-        let hsession = WinHttpOpen(
-            w!("RustExplorer-Thermal/0.5"),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if hsession.is_null() {
-            return None;
-        }
-        let _ = WinHttpSetTimeouts(hsession, 160, 160, 200, 280);
+        // Keep one process-wide session for local sensors. Each request still
+        // owns and closes its connection and request handles.
+        static LOCAL_SESSION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let hsession = if let Some(&raw) = LOCAL_SESSION.get() {
+            raw as *mut std::ffi::c_void
+        } else {
+            let session = WinHttpOpen(
+                w!("RustExplorer-Thermal/0.5"),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if session.is_null() {
+                return None;
+            }
+            let _ = WinHttpSetTimeouts(session, 160, 160, 200, 280);
+            let shared = *LOCAL_SESSION.get_or_init(|| session as usize);
+            if shared != session as usize {
+                let _ = WinHttpCloseHandle(session);
+            }
+            shared as *mut std::ffi::c_void
+        };
         let hconnect = WinHttpConnect(hsession, w!("127.0.0.1"), port, 0);
         if hconnect.is_null() {
-            let _ = WinHttpCloseHandle(hsession);
             return None;
         }
         let hreq = WinHttpOpenRequest(
@@ -1046,7 +1073,6 @@ fn fetch_local_http_json(port: u16, path: &str, auth_header: Option<&str>) -> Op
         );
         if hreq.is_null() {
             let _ = WinHttpCloseHandle(hconnect);
-            let _ = WinHttpCloseHandle(hsession);
             return None;
         }
         let hdr_slice = auth_w.as_ref().map(|v| &v[..v.len() - 1]);
@@ -1081,7 +1107,6 @@ fn fetch_local_http_json(port: u16, path: &str, auth_header: Option<&str>) -> Op
         }
         let _ = WinHttpCloseHandle(hreq);
         let _ = WinHttpCloseHandle(hconnect);
-        let _ = WinHttpCloseHandle(hsession);
         if body.is_empty() {
             None
         } else {
@@ -1355,12 +1380,13 @@ fn extract_num_field_ci(seg: &str, key: &str) -> Option<f32> {
 }
 
 fn refresh_snapshot_now(rescan_exe: bool) {
+    static POLL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = POLL.lock().unwrap_or_else(|e| e.into_inner());
     let cpu_pct = get_cpu_usage_pct();
     let (ram_used_gb, ram_total_gb, ram_pct) = get_system_ram_info();
-    let nv = read_nvml();
 
     let mut cpu_temp: Option<f32> = None;
-    let mut gpu_temp: Option<f32> = nv.temp_c;
+    let mut gpu_temp: Option<f32> = None;
     let mut fans: Vec<FanChannel> = Vec::new();
     let mut ds_ok = false;
     let mut hwinfo_ok = false;
@@ -1400,7 +1426,25 @@ fn refresh_snapshot_now(rescan_exe: bool) {
         }
     }
 
-    // 4. Always merge NVIDIA NVML GPU fans if not already listed
+    // The compact CPU + fan badge needs neither GPU load nor per-fan details.
+    let nv = if !details_needed()
+        && cpu_temp.is_some()
+        && fans
+            .iter()
+            .any(|f| f.pct.unwrap_or(0) > 0 || f.rpm.unwrap_or(0) > 0)
+    {
+        crate::gpu_sensor::nvidia_sensor().map(|(temp, rpm)| NvmlReading {
+            temp_c: Some(temp),
+            fan_rpm: Some(rpm),
+            fan_pct: None,
+            util_pct: None,
+            fans: Vec::new(),
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(read_nvml);
+    gpu_temp = nv.temp_c.or(gpu_temp);
     if fans.is_empty() {
         fans.extend(nv.fans);
     } else if !nv.fans.is_empty() && !fans.iter().any(|f| f.name.to_lowercase().contains("gpu")) {
@@ -1658,8 +1702,16 @@ pub fn toggle_fan_popover(fp_hwnd: HWND, screen_x: i32, tb_top: i32) {
         let scale = (st.dpi / 96.0).max(1.0);
         let snap = get_snapshot();
         let prof_rows = ((snap.profiles.len().min(6) + 1) / 2) as i32;
-        let fan_rows = snap.fans.len().min(5) as i32;
-        let need_bridge_btn = !snap.dataserver_connected && !snap.hwinfo_connected && snap.fancontrol_exe.is_some();
+        let fan_rows = if snap.gpu_fan_rpm.is_some()
+            && snap.gpu_pct.is_none()
+            && !snap.fans.iter().any(|f| f.name.to_lowercase().contains("gpu"))
+        {
+            5
+        } else {
+            snap.fans.len().min(5) as i32
+        };
+        let need_bridge_btn =
+            !snap.dataserver_connected && !snap.hwinfo_connected && snap.fancontrol_exe.is_some();
         let extra_h = if need_bridge_btn { 36 } else { 0 };
         let log_h = 200 + fan_rows * 24 + prof_rows.max(1) * 34 + extra_h;
         let phys_w = ((FP_W as f32) * scale).round() as i32;
@@ -1668,7 +1720,10 @@ pub fn toggle_fan_popover(fp_hwnd: HWND, screen_x: i32, tb_top: i32) {
         st.height = phys_h.max(1) as u32;
         if let Some(ref target) = st.target {
             target.SetDpi(st.dpi, st.dpi);
-            let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+            let _ = target.Resize(&D2D_SIZE_U {
+                width: st.width,
+                height: st.height,
+            });
         }
         let hmon = MonitorFromPoint(
             POINT {
@@ -2074,7 +2129,13 @@ unsafe extern "system" fn fp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 != 0 => {
+            FAN_PANEL.store(true, Ordering::Relaxed);
+            trigger_immediate_rescan();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SHOWWINDOW if wparam.0 == 0 => {
+            FAN_PANEL.store(false, Ordering::Relaxed);
             st.target = None;
             st.loaded_theme = None;
             st.b_card = None;

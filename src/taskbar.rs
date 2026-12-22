@@ -1285,7 +1285,7 @@ pub fn set_windows_taskbar_visible(visible: bool) {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 if pid != 0 && pid != self_pid {
-                    let _ = ShowWindow(h, cmd);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, cmd);
                 }
             }
         }
@@ -1962,34 +1962,43 @@ unsafe fn get_window_hicons(hwnd: HWND) -> (isize, isize, bool) {
     let cls_icon = GetClassLongPtrW(hwnd, GCLP_HICON) as isize;
     let cls_sm = GetClassLongPtrW(hwnd, GCLP_HICONSM) as isize;
 
+    let responsive = !IsHungAppWindow(hwnd).as_bool();
     let mut res_big: usize = 0;
-    let ok_big = SendMessageTimeoutW(
-        hwnd,
-        WM_GETICON,
-        WPARAM(ICON_BIG as usize),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        30,
-        Some(&mut res_big),
-    );
+    let ok_big = if responsive {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            30,
+            Some(&mut res_big),
+        )
+    } else {
+        LRESULT(0)
+    };
     let wm_big = if ok_big.0 != 0 { res_big as isize } else { 0 };
 
     let mut res_sm: usize = 0;
-    let ok_sm2 = SendMessageTimeoutW(
-        hwnd,
-        WM_GETICON,
-        WPARAM(ICON_SMALL2 as usize),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        30,
-        Some(&mut res_sm),
-    );
+    let ok_sm2 = if ok_big.0 != 0 {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(ICON_SMALL2 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            30,
+            Some(&mut res_sm),
+        )
+    } else {
+        LRESULT(0)
+    };
     let mut wm_sm = if ok_sm2.0 != 0 && res_sm != 0 {
         res_sm as isize
     } else {
         0
     };
-    if wm_sm == 0 {
+    if wm_sm == 0 && ok_sm2.0 != 0 {
         let ok_sm = SendMessageTimeoutW(
             hwnd,
             WM_GETICON,
@@ -4841,7 +4850,7 @@ unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
             if h == state.main_hwnd && state.settings.hide_windows_taskbar {
                 let _ = ShowWindow(h, SW_HIDE);
             } else {
-                let _ = ShowWindow(h, SW_MINIMIZE);
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_MINIMIZE);
             }
         }
         state.show_desktop_saved = open_list;
@@ -4852,7 +4861,7 @@ unsafe fn toggle_show_desktop_state(state: &mut TaskbarState) {
                 if h == state.main_hwnd && !IsWindowVisible(h).as_bool() {
                     let _ = ShowWindow(h, SW_SHOW);
                 } else {
-                    let _ = ShowWindow(h, SW_RESTORE);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_RESTORE);
                 }
             }
         }
@@ -5466,27 +5475,39 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             hide_all_flyouts(state);
                             let fg = GetForegroundWindow();
                             if !IsWindowVisible(target).as_bool() {
-                                let _ = ShowWindow(target, SW_SHOW);
-                                let _ = SetForegroundWindow(target);
+                                let _ =
+                                    windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_SHOW);
+                                crate::taskbar::focus_responsive_window(target);
                             } else if target == fg && !IsIconic(target).as_bool() {
                                 if target == state.main_hwnd && state.settings.hide_windows_taskbar {
                                     let _ = ShowWindow(target, SW_HIDE);
                                 } else {
-                                    let _ = ShowWindow(target, SW_MINIMIZE);
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                                        target,
+                                        SW_MINIMIZE,
+                                    );
                                 }
                             } else {
                                 if IsIconic(target).as_bool() {
-                                    let _ = ShowWindow(target, SW_RESTORE);
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                                        target, SW_RESTORE,
+                                    );
                                 }
-                                let _ = SetForegroundWindow(target);
+                                crate::taskbar::focus_responsive_window(target);
                             }
                             refresh_windows(state);
                         }
                     }
-                    DragTarget::Running { pid: dpid, hwnd: mut target_h }
-                    | DragTarget::PinnedRunning { pid: dpid, hwnd: mut target_h, .. } => {
-                        let click_target =
-                            finish_taskbar_button_gesture(&mut state.dragging, &mut target_h);
+                    DragTarget::Running {
+                        pid: dpid,
+                        hwnd: mut target_h,
+                    }
+                    | DragTarget::PinnedRunning {
+                        pid: dpid,
+                        hwnd: mut target_h,
+                        ..
+                    } => {
+                        let click_target = finish_taskbar_button_gesture(&mut state.dragging, &mut target_h);
                         let _ = ReleaseCapture();
                         if was_dragging {
                             if order_dirty {
@@ -5532,31 +5553,32 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                     let mut tb_rect = RECT::default();
                                     let _ = GetWindowRect(hwnd, &mut tb_rect);
                                     let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                                    show_task_menu(
-                                        state.tm_hwnd,
-                                        tb_rect.left + click_x,
-                                        tb_rect.top,
-                                        items,
-                                    );
+                                    show_task_menu(state.tm_hwnd, tb_rect.left + click_x, tb_rect.top, items);
                                 }
                             } else {
                                 hide_all_flyouts(state);
                                 let fg = GetForegroundWindow();
                                 if !IsWindowVisible(target).as_bool() {
-                                    let _ = ShowWindow(target, SW_SHOW);
-                                    let _ = SetForegroundWindow(target);
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                                        target, SW_SHOW,
+                                    );
+                                    crate::taskbar::focus_responsive_window(target);
                                 } else if target == fg && !IsIconic(target).as_bool() {
                                     if target == state.main_hwnd && state.settings.hide_windows_taskbar {
                                         let _ = ShowWindow(target, SW_HIDE);
                                     } else {
-                                        let _ = ShowWindow(target, SW_MINIMIZE);
+                                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                                            target,
+                                            SW_MINIMIZE,
+                                        );
                                     }
                                 } else {
                                     if IsIconic(target).as_bool() {
-                                        let _ = ShowWindow(target, SW_RESTORE);
+                                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                                            target, SW_RESTORE,
+                                        );
                                     }
-                                    let _ = SetForegroundWindow(target);
-                                    SwitchToThisWindow(target, true);
+                                    crate::taskbar::focus_responsive_window(target);
                                 }
                                 refresh_windows(state);
                             }
@@ -6884,4 +6906,59 @@ mod tests {
         assert!(pins.is_empty());
         assert_eq!(layout, vec!["__SELF__", "run:c:\\apps\\code.exe", "|:1"]);
     }
+}
+
+/// Never synchronously switch input queues to an unresponsive application.
+pub(crate) unsafe fn focus_responsive_window(hwnd: HWND) {
+    if !IsHungAppWindow(hwnd).as_bool()
+        && SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            40,
+            None,
+        )
+        .0 != 0
+    {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stalled_window_does_not_block_taskbar() {
+    let (ready, window) = std::sync::mpsc::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let owner = std::thread::spawn(move || unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        ready.send(hwnd.0 as usize).unwrap();
+        let _ = stalled.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = DestroyWindow(hwnd);
+    });
+    let target = HWND(window.recv().unwrap() as *mut _);
+    let start = std::time::Instant::now();
+    unsafe {
+        let _ = ShowWindowAsync(target, SW_HIDE);
+        focus_responsive_window(target);
+    }
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    owner.join().unwrap();
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
 }
