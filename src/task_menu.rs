@@ -296,7 +296,7 @@ impl TaskMenuState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -549,8 +549,20 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            st.target = None;
+            st.loaded_theme = None;
+            st.b_card = None;
+            st.b_soft = None;
+            st.b_border = None;
+            st.b_text = None;
+            st.b_danger = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = st.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }

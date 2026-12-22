@@ -2257,7 +2257,7 @@ impl AppState {
             &self.settings.fan_active_profile,
             self.settings.fan_dataserver_port,
         );
-        sync_desktop_widgets(&self.desktop_widgets, &self.settings);
+        sync_desktop_widgets(hwnd, &mut self.desktop_widgets, &self.settings);
     }
 
     fn sync_settings(&mut self, hwnd: HWND) {
@@ -2859,7 +2859,7 @@ pub fn preview_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) 
             st.clamp_scroll();
             apply_dwm_backdrop(main_hwnd, st.settings.theme, st.settings.backdrop);
             update_taskbar_settings(st.taskbar_hwnd, &st.settings);
-            sync_desktop_widgets(&st.desktop_widgets, &st.settings);
+            sync_desktop_widgets(main_hwnd, &mut st.desktop_widgets, &st.settings);
             if IsWindowVisible(main_hwnd).as_bool() {
                 let _ = InvalidateRect(main_hwnd, None, false);
             }
@@ -2931,7 +2931,7 @@ pub fn set_active_fan_profile_from_ui(main_hwnd: HWND, profile_name: String) {
             let st = &mut *ptr;
             st.settings.fan_active_profile = profile_name;
             st.settings.save();
-            sync_desktop_widgets(&st.desktop_widgets, &st.settings);
+            sync_desktop_widgets(main_hwnd, &mut st.desktop_widgets, &st.settings);
             sync_settings_window(
                 st.settings_hwnd,
                 &st.settings,

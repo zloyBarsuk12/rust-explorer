@@ -116,21 +116,31 @@ struct WidgetState {
 }
 
 pub fn create_desktop_widgets(main_hwnd: HWND, settings: &AppSettings) -> DesktopWidgets {
-    let clock = create_one_widget(main_hwnd, WidgetKind::Clock, settings).unwrap_or_default();
-    let hw = create_one_widget(main_hwnd, WidgetKind::Hardware, settings).unwrap_or_default();
-    let drives = create_one_widget(main_hwnd, WidgetKind::Drives, settings).unwrap_or_default();
-    DesktopWidgets { clock, hw, drives }
+    let mut widgets = DesktopWidgets::default();
+    sync_desktop_widgets(main_hwnd, &mut widgets, settings);
+    widgets
 }
 
-pub fn sync_desktop_widgets(dw: &DesktopWidgets, settings: &AppSettings) {
-    for (hwnd, kind) in [
-        (dw.clock, WidgetKind::Clock),
-        (dw.hw, WidgetKind::Hardware),
-        (dw.drives, WidgetKind::Drives),
+pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: &AppSettings) {
+    for (slot, kind) in [
+        (&mut dw.clock, WidgetKind::Clock),
+        (&mut dw.hw, WidgetKind::Hardware),
+        (&mut dw.drives, WidgetKind::Drives),
     ] {
-        if hwnd.0.is_null() {
+        if !kind.is_enabled(settings) {
+            if !slot.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(*slot, 1);
+                    let _ = ShowWindow(*slot, SW_HIDE);
+                }
+            }
             continue;
         }
+        if slot.0.is_null() {
+            *slot = create_one_widget(main_hwnd, kind, settings).unwrap_or_default();
+            continue;
+        }
+        let hwnd = *slot;
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetState;
             if ptr.is_null() {
@@ -148,18 +158,15 @@ pub fn sync_desktop_widgets(dw: &DesktopWidgets, settings: &AppSettings) {
                 let ny = next_pos.1.clamp(vy + 8, (vy + vh - st.height as i32 - 58).max(vy + 8));
                 let _ = SetWindowPos(hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
-            let show = kind.is_enabled(settings);
-            if show {
-                if kind == WidgetKind::Drives && st.drives.is_empty() {
-                    st.drives = scan_drives_fast();
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
+                if kind == WidgetKind::Drives {
                     spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
                 }
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                let _ = InvalidateRect(hwnd, None, false);
-            } else {
-                let _ = ShowWindow(hwnd, SW_HIDE);
             }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = InvalidateRect(hwnd, None, false);
         }
     }
 }
@@ -411,7 +418,7 @@ impl WidgetState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -759,8 +766,25 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             st.moved = false;
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            st.target = None;
+            st.loaded_theme = None;
+            st.b_bg = None;
+            st.b_pill = None;
+            st.b_soft = None;
+            st.b_border = None;
+            st.b_text = None;
+            st.b_muted = None;
+            st.b_accent = None;
+            st.b_success = None;
+            st.b_amber = None;
+            st.b_danger = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = st.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -772,4 +796,16 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+#[test]
+fn disabled_desktop_widgets_allocate_no_windows() {
+    let settings = AppSettings {
+        desk_widget_clock: false,
+        desk_widget_hw: false,
+        desk_widget_drives: false,
+        ..AppSettings::default()
+    };
+    let dw = create_desktop_widgets(HWND::default(), &settings);
+    assert!(dw.clock.0.is_null() && dw.hw.0.is_null() && dw.drives.0.is_null());
 }

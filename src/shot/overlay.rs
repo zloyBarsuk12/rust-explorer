@@ -494,7 +494,7 @@ impl OverlayState {
                 pixelSize: D2D_SIZE_U { width: self.img.width, height: self.img.height },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? };
+            let rt = crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?;
             let base: ID2D1RenderTarget = rt.cast()?;
             let mk = |r, g, b, a| -> Result<ID2D1SolidColorBrush> {
                 unsafe { base.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None) }

@@ -542,7 +542,7 @@ unsafe extern "system" fn rec_pill_proc(
                     pixelSize: D2D_SIZE_U { width: REC_W as u32, height: REC_H as u32 },
                     presentOptions: D2D1_PRESENT_OPTIONS_NONE,
                 };
-                if let Ok(rt) = st.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) {
+                if let Ok(rt) = crate::graphics::hwnd_target(&st.factory, &rt_props, &hwnd_props) {
                     if let Ok(base) = rt.cast::<ID2D1RenderTarget>() {
                         st.b_bg = base.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.11, g: 0.12, b: 0.16, a: 0.96 }, None).ok();
                         st.b_red = base.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.92, g: 0.24, b: 0.28, a: 1.0 }, None).ok();

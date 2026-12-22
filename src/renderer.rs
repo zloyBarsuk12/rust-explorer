@@ -515,7 +515,7 @@ impl Renderer {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
             self.shell_ext_cache.clear();
             self.async_bmp_cache.clear();

@@ -152,7 +152,7 @@ impl PinState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? };
+            let rt = crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?;
             let base_rt: ID2D1RenderTarget = rt.cast()?;
             let bmp_props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {

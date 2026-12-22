@@ -1058,6 +1058,7 @@ struct MediaJob {
 
 #[derive(Default)]
 struct AsyncMediaStore {
+    workers: usize,
     generation: u64,
     ready: crate::memory::Cache<Option<Arc<RawPremulBitmap>>>,
     in_flight: HashSet<String>,
@@ -1070,14 +1071,25 @@ static SHELL_ICON_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = Onc
 /// Separate 2-thread WIC image thumbnail decoder pool (pure WIC decoding, zero `shell32.dll` calls).
 static WIC_THUMB_WORKER: OnceLock<Arc<(Mutex<AsyncMediaStore>, Condvar)>> = OnceLock::new();
 
-fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
-    let pair = Arc::new((Mutex::new(AsyncMediaStore::default()), Condvar::new()));
-    for _ in 0..threads {
-        let pair_bg = Arc::clone(&pair);
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
+const MEDIA_IDLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(100)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+fn wake_worker(pair: &Arc<(Mutex<AsyncMediaStore>, Condvar)>, store: &mut AsyncMediaStore, limit: usize) {
+    // Update the worker count and the queue under the same lock, including
+    // idle shutdown, so a concurrent enqueue cannot strand a request.
+    if store.workers >= limit {
+        pair.1.notify_one();
+        return;
+    }
+    store.workers += 1;
+    let pair_bg = Arc::clone(pair);
+    let started = std::thread::Builder::new()
+        .name("shell-media".into())
+        .spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let (lock, cvar) = &*pair_bg;
             loop {
                 let job = {
@@ -1086,10 +1098,20 @@ fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
                         Err(p) => p.into_inner(),
                     };
                     while guard.queue.is_empty() {
-                        guard = match cvar.wait(guard) {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
+                        let (next, timeout) = cvar
+                            .wait_timeout(guard, MEDIA_IDLE)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                        if timeout.timed_out() && guard.queue.is_empty() {
+                            guard.workers -= 1;
+                            drop(guard);
+                            if com {
+                                unsafe {
+                                    windows::Win32::System::Com::CoUninitialize();
+                                }
+                            }
+                            return;
+                        }
                     }
                     guard.queue.pop_back()
                 };
@@ -1128,25 +1150,30 @@ fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
                 }
             }
         });
+    if started.is_err() {
+        store.workers -= 1;
+        if store.workers == 0 {
+            store.queue.clear();
+            store.in_flight.clear();
+        } else {
+            pair.1.notify_one();
+        }
     }
-    pair
 }
 
 fn shell_icon_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
-    SHELL_ICON_WORKER.get_or_init(|| spawn_media_pool(1))
+    SHELL_ICON_WORKER.get_or_init(Default::default)
 }
 
 fn wic_thumb_worker() -> &'static Arc<(Mutex<AsyncMediaStore>, Condvar)> {
-    WIC_THUMB_WORKER.get_or_init(|| spawn_media_pool(2))
+    WIC_THUMB_WORKER.get_or_init(Default::default)
 }
 
 /// Non-blocking extension icon lookup/enqueue off the UI thread so `WM_PAINT` NEVER calls `SHGetFileInfoW`!
-pub fn query_or_enqueue_ext_shell_icon(
-    ext_low: &str,
-    notify_hwnd: HWND,
-) -> Option<Arc<RawPremulBitmap>> {
+pub fn query_or_enqueue_ext_shell_icon(ext_low: &str, notify_hwnd: HWND) -> Option<Arc<RawPremulBitmap>> {
     let key = format!("ext:{}", ext_low);
-    let (lock, cvar) = &**shell_icon_worker();
+    let pool = shell_icon_worker();
+    let (lock, _) = &**pool;
     let mut guard = lock.lock().ok()?;
     if let Some(cached) = guard.ready.get(&key) {
         return cached.clone();
@@ -1165,7 +1192,7 @@ pub fn query_or_enqueue_ext_shell_icon(
             kind: MediaJobKind::ExtShellIcon(ext_low.to_string()),
             notify_hwnd: notify_hwnd.0 as isize,
         });
-        cvar.notify_one();
+        wake_worker(pool, &mut guard, 1);
     }
     None
 }
@@ -1184,7 +1211,7 @@ pub fn query_or_enqueue_async_media(
     } else {
         shell_icon_worker()
     };
-    let (lock, cvar) = &**pool;
+    let (lock, _) = &**pool;
     let mut guard = lock.lock().ok()?;
     if let Some(cached) = guard.ready.get(&key) {
         return cached.clone();
@@ -1207,7 +1234,7 @@ pub fn query_or_enqueue_async_media(
             },
             notify_hwnd: notify_hwnd.0 as isize,
         });
-        cvar.notify_one();
+        wake_worker(pool, &mut guard, if want_image_thumb { 2 } else { 1 });
     }
     None
 }
@@ -1322,5 +1349,38 @@ mod tests {
 
         let stock_drv = load_stock_fixed_drive_icon().expect("stock fixed drive icon");
         assert_eq!((stock_drv.width, stock_drv.height), (48, 48));
+    }
+}
+
+#[test]
+fn media_pool_restarts_after_idle_and_delivers_both_requests() {
+    let pair: Arc<(Mutex<AsyncMediaStore>, Condvar)> = Default::default();
+    for n in 0..2 {
+        let key = format!("missing-{n}");
+        {
+            let mut store = pair.0.lock().unwrap();
+            store.in_flight.insert(key.clone());
+            store.queue.push_back(MediaJob {
+                generation: 0,
+                key: key.clone(),
+                kind: MediaJobKind::ImageThumb(PathBuf::new()),
+                notify_hwnd: 0,
+            });
+            wake_worker(&pair, &mut store, 2);
+            assert_eq!(store.workers, 1);
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let mut store = pair.0.lock().unwrap();
+            if store.workers == 0 {
+                assert!(store.in_flight.is_empty());
+                assert!(store.queue.is_empty());
+                assert!(store.ready.get(&key).is_some());
+                break;
+            }
+            drop(store);
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

@@ -2648,7 +2648,7 @@ impl TaskbarState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
             self.icon_cache.clear();
             self.dynamic_icon_bitmap_cache.clear();
@@ -4184,7 +4184,7 @@ impl ControlCenterState {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -4371,7 +4371,7 @@ impl CalendarState {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -4525,7 +4525,7 @@ impl StartMenuState {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
             self.icon_cache.clear();
         }
@@ -6294,8 +6294,23 @@ unsafe extern "system" fn cc_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            state.target = None;
+            state.loaded_theme = None;
+            state.b_card = None;
+            state.b_pill = None;
+            state.b_soft = None;
+            state.b_border = None;
+            state.b_text = None;
+            state.b_muted = None;
+            state.b_accent = None;
+            state.b_danger = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = state.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = state.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -6365,8 +6380,22 @@ unsafe extern "system" fn cal_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            state.target = None;
+            state.loaded_theme = None;
+            state.b_card = None;
+            state.b_pill = None;
+            state.b_soft = None;
+            state.b_border = None;
+            state.b_text = None;
+            state.b_muted = None;
+            state.b_accent = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = state.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = state.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -6553,8 +6582,26 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            state.target = None;
+            state.loaded_theme = None;
+            state.icon_cache.clear();
+            state.b_card = None;
+            state.b_pill = None;
+            state.b_soft = None;
+            state.b_border = None;
+            state.b_text = None;
+            state.b_muted = None;
+            state.b_accent = None;
+            state.b_ffront = None;
+            state.b_fback = None;
+            state.b_danger = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = state.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = state.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }

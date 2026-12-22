@@ -394,7 +394,33 @@ type FnNvmlGetFanPct = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnNvmlGetFanPctV2 = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 type FnNvmlGetFanRpm = unsafe extern "C" fn(*mut c_void, *mut NvmlFanSpeedInfoV1) -> i32;
 
+// The driver may map tens of MiB of private image pages for a single poll.
+// Keep function pointers and device handles inside a single, serialized session.
+struct NvmlLibrary {
+    module: HMODULE,
+    shutdown: Option<FnNvmlInit>,
+}
+
+impl Drop for NvmlLibrary {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(shutdown) = self.shutdown {
+                if shutdown() != 0 {
+                    // A failed shutdown can leave driver code active. Retain one
+                    // reference, not one reference per poll, in that case.
+                    static RETAINED: AtomicBool = AtomicBool::new(false);
+                    if !RETAINED.swap(true, Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            }
+            let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
 struct NvmlApi {
+    _library: NvmlLibrary,
     device: *mut c_void,
     get_temp: Option<FnNvmlGetTemp>,
     get_util: Option<FnNvmlGetUtil>,
@@ -404,40 +430,126 @@ struct NvmlApi {
     get_fan_rpm: Option<FnNvmlGetFanRpm>,
 }
 
-unsafe impl Send for NvmlApi {}
-unsafe impl Sync for NvmlApi {}
+// Don't retry a missing or unavailable driver on every telemetry tick.
+static NVML_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-static NVML: OnceLock<Option<NvmlApi>> = OnceLock::new();
+// On DCH installations System32\nvml.dll is a forwarding DLL. It can keep
+// the real driver mapped for the lifetime of the process even after shutdown.
+// Only accept a sibling of the NVIDIA display driver in the system DriverStore.
+fn driver_nvml() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    use windows::Win32::System::Registry::*;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut system = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
+    if len == 0 || len >= system.len() {
+        return None;
+    }
+    let store = PathBuf::from(std::ffi::OsString::from_wide(&system[..len]))
+        .join(r"DriverStore\FileRepository")
+        .canonicalize()
+        .ok()?;
+    for index in 0..64 {
+        let mut adapter = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(None, index, &mut adapter, 0) }.as_bool() {
+            break;
+        }
+        let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or_default());
+        if !text(&adapter.DeviceID)
+            .to_ascii_uppercase()
+            .starts_with(r"PCI\VEN_10DE&")
+        {
+            continue;
+        }
+        let key = text(&adapter.DeviceKey).to_ascii_lowercase();
+        let Some(subkey) = key.strip_prefix(r"\registry\machine\") else {
+            continue;
+        };
+        let mut names = [0u16; 4096];
+        let mut size = std::mem::size_of_val(&names) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                &HSTRING::from(subkey),
+                w!("UserModeDriverName"),
+                RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ,
+                None,
+                Some(names.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if result.is_err() {
+            continue;
+        }
+        for name in names.split(|c| *c == 0).take_while(|s| !s.is_empty()) {
+            let driver = PathBuf::from(std::ffi::OsString::from_wide(name));
+            if !driver.is_absolute() || !driver.ends_with("nvldumdx.dll") {
+                continue;
+            }
+            if let Ok(path) = driver.with_file_name("nvml.dll").canonicalize() {
+                if path.starts_with(&store) && path.ends_with("nvml.dll") {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
 
 fn init_nvml() -> Option<NvmlApi> {
-    unsafe {
-        let hmod = LoadLibraryW(w!("nvml.dll"))
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    static DRIVER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if let Some(path) = DRIVER.get_or_init(driver_nvml) {
+        if let Ok(module) = unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(path.as_os_str()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } {
+            if let Some(api) = bind_nvml(module) {
+                return Some(api);
+            }
+        }
+    }
+    // Older drivers may only expose the normal NVML entry point.
+    let module = unsafe {
+        LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
             .or_else(|_| LoadLibraryW(w!("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll")))
-            .ok()?;
+            .ok()?
+    };
+    bind_nvml(module)
+}
+
+fn bind_nvml(hmod: HMODULE) -> Option<NvmlApi> {
+    unsafe {
         if hmod.is_invalid() {
             return None;
         }
-        let Some(init_ptr) = GetProcAddress(hmod, s!("nvmlInit_v2"))
-            .or_else(|| GetProcAddress(hmod, s!("nvmlInit")))
-        else {
-            let _ = FreeLibrary(hmod);
-            return None;
+        let mut library = NvmlLibrary {
+            module: hmod,
+            shutdown: None,
         };
+        let shutdown = GetProcAddress(hmod, s!("nvmlShutdown"))?;
+        let init_ptr =
+            GetProcAddress(hmod, s!("nvmlInit_v2")).or_else(|| GetProcAddress(hmod, s!("nvmlInit")))?;
         let init_fn: FnNvmlInit = std::mem::transmute(init_ptr);
         if init_fn() != 0 {
-            let _ = FreeLibrary(hmod);
             return None;
         }
-        let Some(handle_ptr) = GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex_v2"))
-            .or_else(|| GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex")))
-        else {
-            let _ = FreeLibrary(hmod);
-            return None;
-        };
+        library.shutdown = Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, FnNvmlInit>(shutdown));
+        let handle_ptr = GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex_v2"))
+            .or_else(|| GetProcAddress(hmod, s!("nvmlDeviceGetHandleByIndex")))?;
         let handle_fn: FnNvmlGetHandle = std::mem::transmute(handle_ptr);
         let mut dev: *mut c_void = std::ptr::null_mut();
         if handle_fn(0, &mut dev) != 0 || dev.is_null() {
-            let _ = FreeLibrary(hmod);
             return None;
         }
         let get_temp = GetProcAddress(hmod, s!("nvmlDeviceGetTemperature"))
@@ -454,6 +566,7 @@ fn init_nvml() -> Option<NvmlApi> {
             .map(|p| std::mem::transmute::<_, FnNvmlGetFanRpm>(p));
 
         Some(NvmlApi {
+            _library: library,
             device: dev,
             get_temp,
             get_util,
@@ -474,7 +587,13 @@ struct NvmlReading {
 }
 
 fn read_nvml() -> NvmlReading {
-    let Some(api) = NVML.get_or_init(init_nvml).as_ref() else {
+    let mut retry = NVML_RETRY.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if retry.is_some_and(|deadline| now > deadline) {
+        *retry = None;
+    }
+    let Some(api) = retry.is_none().then(init_nvml).flatten() else {
+        retry.get_or_insert(now + Duration::from_secs(60));
         return NvmlReading {
             temp_c: None,
             util_pct: None,
@@ -1588,13 +1707,33 @@ pub fn toggle_fan_popover(fp_hwnd: HWND, screen_x: i32, tb_top: i32) {
 fn apply_fp_backdrop(hwnd: HWND, settings: &AppSettings) {
     unsafe {
         let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const c_void,
+            4,
+        );
         let corner: u32 = 2;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const c_void, 4);
-        let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            4,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         let val: u32 = settings.backdrop as u32;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &val as *const _ as *const c_void, 4);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &val as *const _ as *const c_void,
+            4,
+        );
     }
 }
 
@@ -1603,7 +1742,10 @@ impl FanPopState {
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
                 dpiX: self.dpi,
                 dpiY: self.dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -1611,10 +1753,17 @@ impl FanPopState {
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: self.hwnd,
-                pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
+                pixelSize: D2D_SIZE_U {
+                    width: self.width.max(1),
+                    height: self.height.max(1),
+                },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(unsafe { self.factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)? });
+            self.target = Some(crate::graphics::hwnd_target(
+                &self.factory,
+                &rt_props,
+                &hwnd_props,
+            )?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -1925,8 +2074,23 @@ unsafe extern "system" fn fp_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            st.target = None;
+            st.loaded_theme = None;
+            st.b_card = None;
+            st.b_pill = None;
+            st.b_soft = None;
+            st.b_border = None;
+            st.b_text = None;
+            st.b_muted = None;
+            st.b_accent = None;
+            st.b_success = None;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = st.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
