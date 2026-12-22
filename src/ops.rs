@@ -1,4 +1,6 @@
-use std::io::{Read, Write};
+use std::io::Read;
+#[path = "transfer.rs"]
+mod transfer;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +34,6 @@ const FILE_ATTR_READONLY: u32 = 0x0001;
 const FILE_ATTR_DIRECTORY: u32 = 0x0010;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
 const MAX_COPY_DEPTH: usize = 96;
-const STREAM_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB streaming buffer
 
 pub struct CopyMoveReport {
     pub completed: usize,
@@ -471,19 +472,19 @@ pub fn clipboard_read_drop_files(hwnd: HWND) -> (Vec<PathBuf>, bool) {
     (paths, is_move)
 }
 
-pub fn clipboard_clear_if_hdrop(hwnd: HWND) {
+pub fn clipboard_clear_if_hdrop(hwnd: HWND, sequence: u32) {
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() && OpenClipboard(hwnd).is_ok() {
-            let _ = EmptyClipboard();
+            if sequence != 0 && windows::Win32::System::DataExchange::GetClipboardSequenceNumber() == sequence
+            {
+                let _ = EmptyClipboard();
+            }
             let _ = CloseClipboard();
         }
     }
 }
 
-pub fn duplicate_paths_with_progress(
-    paths: &[PathBuf],
-    prog: Option<&FileOpProgress>,
-) -> CopyMoveReport {
+pub fn duplicate_paths_with_progress(paths: &[PathBuf], prog: Option<&FileOpProgress>) -> CopyMoveReport {
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(paths.len());
     for src in paths {
         let Some(parent) = src.parent() else {
@@ -503,9 +504,9 @@ pub fn duplicate_paths_with_progress(
     if plan.is_empty() {
         return CopyMoveReport {
             completed: 0,
-            partial_errors: 0,
+            partial_errors: paths.len(),
             cancelled: false,
-            first_error: None,
+            first_error: Some("Нет доступных файлов".into()),
         };
     }
 
@@ -528,10 +529,9 @@ pub fn duplicate_paths_with_progress(
         p.indeterminate.store(false, Ordering::Relaxed);
     }
 
-    let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut completed = 0usize;
-    let mut partial_errors = 0usize;
-    let mut first_error: Option<String> = None;
+    let mut partial_errors = paths.len() - plan.len();
+    let mut first_error: Option<String> = (partial_errors > 0).then(|| "Некоторые пути недоступны".into());
 
     for (src, dst, _) in plan {
         if prog.is_some_and(|p| p.is_cancelled()) {
@@ -548,7 +548,7 @@ pub fn duplicate_paths_with_progress(
             &dst,
             0,
             prog,
-            &mut chunk_buf,
+            &mut transfer::Journal::default(),
             &mut tree_errs,
             &mut first_error,
         ) {
@@ -603,6 +603,15 @@ fn split_file_stem_and_ext(name: &str, is_dir: bool) -> (&str, &str) {
 }
 
 pub fn unique_dest_path_for(dest_dir: &Path, src: &Path, is_dir: bool) -> PathBuf {
+    unique_unreserved(dest_dir, src, is_dir, &Default::default())
+}
+
+fn unique_unreserved(
+    dest_dir: &Path,
+    src: &Path,
+    is_dir: bool,
+    reserved: &std::collections::HashSet<String>,
+) -> PathBuf {
     let raw_name = src
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -615,7 +624,9 @@ pub fn unique_dest_path_for(dest_dir: &Path, src: &Path, is_dir: bool) -> PathBu
         } else {
             dest_dir.join(format!("{} - копия ({}){}", stem, i, ext))
         };
-        if std::fs::symlink_metadata(&candidate).is_err() {
+        if !reserved.contains(&candidate.to_string_lossy().to_lowercase())
+            && std::fs::symlink_metadata(to_long_win_path(&candidate)).is_err()
+        {
             return candidate;
         }
     }
@@ -713,7 +724,7 @@ fn copy_single_file_streaming(
     src: &Path,
     dst: &Path,
     prog: Option<&FileOpProgress>,
-    buf: &mut [u8],
+    journal: &mut transfer::Journal,
 ) -> std::io::Result<()> {
     if let Some(p) = prog {
         if p.is_cancelled() {
@@ -724,47 +735,7 @@ fn copy_single_file_streaming(
         }
     }
 
-    let long_src = to_long_win_path(src);
-    let long_dst = to_long_win_path(dst);
-
-    let mut reader = std::fs::File::open(&long_src)?;
-    let src_modified = reader.metadata().ok().and_then(|m| m.modified().ok());
-    let mut writer = std::fs::File::create(&long_dst)?;
-
-    let copy_res: std::io::Result<()> = (|| {
-        loop {
-            if let Some(p) = prog {
-                if p.is_cancelled() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Cancelled",
-                    ));
-                }
-            }
-            let n = reader.read(buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            if let Some(p) = prog {
-                p.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
-            }
-        }
-        writer.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = copy_res {
-        drop(writer);
-        // Remove partial/incomplete destination file on cancellation or I/O failure!
-        let _ = std::fs::remove_file(&long_dst);
-        return Err(err);
-    }
-
-    if let Some(mtime) = src_modified {
-        let _ = writer.set_modified(mtime);
-    }
-    drop(writer);
+    transfer::copy(src, dst, prog, journal)?;
 
     if let Some(p) = prog {
         p.files_done.fetch_add(1, Ordering::Relaxed);
@@ -777,7 +748,7 @@ fn copy_tree_streaming(
     dst: &Path,
     depth: usize,
     prog: Option<&FileOpProgress>,
-    buf: &mut [u8],
+    journal: &mut transfer::Journal,
     child_errors: &mut usize,
     first_error: &mut Option<String>,
 ) -> std::io::Result<()> {
@@ -800,7 +771,7 @@ fn copy_tree_streaming(
     if is_reparse {
         if raw_is_dir {
             // Skip NTFS directory junctions / mount points / dir symlinks (prevents infinite `Application Data` loops!)
-            return if depth == 0 {
+            return if depth == 0 || journal.moving {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "Directory junction/symlink skipped",
@@ -809,12 +780,12 @@ fn copy_tree_streaming(
                 Ok(())
             };
         }
-        return copy_single_file_streaming(src, dst, prog, buf);
+        return copy_single_file_streaming(src, dst, prog, journal);
     }
 
     if raw_is_dir {
         let long_dst = to_long_win_path(dst);
-        std::fs::create_dir_all(&long_dst)?;
+        std::fs::create_dir(&long_dst)?;
         for entry in std::fs::read_dir(&long_src)? {
             let entry = match entry {
                 Ok(e) => e,
@@ -832,7 +803,7 @@ fn copy_tree_streaming(
                 &child_dst,
                 depth + 1,
                 prog,
-                buf,
+                journal,
                 child_errors,
                 first_error,
             ) {
@@ -845,9 +816,12 @@ fn copy_tree_streaming(
                 }
             }
         }
+        if journal.moving {
+            journal.dirs.push(src.to_owned());
+        }
         Ok(())
     } else {
-        copy_single_file_streaming(src, dst, prog, buf)
+        copy_single_file_streaming(src, dst, prog, journal)
     }
 }
 
@@ -1652,8 +1626,7 @@ pub fn zip_extract_archive(archive: &Path, dest_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Copies or moves `paths` to `dest_dir` with 1 MiB streaming progress, instant cancellation,
-/// zero-data-loss cross-volume Move protection, and single top-level `is_same_or_descendant_dir` check!
+/// Plan names before execution. Both native paths also reject concurrent conflicts.
 pub fn copy_or_move_paths_with_progress(
     paths: &[PathBuf],
     dest_dir: &Path,
@@ -1662,12 +1635,17 @@ pub fn copy_or_move_paths_with_progress(
 ) -> CopyMoveReport {
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(paths.len());
     let mut first_error: Option<String> = None;
+    let mut reserved = std::collections::HashSet::new();
+    let mut partial_errors = 0;
 
     for src in paths {
         let Some(name) = src.file_name() else {
+            partial_errors += 1;
+            first_error.get_or_insert_with(|| "Некорректный путь".into());
             continue;
         };
         let Ok(sym_meta) = std::fs::symlink_metadata(to_long_win_path(src)) else {
+            partial_errors += 1;
             if first_error.is_none() {
                 first_error = Some("исходный файл или папка не найдены".to_string());
             }
@@ -1676,33 +1654,36 @@ pub fn copy_or_move_paths_with_progress(
         let is_dir = (sym_meta.file_attributes() & FILE_ATTR_DIRECTORY) != 0;
         let is_reparse = (sym_meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0;
         if is_dir && is_reparse {
+            partial_errors += 1;
             if first_error.is_none() {
                 first_error = Some("символьная ссылка/junction папки пропущена".to_string());
             }
             continue;
         }
         if is_dir && is_same_or_descendant_dir(src, dest_dir) {
+            partial_errors += 1;
             if first_error.is_none() {
                 first_error = Some("нельзя скопировать папку внутрь самой себя".to_string());
             }
             continue;
         }
         let mut dst = dest_dir.join(name);
-        if dst == *src {
-            if is_move {
-                continue;
-            }
-            dst = unique_dest_path_for(dest_dir, src, is_dir);
-        } else if std::fs::symlink_metadata(to_long_win_path(&dst)).is_ok() {
-            dst = unique_dest_path_for(dest_dir, src, is_dir);
+        if dst == *src && is_move {
+            continue;
         }
+        if reserved.contains(&dst.to_string_lossy().to_lowercase())
+            || std::fs::symlink_metadata(to_long_win_path(&dst)).is_ok()
+        {
+            dst = unique_unreserved(dest_dir, src, is_dir, &reserved);
+        }
+        reserved.insert(dst.to_string_lossy().to_lowercase());
         plan.push((src.clone(), dst, is_dir));
     }
 
     if plan.is_empty() {
         return CopyMoveReport {
             completed: 0,
-            partial_errors: 0,
+            partial_errors,
             cancelled: false,
             first_error,
         };
@@ -1710,7 +1691,6 @@ pub fn copy_or_move_paths_with_progress(
 
     // 2. Fast same-volume `rename` pass for moves (`Ctrl+X` / `F6` on the same SSD takes <0.5ms!)
     let mut completed = 0usize;
-    let mut partial_errors = 0usize;
     let mut need_stream: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for (src, dst, is_dir) in plan {
         if prog.is_some_and(|p| p.is_cancelled()) {
@@ -1721,7 +1701,7 @@ pub fn copy_or_move_paths_with_progress(
                 first_error,
             };
         }
-        if is_move && std::fs::rename(to_long_win_path(&src), to_long_win_path(&dst)).is_ok() {
+        if is_move && transfer::rename_exclusive(&src, &dst) {
             completed += 1;
         } else {
             need_stream.push((src, dst, is_dir));
@@ -1757,8 +1737,7 @@ pub fn copy_or_move_paths_with_progress(
         p.indeterminate.store(false, Ordering::Relaxed);
     }
 
-    // 4. Stream in 1 MiB chunks with zero-data-loss cross-volume Move protection!
-    let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
+    // Cross-volume cleanup uses only entries recorded during this copy.
     for (src, dst, _is_dir) in need_stream {
         if prog.is_some_and(|p| p.is_cancelled()) {
             return CopyMoveReport {
@@ -1769,33 +1748,29 @@ pub fn copy_or_move_paths_with_progress(
             };
         }
         let mut tree_errs = 0usize;
+        let mut journal = transfer::Journal::default();
+        journal.moving = is_move;
         match copy_tree_streaming(
             &src,
             &dst,
             0,
             prog,
-            &mut chunk_buf,
+            &mut journal,
             &mut tree_errs,
             &mut first_error,
         ) {
             Ok(()) => {
-                if is_move {
-                    if tree_errs == 0 {
-                        // Safe to remove source ONLY when 100% of child files copied with zero errors!
-                        if let Err(e) = remove_tree_permanent_safe(&src, 0, None) {
-                            partial_errors += 1;
-                            if first_error.is_none() {
-                                first_error = Some(explain_io_error_ru(&e));
-                            }
-                        }
-                    } else {
-                        // Preserve source folder so zero user files are ever lost!
-                        partial_errors += tree_errs;
+                partial_errors += tree_errs;
+                if is_move && tree_errs == 0 {
+                    if let Err(e) = journal.finish(prog) {
+                        partial_errors += 1;
+                        first_error.get_or_insert_with(|| explain_io_error_ru(&e));
+                        continue;
                     }
-                } else {
-                    partial_errors += tree_errs;
                 }
-                completed += 1;
+                if tree_errs == 0 {
+                    completed += 1;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                 return CopyMoveReport {
@@ -1827,3 +1802,7 @@ pub fn copy_or_move_paths_with_progress(
 pub fn copy_or_move_paths(paths: &[PathBuf], dest_dir: &Path, is_move: bool) -> usize {
     copy_or_move_paths_with_progress(paths, dest_dir, is_move, None).completed
 }
+
+#[cfg(test)]
+#[path = "transfer_tests.rs"]
+mod transfer_tests;

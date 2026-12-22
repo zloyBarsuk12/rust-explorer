@@ -124,7 +124,7 @@ impl ShotLayer {
 
 #[derive(Clone)]
 struct EditorSnapshot {
-    img: CapturedImage,
+    pixels: super::capture::PixelChange,
     layers: Vec<ShotLayer>,
     next_step: u32,
 }
@@ -446,7 +446,7 @@ impl EditorState {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(EditorSnapshot {
-            img: self.img.clone(),
+            pixels: super::capture::PixelChange::Layers,
             layers: self.layers.clone(),
             next_step: self.next_step,
         });
@@ -457,15 +457,11 @@ impl EditorState {
     }
 
     fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(EditorSnapshot {
-                img: self.img.clone(),
-                layers: self.layers.clone(),
-                next_step: self.next_step,
-            });
-            self.img = prev.img;
-            self.layers = prev.layers;
-            self.next_step = prev.next_step;
+        if let Some(mut item) = self.undo_stack.pop() {
+            item.pixels.swap(&mut self.img);
+            std::mem::swap(&mut self.layers, &mut item.layers);
+            std::mem::swap(&mut self.next_step, &mut item.next_step);
+            self.redo_stack.push(item);
             self.selected_layer = None;
             self.editing_text = None;
             self.bitmap_dirty = true;
@@ -474,15 +470,11 @@ impl EditorState {
     }
 
     fn redo(&mut self) {
-        if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(EditorSnapshot {
-                img: self.img.clone(),
-                layers: self.layers.clone(),
-                next_step: self.next_step,
-            });
-            self.img = next.img;
-            self.layers = next.layers;
-            self.next_step = next.next_step;
+        if let Some(mut item) = self.redo_stack.pop() {
+            item.pixels.swap(&mut self.img);
+            std::mem::swap(&mut self.layers, &mut item.layers);
+            std::mem::swap(&mut self.next_step, &mut item.next_step);
+            self.undo_stack.push(item);
             self.selected_layer = None;
             self.editing_text = None;
             self.bitmap_dirty = true;
@@ -844,12 +836,21 @@ pub fn flatten_layers_to_image(
             let _ = rt.EndDraw(None, None);
         }
         let mut out = vec![0u8; (img.width * img.height * 4) as usize];
-        let rc = WICRect { X: 0, Y: 0, Width: img.width as i32, Height: img.height as i32 };
+        let rc = WICRect {
+            X: 0,
+            Y: 0,
+            Width: img.width as i32,
+            Height: img.height as i32,
+        };
         if wic_bmp.CopyPixels(&rc, img.width * 4, &mut out).is_ok() {
             for px in out.chunks_exact_mut(4) {
                 px[3] = 255;
             }
-            return CapturedImage { width: img.width, height: img.height, bgra: out };
+            return CapturedImage {
+                width: img.width,
+                height: img.height,
+                bgra: out.into(),
+            };
         }
     }
     img.clone()
@@ -1381,15 +1382,60 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 if st.tool != ShotTool::Select && (dist > 4.0 || pen_pts.len() > 2) {
                     st.push_undo();
                     match st.tool {
-                        ShotTool::Arrow => st.layers.push(ShotLayer { kind: LayerKind::Arrow { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Line => st.layers.push(ShotLayer { kind: LayerKind::Line { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Rect => st.layers.push(ShotLayer { kind: LayerKind::Rect { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Oval => st.layers.push(ShotLayer { kind: LayerKind::Oval { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Focus => st.layers.push(ShotLayer { kind: LayerKind::Focus { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Arrow => st.layers.push(ShotLayer {
+                            kind: LayerKind::Arrow { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Line => st.layers.push(ShotLayer {
+                            kind: LayerKind::Line { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Rect => st.layers.push(ShotLayer {
+                            kind: LayerKind::Rect { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Oval => st.layers.push(ShotLayer {
+                            kind: LayerKind::Oval { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Focus => st.layers.push(ShotLayer {
+                            kind: LayerKind::Focus { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Pen => st.layers.push(ShotLayer {
+                            kind: LayerKind::Pen {
+                                points: pen_pts,
+                                is_marker: false,
+                            },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Marker => st.layers.push(ShotLayer {
+                            kind: LayerKind::Pen {
+                                points: pen_pts,
+                                is_marker: true,
+                            },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
                         ShotTool::Blur => {
-                            st.img.pixelate_rect(x0.max(0.0) as u32, y0.max(0.0) as u32, x1.max(0.0) as u32, y1.max(0.0) as u32, 12);
+                            if let Some(last) = st.undo_stack.last_mut() {
+                                last.pixels = super::capture::PixelChange::region(
+                                    &st.img, x0 as u32, y0 as u32, x1 as u32, y1 as u32,
+                                );
+                            }
+                            st.img.pixelate_rect(
+                                x0.max(0.0) as u32,
+                                y0.max(0.0) as u32,
+                                x1.max(0.0) as u32,
+                                y1.max(0.0) as u32,
+                                12,
+                            );
                             st.bitmap_dirty = true;
                             st.toast = "Область скрыта пикселизацией".to_string();
                         }
@@ -1398,6 +1444,9 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                             let ty = y0.min(y1).max(0.0) as u32;
                             let cw = (x1 - x0).abs().max(16.0) as u32;
                             let ch = (y1 - y0).abs().max(16.0) as u32;
+                            if let Some(last) = st.undo_stack.last_mut() {
+                                last.pixels = super::capture::PixelChange::Crop(st.img.clone());
+                            }
                             st.img = st.img.crop(lx, ty, cw, ch);
                             for l in &mut st.layers {
                                 l.translate(-(lx as f32), -(ty as f32));

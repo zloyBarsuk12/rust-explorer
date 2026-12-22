@@ -14,14 +14,12 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::shot::capture::{capture_rect, next_shot_path, CapturedImage};
-use crate::window::navigate_from_taskbar;
 
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -51,14 +49,13 @@ const REC_H: i32 = 38;
 
 /// Starts recording `rect` at ~10 FPS into a GIF (and MP4 if `ffmpeg` is installed),
 /// displaying a compact floating red `● REC 00:05  [■ Стоп]` pill outside the capture area.
-pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
+pub fn start_screen_recording(rect: RECT, _main_hwnd: HWND) {
     if RECORDING_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = stop_flag.clone();
-    let main_raw = main_hwnd.0 as isize;
 
     // Position the floating REC pill inside the target monitor work area (above, below, or top-right)
     let work = unsafe {
@@ -107,7 +104,10 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
         let rh = (rect.bottom - rect.top).max(16);
         // Scale down large horizontal or tall vertical captures so GIF stays fast & bounded in RAM
         let scale_div = if rw > 960 || rh > 720 { 2 } else { 1 };
-        let mut frames: Vec<CapturedImage> = Vec::with_capacity(120);
+        let gif_path = next_shot_path("rec", "gif");
+        let temp_path = gif_path.with_extension("gif.partial");
+        let mut gif = None;
+        let mut last_frame = None;
         let start = Instant::now();
 
         while !stop_worker.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
@@ -118,7 +118,21 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
                 } else {
                     frame
                 };
-                frames.push(f);
+                let writer = match gif.as_mut() {
+                    Some(writer) => writer,
+                    None => match GifWriter::new(&temp_path, &f) {
+                        Ok(writer) => gif.insert(writer),
+                        Err(_) => break,
+                    },
+                };
+                let delay = last_frame.map_or(10, |t| {
+                    (t0.duration_since(t).as_millis() / 10).clamp(1, 65535) as u16
+                });
+                if writer.push(&f, delay).is_err() {
+                    gif = None;
+                    break;
+                }
+                last_frame = Some(t0);
             }
             let elapsed = t0.elapsed();
             let target = Duration::from_millis(100); // 10 FPS
@@ -133,16 +147,29 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
             }
         }
 
-        if !frames.is_empty() {
-            let gif_path = next_shot_path("rec", "gif");
-            if encode_animated_gif(&frames, 10, &gif_path).is_ok() {
+        if let Some(writer) = gif {
+            if writer.finish().is_ok()
+                && unsafe {
+                    windows::Win32::Storage::FileSystem::MoveFileW(
+                        &HSTRING::from(temp_path.as_os_str()),
+                        &HSTRING::from(gif_path.as_os_str()),
+                    )
+                    .is_ok()
+                }
+            {
                 // If ffmpeg is available on PATH, also transcode crisp H.264 MP4!
                 let mp4_path = gif_path.with_extension("mp4");
                 let _ = try_transcode_mp4(&gif_path, &mp4_path);
                 if let Some(dir) = gif_path.parent() {
-                    navigate_from_taskbar(HWND(main_raw as *mut c_void), dir.to_path_buf());
+                    // Marshal the navigation back to the window thread.
+                    unsafe {
+                        crate::activate_existing_explorer_window(Some(dir));
+                    }
                 }
             }
+        }
+        if last_frame.is_some() {
+            let _ = std::fs::remove_file(temp_path);
         }
     });
 }
@@ -179,46 +206,68 @@ fn downsample_2x(img: &CapturedImage) -> CapturedImage {
             out[dst..dst + 4].copy_from_slice(&img.bgra[src..src + 4]);
         }
     }
-    CapturedImage { width: nw, height: nh, bgra: out }
+    CapturedImage {
+        width: nw,
+        height: nh,
+        bgra: out.into(),
+    }
 }
 
 // ---------------- COMPACT PURE-RUST ANIMATED GIF89a ENCODER (6x6x6 + GRAY PALETTE) ----------------
 
-fn encode_animated_gif(frames: &[CapturedImage], delay_cs: u16, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let w = frames[0].width as u16;
-    let h = frames[0].height as u16;
-    let mut f = BufWriter::new(File::create(path)?);
+struct GifWriter {
+    file: BufWriter<File>,
+    indexed: Vec<u8>,
+    width: u16,
+    height: u16,
+}
 
-    // Header + Logical Screen Descriptor (256-color Global Color Table)
-    f.write_all(b"GIF89a")?;
-    f.write_all(&w.to_le_bytes())?;
-    f.write_all(&h.to_le_bytes())?;
-    f.write_all(&[0xF7, 0x00, 0x00])?; // GCT flag=1, color res=7, size=7 (256 colors)
+impl GifWriter {
+    fn new(path: &Path, frame: &CapturedImage) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let w = frame.width as u16;
+        let h = frame.height as u16;
+        let mut f = BufWriter::new(File::create_new(path)?);
 
-    // 256-color Global Palette: 216 (6x6x6) RGB cube + 40 grayscale shades
-    for r in 0..6u8 {
-        for g in 0..6u8 {
-            for b in 0..6u8 {
-                f.write_all(&[r * 51, g * 51, b * 51])?;
+        // Header + Logical Screen Descriptor (256-color Global Color Table)
+        f.write_all(b"GIF89a")?;
+        f.write_all(&w.to_le_bytes())?;
+        f.write_all(&h.to_le_bytes())?;
+        f.write_all(&[0xF7, 0x00, 0x00])?; // GCT flag=1, color res=7, size=7 (256 colors)
+
+        // 256-color Global Palette: 216 (6x6x6) RGB cube + 40 grayscale shades
+        for r in 0..6u8 {
+            for g in 0..6u8 {
+                for b in 0..6u8 {
+                    f.write_all(&[r * 51, g * 51, b * 51])?;
+                }
             }
         }
-    }
-    for i in 0..40u8 {
-        let v = ((i as u16 * 255) / 39) as u8;
-        f.write_all(&[v, v, v])?;
+        for i in 0..40u8 {
+            let v = ((i as u16 * 255) / 39) as u8;
+            f.write_all(&[v, v, v])?;
+        }
+
+        // NETSCAPE2.0 Infinite Loop Application Extension
+        f.write_all(&[
+            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03, 0x01,
+            0x00, 0x00, 0x00,
+        ])?;
+
+        Ok(Self {
+            file: f,
+            indexed: vec![0; w as usize * h as usize],
+            width: w,
+            height: h,
+        })
     }
 
-    // NETSCAPE2.0 Infinite Loop Application Extension
-    f.write_all(&[
-        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03,
-        0x01, 0x00, 0x00, 0x00,
-    ])?;
-
-    let mut indexed = vec![0u8; (w as usize) * (h as usize)];
-    for frame in frames {
+    fn push(&mut self, frame: &CapturedImage, delay_cs: u16) -> std::io::Result<()> {
+        let (w, h) = (self.width, self.height);
+        let f = &mut self.file;
+        let indexed = &mut self.indexed;
         // Graphic Control Extension
         f.write_all(&[0x21, 0xF9, 0x04, 0x04])?;
         f.write_all(&delay_cs.to_le_bytes())?;
@@ -240,11 +289,34 @@ fn encode_animated_gif(frames: &[CapturedImage], delay_cs: u16, path: &Path) -> 
             indexed[i] = r * 36 + g * 6 + b;
         }
 
-        lzw_encode_gif(&indexed, &mut f)?;
+        lzw_encode_gif(indexed, f)
     }
 
-    f.write_all(&[0x3B])?; // GIF Trailer
-    f.flush()
+    fn finish(mut self) -> std::io::Result<()> {
+        let f = &mut self.file;
+        f.write_all(&[0x3B])?; // GIF Trailer
+        f.flush()
+    }
+}
+
+#[test]
+fn gif_reuses_one_index_buffer() {
+    let path = std::env::temp_dir().join(format!("re-gif-{}.gif", std::process::id()));
+    let frame = CapturedImage {
+        width: 128,
+        height: 72,
+        bgra: vec![127; 128 * 72 * 4].into(),
+    };
+    let mut writer = GifWriter::new(&path, &frame).unwrap();
+    let ptr = writer.indexed.as_ptr();
+    for _ in 0..60 {
+        writer.push(&frame, 10).unwrap();
+    }
+    assert_eq!(ptr, writer.indexed.as_ptr());
+    writer.finish().unwrap();
+    let data = std::fs::read(&path).unwrap();
+    assert!(data.starts_with(b"GIF89a") && data.ends_with(&[0x3b]));
+    std::fs::remove_file(path).unwrap();
 }
 
 fn lzw_encode_gif<W: Write>(pixels: &[u8], out: &mut W) -> std::io::Result<()> {
@@ -509,4 +581,7 @@ unsafe extern "system" fn rec_pill_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+pub fn is_recording() -> bool {
+    RECORDING_ACTIVE.load(Ordering::SeqCst)
 }

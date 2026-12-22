@@ -102,31 +102,51 @@ fn create_shortcut(lnk_path: &Path, target: &Path, args: &str, desc: &str) {
         .status();
 }
 
-fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates: bool) -> std::result::Result<(), String> {
+fn require_exit() -> std::result::Result<(), String> {
+    for _ in 0..15 {
+        if unsafe { FindWindowW(w!("RustExplorerV2WindowClass"), None) }.is_err() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("Сначала завершите Rust Explorer через меню панели задач".into())
+}
+
+fn perform_install(
+    replace_explorer: bool,
+    create_shortcuts: bool,
+    auto_updates: bool,
+) -> std::result::Result<(), String> {
     let dir = install_dir();
     let dest_exe = target_exe_path();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
 
-    // Stop any running rust-explorer.exe before overwriting
-    let _ = std::process::Command::new("taskkill.exe")
-        .args(["/F", "/IM", "rust-explorer.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    require_exit()?;
+    let staged = dest_exe.with_extension("exe.new");
+    let backup = dest_exe.with_extension("exe.old");
 
     if !EMBEDDED_EXE.is_empty() {
-        std::fs::write(&dest_exe, EMBEDDED_EXE)
+        std::fs::write(&staged, EMBEDDED_EXE)
             .map_err(|e| format!("Не удалось записать rust-explorer.exe: {e}"))?;
     } else if let Ok(cur) = std::env::current_exe() {
         let sibling = cur.with_file_name("rust-explorer.exe");
         if sibling.exists() {
-            std::fs::copy(&sibling, &dest_exe)
+            std::fs::copy(&sibling, &staged)
                 .map_err(|e| format!("Не удалось скопировать rust-explorer.exe: {e}"))?;
         } else {
             return Err("Не найден встроенный или соседний rust-explorer.exe".to_string());
         }
     }
-
+    let existing = dest_exe.exists();
+    if existing {
+        std::fs::rename(&dest_exe, &backup).map_err(|e| format!("Не удалось сохранить копию: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&staged, &dest_exe) {
+        if existing {
+            std::fs::rename(&backup, &dest_exe).map_err(|r| format!("Ошибка установки: {e}. Откат: {r}"))?;
+        }
+        return Err(format!("Ошибка установки: {e}"));
+    }
     // Write or sync config_v2.ini defaults so native Windows taskbar is hidden when Rust Taskbar is active
     if let Some(ad) = std::env::var_os("APPDATA") {
         let cfg_dir = PathBuf::from(ad).join("rust-explorer");
@@ -138,17 +158,6 @@ fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates:
                 auto_updates
             );
             let _ = std::fs::write(&cfg_path, init_cfg);
-        } else if let Ok(existing) = std::fs::read_to_string(&cfg_path) {
-            let mut lines: Vec<String> = existing
-                .lines()
-                .filter(|l| {
-                    let k = l.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
-                    k != "hide_windows_taskbar" && k != "hide_native_taskbar"
-                })
-                .map(|s| s.to_string())
-                .collect();
-            lines.push("hide_native_taskbar=true".to_string());
-            let _ = std::fs::write(&cfg_path, lines.join("\n") + "\n");
         }
     }
 
@@ -238,16 +247,16 @@ fn perform_install(replace_explorer: bool, create_shortcuts: bool, auto_updates:
         cmd.arg("--shell-mode");
     }
     cmd.arg("--background");
-    cmd.spawn().map_err(|e| format!("Не удалось запустить rust-explorer.exe: {e}"))?;
+    if let Err(e) = cmd.spawn() {
+        if existing {
+            std::fs::rename(&backup, &dest_exe).map_err(|r| format!("Ошибка запуска: {e}. Откат: {r}"))?;
+        }
+        return Err(format!("Не удалось запустить rust-explorer.exe: {e}"));
+    }
     Ok(())
 }
 
 fn perform_uninstall_and_rollback() {
-    let _ = std::process::Command::new("taskkill.exe")
-        .args(["/F", "/IM", "rust-explorer.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -511,10 +520,17 @@ unsafe extern "system" fn setup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                         }
                     }
                     BtnAction::UninstallRollback => {
+                        if let Err(e) = require_exit() {
+                            st.status_msg = e;
+                            st.status_is_err = true;
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
                         perform_uninstall_and_rollback();
                         st.installed_done = false;
                         st.status_is_err = false;
-                        st.status_msg = "Стандартный Windows Explorer восстановлен, Rust Explorer удалён.".to_string();
+                        st.status_msg =
+                            "Стандартный Windows Explorer восстановлен, Rust Explorer удалён.".to_string();
                     }
                     BtnAction::Close => {
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -537,19 +553,26 @@ unsafe extern "system" fn setup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--uninstall" || a == "--rollback") {
+        if require_exit().is_err() {
+            std::process::exit(1);
+        }
         perform_uninstall_and_rollback();
         return;
     }
     if args.iter().any(|a| a == "--silent" || a == "--silent-update") {
         let replace = args.iter().any(|a| a == "--replace-explorer");
-        let _ = perform_install(replace, true, true);
+        if perform_install(replace, true, true).is_err() {
+            std::process::exit(1);
+        }
         return;
     }
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else { return };
+    let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
     let class_name = w!("RustExplorerSetupWindowClass");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,

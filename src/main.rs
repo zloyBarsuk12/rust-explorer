@@ -4,6 +4,7 @@ mod desktop_icons;
 mod fan_control;
 mod icons;
 mod listing;
+mod memory;
 mod ops;
 mod periph_battery;
 mod punto;
@@ -31,14 +32,10 @@ use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
-use windows::Win32::System::Diagnostics::Debug::{
-    SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
-};
+use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
 use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_SHOW};
 
 static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
 static SHELL_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -176,7 +173,11 @@ pub fn reclaim_single_instance_mutex() {
     }
 }
 
-unsafe fn activate_existing_explorer_window() {
+unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::*;
     if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
         if !existing.0.is_null() {
             let _ = ShowWindow(existing, SW_SHOW);
@@ -184,6 +185,23 @@ unsafe fn activate_existing_explorer_window() {
                 let _ = ShowWindow(existing, SW_RESTORE);
             }
             let _ = SetForegroundWindow(existing);
+            if let Some(dir) = dir.and_then(|p| std::path::absolute(p).ok()) {
+                let units: Vec<_> = dir.as_os_str().encode_wide().collect();
+                let msg = COPYDATASTRUCT {
+                    dwData: 0x52454449,
+                    cbData: (units.len() * 2) as u32,
+                    lpData: units.as_ptr().cast_mut().cast(),
+                };
+                let _ = SendMessageTimeoutW(
+                    existing,
+                    WM_COPYDATA,
+                    WPARAM(0),
+                    LPARAM(std::ptr::addr_of!(msg) as isize),
+                    SMTO_ABORTIFHUNG,
+                    1500,
+                    None,
+                );
+            }
         }
     }
 }
@@ -230,7 +248,6 @@ fn perform_uninstall() {
 
 fn main() {
     install_crash_and_panic_guards();
-    updater::cleanup_old_binary();
 
     let mut shell_mode = false;
     let mut start_hidden = false;
@@ -298,7 +315,7 @@ fn main() {
                     acquired_handle = Some(hm);
                     break;
                 }
-                let wait_res = unsafe { WaitForSingleObject(hm, 3500) };
+                let wait_res = unsafe { WaitForSingleObject(hm, if explicit_silent { 3500 } else { 150 }) };
                 if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
                     acquired_handle = Some(hm);
                     break;
@@ -308,7 +325,7 @@ fn main() {
                 }
                 if !explicit_silent {
                     unsafe {
-                        activate_existing_explorer_window();
+                        activate_existing_explorer_window(open_dir.as_deref());
                     }
                 }
                 return;
@@ -321,7 +338,7 @@ fn main() {
                 }
                 if !explicit_silent {
                     unsafe {
-                        activate_existing_explorer_window();
+                        activate_existing_explorer_window(open_dir.as_deref());
                     }
                 }
                 return;

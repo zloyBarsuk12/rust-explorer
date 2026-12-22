@@ -123,38 +123,55 @@ pub fn download_and_stage_update(
     // Atomic self-replacement of running rust-explorer.exe
     let cur_exe = std::env::current_exe().map_err(|e| format!("Путь exe: {e}"))?;
     let new_exe = cur_exe.with_extension("exe.new");
-    let old_exe = cur_exe.with_extension("exe.old");
-
-    let _ = std::fs::remove_file(&old_exe);
-    let _ = std::fs::remove_file(&new_exe);
     std::fs::write(&new_exe, &bytes).map_err(|e| format!("Ошибка записи .new: {e}"))?;
-    if let Err(e) = std::fs::rename(&cur_exe, &old_exe) {
-        let _ = std::fs::remove_file(&new_exe);
-        return Err(format!("Ошибка переименования .old: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
-        let _ = std::fs::rename(&old_exe, &cur_exe);
-        let _ = std::fs::remove_file(&new_exe);
-        return Err(format!("Ошибка замены exe: {e}"));
-    }
 
     let mut args = Vec::new();
     if shell_mode {
         args.push("--shell-mode".to_string());
     }
     args.push("--background".to_string());
-    Ok((cur_exe, args))
+    Ok((new_exe, args))
 }
 
-pub fn spawn_staged_update(
-    exe: &std::path::Path,
-    args: &[String],
+pub fn spawn_staged_update(exe: &std::path::Path, args: &[String]) -> std::result::Result<(), String> {
+    let launch = |p: &std::path::Path| std::process::Command::new(p).args(args).spawn().map(|_| ());
+    if exe.extension() != Some(std::ffi::OsStr::new("new")) {
+        return launch(exe).map_err(|e| format!("Ошибка перезапуска: {e}"));
+    }
+    let current = exe.with_extension("");
+    replace_and_start(&current, exe, launch)
+}
+
+fn replace_and_start(
+    current: &std::path::Path,
+    staged: &std::path::Path,
+    launch: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> std::result::Result<(), String> {
-    std::process::Command::new(exe)
-        .args(args)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Ошибка перезапуска: {e}"))
+    let backup = current.with_extension("exe.old");
+    std::fs::rename(current, &backup).map_err(|e| format!("Ошибка сохранения предыдущей версии: {e}"))?;
+    if let Err(e) = std::fs::rename(staged, current).and_then(|_| launch(current)) {
+        std::fs::rename(&backup, current).map_err(|rollback| {
+            format!(
+                "Ошибка запуска: {e}. Не удалось восстановить {}: {rollback}",
+                backup.display()
+            )
+        })?;
+        return Err(format!("Обновление отменено: {e}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rolls_back_failed_start() {
+    let root = std::env::temp_dir().join(format!("re-update-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let current = root.join("app.exe");
+    let staged = root.join("app.exe.new");
+    std::fs::write(&current, b"old").unwrap();
+    std::fs::write(&staged, b"new").unwrap();
+    assert!(replace_and_start(&current, &staged, |_| Err(std::io::Error::other("test"))).is_err());
+    assert_eq!(std::fs::read(current).unwrap(), b"old");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn https_get_bytes(host: &str, path: &str) -> std::result::Result<Vec<u8>, String> {

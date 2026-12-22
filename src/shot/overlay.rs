@@ -66,7 +66,7 @@ struct OvHit {
 
 #[derive(Clone)]
 struct OvUndo {
-    img_bgra: Vec<u8>,
+    pixels: super::capture::PixelChange,
     layers: Vec<ShotLayer>,
     next_step: u32,
 }
@@ -456,7 +456,7 @@ impl OverlayState {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(OvUndo {
-            img_bgra: self.img.bgra.clone(),
+            pixels: super::capture::PixelChange::Layers,
             layers: self.layers.clone(),
             next_step: self.next_step,
         });
@@ -466,8 +466,8 @@ impl OverlayState {
     }
 
     fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.img.bgra = prev.img_bgra;
+        if let Some(mut prev) = self.undo_stack.pop() {
+            prev.pixels.swap(&mut self.img);
             self.layers = prev.layers;
             self.next_step = prev.next_step;
             self.selected_layer = None;
@@ -1421,19 +1421,57 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if st.tool != ShotTool::Select && (dist > 4.0 || pen_pts.len() > 2) {
                     st.push_undo();
                     match st.tool {
-                        ShotTool::Arrow => st.layers.push(ShotLayer { kind: LayerKind::Arrow { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Line => st.layers.push(ShotLayer { kind: LayerKind::Line { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Rect => st.layers.push(ShotLayer { kind: LayerKind::Rect { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Oval => st.layers.push(ShotLayer { kind: LayerKind::Oval { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Focus => st.layers.push(ShotLayer { kind: LayerKind::Focus { x0, y0, x1, y1 }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Pen => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: false }, color: PALETTE[st.color_idx], stroke: st.stroke }),
-                        ShotTool::Marker => st.layers.push(ShotLayer { kind: LayerKind::Pen { points: pen_pts, is_marker: true }, color: PALETTE[st.color_idx], stroke: st.stroke }),
+                        ShotTool::Arrow => st.layers.push(ShotLayer {
+                            kind: LayerKind::Arrow { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Line => st.layers.push(ShotLayer {
+                            kind: LayerKind::Line { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Rect => st.layers.push(ShotLayer {
+                            kind: LayerKind::Rect { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Oval => st.layers.push(ShotLayer {
+                            kind: LayerKind::Oval { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Focus => st.layers.push(ShotLayer {
+                            kind: LayerKind::Focus { x0, y0, x1, y1 },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Pen => st.layers.push(ShotLayer {
+                            kind: LayerKind::Pen {
+                                points: pen_pts,
+                                is_marker: false,
+                            },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
+                        ShotTool::Marker => st.layers.push(ShotLayer {
+                            kind: LayerKind::Pen {
+                                points: pen_pts,
+                                is_marker: true,
+                            },
+                            color: PALETTE[st.color_idx],
+                            stroke: st.stroke,
+                        }),
                         ShotTool::Blur => {
                             let (l, t, _, _) = st.sel_rect();
                             let ax0 = (l + x0).max(0.0) as u32;
                             let ay0 = (t + y0).max(0.0) as u32;
                             let ax1 = (l + x1).max(0.0) as u32;
                             let ay1 = (t + y1).max(0.0) as u32;
+                            if let Some(last) = st.undo_stack.last_mut() {
+                                last.pixels =
+                                    super::capture::PixelChange::region(&st.img, ax0, ay0, ax1, ay1);
+                            }
                             st.img.pixelate_rect(ax0, ay0, ax1, ay1, 12);
                             st.bitmap_dirty = true;
                         }

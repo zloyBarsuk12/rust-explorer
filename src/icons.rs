@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1050,6 +1050,7 @@ enum MediaJobKind {
 }
 
 struct MediaJob {
+    generation: u64,
     key: String,
     kind: MediaJobKind,
     notify_hwnd: isize,
@@ -1057,7 +1058,8 @@ struct MediaJob {
 
 #[derive(Default)]
 struct AsyncMediaStore {
-    ready: HashMap<String, Option<Arc<RawPremulBitmap>>>,
+    generation: u64,
+    ready: crate::memory::Cache<Option<Arc<RawPremulBitmap>>>,
     in_flight: HashSet<String>,
     queue: VecDeque<MediaJob>,
 }
@@ -1099,9 +1101,7 @@ fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
                 let decoded = match &job.kind {
                     MediaJobKind::ImageThumb(p) => decode_wic_thumbnail(p, 168).map(Arc::new),
                     MediaJobKind::RealShellIcon(p) => load_real_path_shell_icon(p).map(Arc::new),
-                    MediaJobKind::ExtShellIcon(ext) => {
-                        load_shell_icon_by_ext(ext, false).map(Arc::new)
-                    }
+                    MediaJobKind::ExtShellIcon(ext) => load_shell_icon_by_ext(ext, false).map(Arc::new),
                 };
 
                 let should_notify = decoded.is_some();
@@ -1110,11 +1110,12 @@ fn spawn_media_pool(threads: usize) -> Arc<(Mutex<AsyncMediaStore>, Condvar)> {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
-                    guard.in_flight.remove(&job.key);
-                    if guard.ready.len() >= 640 {
-                        guard.ready.clear();
+                    if guard.generation != job.generation {
+                        continue;
                     }
-                    guard.ready.insert(job.key, decoded);
+                    guard.in_flight.remove(&job.key);
+                    let size = decoded.as_ref().map_or(0, |b| b.pbgra.capacity());
+                    guard.ready.put(job.key, decoded, size);
                 }
 
                 if should_notify && job.notify_hwnd != 0 {
@@ -1157,7 +1158,9 @@ pub fn query_or_enqueue_ext_shell_icon(
             }
         }
         guard.in_flight.insert(key.clone());
+        let generation = guard.generation;
         guard.queue.push_back(MediaJob {
+            generation,
             key,
             kind: MediaJobKind::ExtShellIcon(ext_low.to_string()),
             notify_hwnd: notify_hwnd.0 as isize,
@@ -1193,7 +1196,9 @@ pub fn query_or_enqueue_async_media(
             }
         }
         guard.in_flight.insert(key.clone());
+        let generation = guard.generation;
         guard.queue.push_back(MediaJob {
+            generation,
             key,
             kind: if want_image_thumb {
                 MediaJobKind::ImageThumb(path.to_path_buf())
@@ -1215,6 +1220,9 @@ pub fn clear_async_media_cache() {
     {
         if let Ok(mut g) = pool.0.lock() {
             g.ready.clear();
+            g.generation = g.generation.wrapping_add(1);
+            g.queue.clear();
+            g.in_flight.clear();
         }
     }
 }

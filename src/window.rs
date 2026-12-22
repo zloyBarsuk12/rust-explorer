@@ -14,19 +14,17 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_SIZE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, SetProcessWorkingSetSize, WaitForSingleObject,
-};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_D, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_LEFT,
-    VK_MENU, VK_N, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SNAPSHOT, VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_LEFT, VK_MENU, VK_N, VK_NEXT,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_T,
+    VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, ShellExecuteW, HDROP,
@@ -122,7 +120,7 @@ struct AsyncFileOpOutcome {
     op_id: u64,
     toast_msg: Option<String>,
     clipboard_text: Option<String>,
-    clear_clipboard_hdrop: bool,
+    clear_clipboard_hdrop: Option<u32>,
     reload_active: bool,
     reload_other_pane: Option<(usize, usize, PathBuf)>,
     refresh_drives: bool,
@@ -135,6 +133,7 @@ enum DirLoadHandoff {
 }
 
 struct PaneState {
+    suspended: Option<(HashSet<String>, Option<String>, f32)>,
     listing: DirListing,
     visible_indices: Vec<usize>,
     saved_path: PathBuf,
@@ -154,10 +153,58 @@ struct PaneState {
 }
 
 impl PaneState {
+    fn suspend_large(&mut self) {
+        if self.needs_initial_load
+            || self.in_benchmark
+            || self.loading
+            || self.listing.entries.len() < 1024
+            || self.selected_set.len() > 512
+        {
+            return;
+        }
+        let name = |vi: usize| {
+            self.visible_indices
+                .get(vi)
+                .and_then(|&ei| self.listing.entries.get(ei))
+                .map(|e| self.listing.name_of(e).to_owned())
+        };
+        self.suspended = Some((
+            self.selected_set.iter().copied().filter_map(name).collect(),
+            self.selected_vis.and_then(name),
+            self.scroll_y,
+        ));
+        self.load_req_id = self.load_req_id.wrapping_add(1);
+        self.needs_initial_load = true;
+        self.listing = DirListing::new_empty(self.saved_path.clone());
+        self.selected_set = HashSet::new();
+        self.visible_indices = Vec::new();
+        self.selected_vis = None;
+        self.hover_vis = None;
+    }
+
+    fn restore_selection(&mut self) {
+        let Some((names, focus, scroll)) = self.suspended.take() else {
+            return;
+        };
+        self.scroll_y = scroll;
+        self.selected_set.clear();
+        self.selected_vis = None;
+        for (vi, &ei) in self.visible_indices.iter().enumerate() {
+            let name = self.listing.name_of(&self.listing.entries[ei]);
+            if names.contains(name) {
+                self.selected_set.insert(vi);
+            }
+            if focus.as_deref() == Some(name) {
+                self.selected_vis = Some(vi);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn new(path: PathBuf, show_hidden: bool) -> Self {
         let listing = DirListing::load_dir(&path);
         let mut p = Self {
+            suspended: None,
             listing,
             visible_indices: Vec::new(),
             saved_path: path,
@@ -184,6 +231,7 @@ impl PaneState {
         let is_tpc = is_this_pc_path(&path);
         let listing = DirListing::new_empty(path.clone());
         let mut p = Self {
+            suspended: None,
             listing,
             visible_indices: Vec::new(),
             saved_path: path,
@@ -215,12 +263,18 @@ impl PaneState {
 
     fn apply_filter(&mut self, query: &str, show_hidden: bool) {
         self.visible_indices.clear();
+        if self.visible_indices.capacity() > self.listing.entries.len().saturating_mul(4).max(4096) {
+            self.visible_indices.shrink_to(self.listing.entries.len());
+        }
         let q = query.to_lowercase();
         for (i, e) in self.listing.entries.iter().enumerate() {
             if !show_hidden && e.is_hidden {
                 continue;
             }
-            if q.is_empty() || self.listing.name_of(e).to_lowercase().contains(&q) {
+            if q.is_empty()
+                || self.listing.name_of(e).contains(&q)
+                || self.listing.name_of(e).to_lowercase().contains(&q)
+            {
                 self.visible_indices.push(i);
             }
         }
@@ -314,7 +368,7 @@ struct HotkeyRegState {
 }
 
 struct AppState {
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     settings: AppSettings,
     hotkeys: HotkeyRegState,
     favorites: Vec<FavoriteItem>,
@@ -359,6 +413,7 @@ struct AppState {
     dpi: f32,
 }
 
+const TIMER_SUSPEND: usize = 84;
 const TIMER_TOAST_CLEAR: usize = 77;
 const TIMER_AUTO_UPDATE: usize = 78;
 const TIMER_DIR_RELOAD: usize = 79;
@@ -846,14 +901,13 @@ impl AppState {
         self.preview_req_id = self.preview_req_id.wrapping_add(1);
         let req_id = self.preview_req_id;
         let hwnd_raw = self.main_hwnd.0 as isize;
-        std::thread::spawn(move || {
+        crate::memory::PREVIEW.submit(0, move || {
             let text = load_quick_preview(&full_path, is_dir, size);
             let boxed = Box::into_raw(Box::new((req_id, text)));
             let h = HWND(hwnd_raw as *mut c_void);
             unsafe {
                 if !IsWindow(h).as_bool()
-                    || PostMessageW(h, WM_APP_PREVIEW_READY, WPARAM(0), LPARAM(boxed as isize))
-                        .is_err()
+                    || PostMessageW(h, WM_APP_PREVIEW_READY, WPARAM(0), LPARAM(boxed as isize)).is_err()
                 {
                     let _ = Box::from_raw(boxed);
                 }
@@ -1064,6 +1118,7 @@ impl AppState {
             pane.loading_ticks = 0;
             pane.listing = listing;
             pane.apply_filter(&q, sh);
+            pane.restore_selection();
             if let Some(child_name) = pane.focus_child_on_load.take() {
                 let found_vi = pane.visible_indices.iter().position(|&ei| {
                     pane.listing
@@ -1093,7 +1148,7 @@ impl AppState {
                 self.clamp_scroll_for_pane(p_idx);
             }
         }
-        if is_active {
+        if is_active && unsafe { IsWindowVisible(self.main_hwnd).as_bool() } {
             if !is_reload || self.active_file_op.is_none() {
                 self.refresh_inspector();
             }
@@ -1132,6 +1187,9 @@ impl AppState {
             return;
         }
         let p_idx = pane_idx.min(1);
+        if is_reload || self.tabs[tab_idx].panes[p_idx].listing.current_path != path {
+            self.invalidate_media();
+        }
         if is_reload && self.tabs[tab_idx].panes[p_idx].in_benchmark {
             return;
         }
@@ -1170,6 +1228,9 @@ impl AppState {
             }
             pane.in_benchmark = false;
             pane.needs_initial_load = false;
+            if pane.saved_path != path {
+                pane.suspended = None;
+            }
             pane.saved_path = path.clone();
             pane.load_req_id = pane.load_req_id.wrapping_add(1);
             if !silent_bg {
@@ -1220,7 +1281,12 @@ impl AppState {
         let handoff_bg = Arc::clone(&handoff);
         let hwnd_raw = self.main_hwnd.0 as isize;
         let path_bg = path.clone();
-        std::thread::spawn(move || {
+        let pool = if is_unc || known_sleeping {
+            &crate::memory::REMOTE
+        } else {
+            &crate::memory::LOCAL
+        };
+        pool.submit((tab_id << 1) | p_idx as u64, move || {
             let mut listing = DirListing::load_dir(&path_bg);
             listing.sort_by(sc, sa);
 
@@ -1335,7 +1401,7 @@ impl AppState {
     ) where
         F: FnOnce(u64, Arc<FileOpProgress>) -> AsyncFileOpOutcome + Send + 'static,
     {
-        if self.active_file_op.is_some() {
+        if self.active_file_op.is_some() || (self.update_checking && self.pending_release.is_some()) {
             self.show_toast(
                 hwnd,
                 "Дождитесь завершения текущей операции (или нажмите «Отмена»)",
@@ -1688,6 +1754,8 @@ impl AppState {
                 if is_this_pc_path(&dst_dir) {
                     self.show_toast(hwnd, "Сначала откройте диск или папку для вставки");
                 } else {
+                    let sequence =
+                        unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
                     let (clip_paths, is_move) = clipboard_read_drop_files(hwnd);
                     if clip_paths.is_empty() {
                         self.show_toast(hwnd, "В буфере обмена нет файлов");
@@ -1733,10 +1801,11 @@ impl AppState {
                                 op_id,
                                 toast_msg,
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: is_move
+                                clear_clipboard_hdrop: (is_move
                                     && rep.completed > 0
                                     && rep.partial_errors == 0
-                                    && !rep.cancelled,
+                                    && !rep.cancelled)
+                                    .then_some(sequence),
                                 reload_active: rep.completed > 0,
                                 reload_other_pane: if rep.completed > 0 {
                                     other_pane_reload
@@ -1760,30 +1829,38 @@ impl AppState {
                         Vec::new()
                     };
                     if !list.is_empty() {
-                        self.launch_bg_file_op(hwnd, "Дублирование", false, true, move |op_id, prog| {
-                            let rep = duplicate_paths_with_progress(&list, Some(&prog));
-                            let ok = rep.completed > 0;
-                            let msg = if rep.cancelled {
-                                format!("Дублирование отменено (выполнено: {})", rep.completed)
-                            } else if rep.completed > 1 {
-                                format!("Создано копий: {}", rep.completed)
-                            } else if rep.completed == 1 {
-                                "Создана копия".to_string()
-                            } else if let Some(err_txt) = rep.first_error {
-                                format!("Ошибка: {}", err_txt)
-                            } else {
-                                "Не удалось создать копию".to_string()
-                            };
-                            AsyncFileOpOutcome {
-                                op_id,
-                                toast_msg: Some(msg),
-                                clipboard_text: None,
-                                clear_clipboard_hdrop: false,
-                                reload_active: ok,
-                                reload_other_pane: None,
-                                refresh_drives: ok,
-                            }
-                        });
+                        self.launch_bg_file_op(
+                            hwnd,
+                            "Дублирование",
+                            false,
+                            true,
+                            move |op_id, prog| {
+                                let rep = duplicate_paths_with_progress(&list, Some(&prog));
+                                let ok = rep.completed > 0;
+                                let msg = if rep.cancelled {
+                                    format!("Дублирование отменено (выполнено: {})", rep.completed)
+                                } else if rep.partial_errors > 0 {
+                                    format!("Копий: {}, ошибок: {}", rep.completed, rep.partial_errors)
+                                } else if rep.completed > 1 {
+                                    format!("Создано копий: {}", rep.completed)
+                                } else if rep.completed == 1 {
+                                    "Создана копия".to_string()
+                                } else if let Some(err_txt) = rep.first_error {
+                                    format!("Ошибка: {}", err_txt)
+                                } else {
+                                    "Не удалось создать копию".to_string()
+                                };
+                                AsyncFileOpOutcome {
+                                    op_id,
+                                    toast_msg: Some(msg),
+                                    clipboard_text: None,
+                                    clear_clipboard_hdrop: None,
+                                    reload_active: ok,
+                                    reload_other_pane: None,
+                                    refresh_drives: ok,
+                                }
+                            },
+                        );
                     }
                 }
             }
@@ -1812,7 +1889,7 @@ impl AppState {
                                     op_id,
                                     toast_msg: Some(format!("SHA-256: {}… (скопирован)", short)),
                                     clipboard_text: Some(hex),
-                                    clear_clipboard_hdrop: false,
+                                    clear_clipboard_hdrop: None,
                                     reload_active: false,
                                     reload_other_pane: None,
                                     refresh_drives: false,
@@ -1822,7 +1899,7 @@ impl AppState {
                                 op_id,
                                 toast_msg: Some("Расчёт SHA-256 отменён".to_string()),
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: false,
                                 reload_other_pane: None,
                                 refresh_drives: false,
@@ -1831,7 +1908,7 @@ impl AppState {
                                 op_id,
                                 toast_msg: Some("Не удалось прочитать файл".to_string()),
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: false,
                                 reload_other_pane: None,
                                 refresh_drives: false,
@@ -1861,7 +1938,7 @@ impl AppState {
                                 op_id,
                                 toast_msg: Some(format!("Создан архив: {}", name)),
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: true,
                                 reload_other_pane: None,
                                 refresh_drives: true,
@@ -1871,7 +1948,7 @@ impl AppState {
                                 op_id,
                                 toast_msg: Some("Не удалось создать ZIP-архив".to_string()),
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: false,
                                 reload_other_pane: None,
                                 refresh_drives: false,
@@ -1883,33 +1960,39 @@ impl AppState {
             ContextAction::ZipExtract => {
                 if let Some((p, false)) = cm_target {
                     let dst_dir = cur_dir.clone();
-                    self.launch_bg_file_op(hwnd, "Распаковка архива", true, false, move |op_id, prog| {
-                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                            prog.set_current(fname);
-                        }
-                        if let Some(out) = zip_extract_archive(&p, &dst_dir) {
-                            let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                            AsyncFileOpOutcome {
-                                op_id,
-                                toast_msg: Some(format!("Распаковано в папку: {}", name)),
-                                clipboard_text: None,
-                                clear_clipboard_hdrop: false,
-                                reload_active: true,
-                                reload_other_pane: None,
-                                refresh_drives: true,
+                    self.launch_bg_file_op(
+                        hwnd,
+                        "Распаковка архива",
+                        true,
+                        false,
+                        move |op_id, prog| {
+                            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                prog.set_current(fname);
                             }
-                        } else {
-                            AsyncFileOpOutcome {
-                                op_id,
-                                toast_msg: Some("Ошибка распаковки архива".to_string()),
-                                clipboard_text: None,
-                                clear_clipboard_hdrop: false,
-                                reload_active: false,
-                                reload_other_pane: None,
-                                refresh_drives: false,
+                            if let Some(out) = zip_extract_archive(&p, &dst_dir) {
+                                let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                AsyncFileOpOutcome {
+                                    op_id,
+                                    toast_msg: Some(format!("Распаковано в папку: {}", name)),
+                                    clipboard_text: None,
+                                    clear_clipboard_hdrop: None,
+                                    reload_active: true,
+                                    reload_other_pane: None,
+                                    refresh_drives: true,
+                                }
+                            } else {
+                                AsyncFileOpOutcome {
+                                    op_id,
+                                    toast_msg: Some("Ошибка распаковки архива".to_string()),
+                                    clipboard_text: None,
+                                    clear_clipboard_hdrop: None,
+                                    reload_active: false,
+                                    reload_other_pane: None,
+                                    refresh_drives: false,
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
             }
             ContextAction::Rename => {
@@ -1950,7 +2033,6 @@ impl AppState {
                 }
             }
             ContextAction::Refresh => {
-                clear_async_media_cache();
                 spawn_async_drives_refresh(hwnd);
                 self.reload_current();
                 self.show_toast(hwnd, "Обновлено");
@@ -1965,27 +2047,35 @@ impl AppState {
                     Vec::new()
                 };
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
-                    self.launch_bg_file_op(hwnd, "Удаление в Корзину", true, false, move |op_id, prog| {
-                        prog.files_total.store(list.len() as u32, Ordering::Relaxed);
-                        if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
-                            prog.set_current(first);
-                        }
-                        let (ok_n, msg) = match trash_or_delete_with_progress(&list, false, Some(&prog)) {
-                            Ok((n, _)) if n > 1 => (n, Some(format!("В Корзину перемещено: {}", n))),
-                            Ok((1, _)) => (1, Some("Перемещено в Корзину".to_string())),
-                            Ok(_) => (0, Some("Объект не найден".to_string())),
-                            Err(reason) => (0, Some(format!("Удаление: {}", reason))),
-                        };
-                        AsyncFileOpOutcome {
-                            op_id,
-                            toast_msg: msg,
-                            clipboard_text: None,
-                            clear_clipboard_hdrop: false,
-                            reload_active: ok_n > 0,
-                            reload_other_pane: None,
-                            refresh_drives: ok_n > 0,
-                        }
-                    });
+                    self.launch_bg_file_op(
+                        hwnd,
+                        "Удаление в Корзину",
+                        true,
+                        false,
+                        move |op_id, prog| {
+                            prog.files_total.store(list.len() as u32, Ordering::Relaxed);
+                            if let Some(first) =
+                                list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                            {
+                                prog.set_current(first);
+                            }
+                            let (ok_n, msg) = match trash_or_delete_with_progress(&list, false, Some(&prog)) {
+                                Ok((n, _)) if n > 1 => (n, Some(format!("В Корзину перемещено: {}", n))),
+                                Ok((1, _)) => (1, Some("Перемещено в Корзину".to_string())),
+                                Ok(_) => (0, Some("Объект не найден".to_string())),
+                                Err(reason) => (0, Some(format!("Удаление: {}", reason))),
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: msg,
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: None,
+                                reload_active: ok_n > 0,
+                                reload_other_pane: None,
+                                refresh_drives: ok_n > 0,
+                            }
+                        },
+                    );
                 }
             }
             ContextAction::DeletePermanent => {
@@ -1998,27 +2088,35 @@ impl AppState {
                     Vec::new()
                 };
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
-                    self.launch_bg_file_op(hwnd, "Удаление навсегда", false, true, move |op_id, prog| {
-                        if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
-                            prog.set_current(first);
-                        }
-                        let (ok_n, msg) = match trash_or_delete_with_progress(&list, true, Some(&prog)) {
-                            Ok((n, true)) => (n, Some(format!("Удаление отменено (удалено: {})", n))),
-                            Ok((n, false)) if n > 1 => (n, Some(format!("Удалено безвозвратно: {}", n))),
-                            Ok((1, false)) => (1, Some("Удалено безвозвратно".to_string())),
-                            Ok(_) => (0, Some("Объект не найден".to_string())),
-                            Err(reason) => (0, Some(format!("Удаление: {}", reason))),
-                        };
-                        AsyncFileOpOutcome {
-                            op_id,
-                            toast_msg: msg,
-                            clipboard_text: None,
-                            clear_clipboard_hdrop: false,
-                            reload_active: ok_n > 0,
-                            reload_other_pane: None,
-                            refresh_drives: ok_n > 0,
-                        }
-                    });
+                    self.launch_bg_file_op(
+                        hwnd,
+                        "Удаление навсегда",
+                        false,
+                        true,
+                        move |op_id, prog| {
+                            if let Some(first) =
+                                list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                            {
+                                prog.set_current(first);
+                            }
+                            let (ok_n, msg) = match trash_or_delete_with_progress(&list, true, Some(&prog)) {
+                                Ok((n, true)) => (n, Some(format!("Удаление отменено (удалено: {})", n))),
+                                Ok((n, false)) if n > 1 => (n, Some(format!("Удалено безвозвратно: {}", n))),
+                                Ok((1, false)) => (1, Some("Удалено безвозвратно".to_string())),
+                                Ok(_) => (0, Some("Объект не найден".to_string())),
+                                Err(reason) => (0, Some(format!("Удаление: {}", reason))),
+                            };
+                            AsyncFileOpOutcome {
+                                op_id,
+                                toast_msg: msg,
+                                clipboard_text: None,
+                                clear_clipboard_hdrop: None,
+                                reload_active: ok_n > 0,
+                                reload_other_pane: None,
+                                refresh_drives: ok_n > 0,
+                            }
+                        },
+                    );
                 }
             }
             ContextAction::RevealWinExplorer => {
@@ -2124,16 +2222,29 @@ impl AppState {
         }
     }
 
+    fn invalidate_media(&mut self) {
+        clear_async_media_cache();
+        if let Some(r) = &mut self.renderer {
+            r.invalidate_media();
+        }
+    }
+
+    fn ensure_settings(&mut self) {
+        if self.settings_hwnd.0.is_null() {
+            self.settings_hwnd = create_settings_window(self.main_hwnd, &self.settings, &self.update_label)
+                .unwrap_or_default();
+        }
+    }
+
     fn sync_settings_core(&mut self, hwnd: HWND) {
         self.settings.save();
         apply_dwm_backdrop(hwnd, self.settings.theme, self.settings.backdrop);
         update_taskbar_settings(self.taskbar_hwnd, &self.settings);
-        let hide_native = self.settings.taskbar_enabled && self.settings.hide_windows_taskbar;
+        let hide_native = !self.taskbar_hwnd.0.is_null()
+            && self.settings.taskbar_enabled
+            && self.settings.hide_windows_taskbar;
         set_windows_taskbar_visible(!hide_native);
-        crate::sys_controls::set_explorer_watchdog_config(
-            self.settings.explorer_watchdog,
-            hide_native,
-        );
+        crate::sys_controls::set_explorer_watchdog_config(self.settings.explorer_watchdog, hide_native);
         set_punto_auto_enabled(self.settings.punto_auto);
         unsafe {
             ensure_all_hotkeys(hwnd, &self.settings, &mut self.hotkeys, true);
@@ -2175,8 +2286,7 @@ impl AppState {
             let h = HWND(hwnd_raw as *mut c_void);
             unsafe {
                 if !IsWindow(h).as_bool()
-                    || PostMessageW(h, WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(raw_ptr as isize))
-                        .is_err()
+                    || PostMessageW(h, WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(raw_ptr as isize)).is_err()
                 {
                     let _ = Box::from_raw(raw_ptr);
                 }
@@ -2185,6 +2295,10 @@ impl AppState {
     }
 
     fn start_update_download(&mut self, hwnd: HWND) {
+        if self.active_file_op.is_some() || crate::shot::recorder::is_recording() {
+            self.show_toast(hwnd, "Завершите запись или файловую операцию перед обновлением");
+            return;
+        }
         let Some(info) = self.pending_release.clone() else {
             return;
         };
@@ -2255,7 +2369,7 @@ pub fn run(
     let start_dir = initial_dir.unwrap_or_else(|| PathBuf::from(THIS_PC_SENTINEL));
 
     let mut state = Box::new(AppState {
-        renderer: Renderer::new()?,
+        renderer: None,
         settings: settings.clone(),
         hotkeys: HotkeyRegState::default(),
         favorites: default_favorites(),
@@ -2344,6 +2458,14 @@ pub fn run(
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
         DragAcceptFiles(hwnd, true);
+        st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
+        let fallback = st.taskbar_hwnd.0.is_null();
+        if fallback {
+            set_windows_taskbar_visible(true);
+            st.settings.taskbar_enabled = false;
+            st.settings.hide_windows_taskbar = false;
+            crate::log_fault("TASKBAR_INIT", "Restored Windows taskbar");
+        }
         let hide_native = st.settings.taskbar_enabled && st.settings.hide_windows_taskbar;
         // Refresh full drive capacities (including network SMB volumes) asynchronously off the UI thread!
         spawn_async_drives_refresh(hwnd);
@@ -2351,21 +2473,13 @@ pub fn run(
             crate::sys_controls::ensure_windows_desktop_host_async(hide_native);
         }
         start_telemetry_poller(&st.settings);
-        crate::sys_controls::start_explorer_watchdog(
-            st.settings.explorer_watchdog,
-            hide_native,
-        );
+        crate::sys_controls::start_explorer_watchdog(st.settings.explorer_watchdog, hide_native);
         // Start silently as taskbar/shell without popping the file-manager window unless explicitly requested!
-        let hide_on_start = !explicit_open_window
+        let hide_on_start = !fallback
+            && !explicit_open_window
             && (start_hidden
                 || shell_mode
                 || (st.settings.taskbar_enabled && st.settings.silent_shell_start));
-        st.ensure_visible_panes_started();
-        if !hide_on_start {
-            st.start_dir_watcher(start_dir);
-        }
-        st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
-        st.settings_hwnd = create_settings_window(hwnd, &st.settings, &st.update_label).unwrap_or_default();
         st.desktop_widgets = create_desktop_widgets(hwnd, &st.settings);
         if hide_native {
             set_windows_taskbar_visible(false);
@@ -2383,6 +2497,9 @@ pub fn run(
         }
         if !hide_on_start {
             let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if !fallback {
+            crate::updater::cleanup_old_binary();
         }
     }
 
@@ -2695,6 +2812,7 @@ pub fn toggle_settings_from_taskbar(main_hwnd: HWND) {
         if !ptr.is_null() {
             let st = &mut *ptr;
             st.settings_open = false;
+            st.ensure_settings();
             sync_settings_window(
                 st.settings_hwnd,
                 &st.settings,
@@ -2715,6 +2833,7 @@ pub fn open_settings_tab_from_taskbar(main_hwnd: HWND, tab: usize) {
         if !ptr.is_null() {
             let st = &mut *ptr;
             st.settings_open = false;
+            st.ensure_settings();
             sync_settings_window(
                 st.settings_hwnd,
                 &st.settings,
@@ -2966,6 +3085,30 @@ unsafe fn wnd_proc_inner(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    if msg == WM_COPYDATA && lparam.0 != 0 {
+        use std::os::windows::ffi::OsStringExt;
+        let data = &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+        if data.dwData == 0x52454449
+            && !data.lpData.is_null()
+            && (2..=65534).contains(&data.cbData)
+            && data.cbData.is_multiple_of(2)
+        {
+            let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+            let wide: Vec<_> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            let dir = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+            if dir.is_absolute() && !wide.contains(&0) {
+                navigate_from_taskbar(hwnd, dir);
+                return LRESULT(1);
+            }
+        }
+        return LRESULT(0);
+    }
     let state = &mut *ptr;
 
     match msg {
@@ -2981,7 +3124,20 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_TOAST_CLEAR {
+            if wparam.0 == TIMER_SUSPEND {
+                if !IsWindowVisible(hwnd).as_bool()
+                    && state.active_file_op.is_none()
+                    && state.prompt.is_none()
+                    && !state.any_pane_loading()
+                {
+                    let _ = KillTimer(hwnd, TIMER_SUSPEND);
+                    for tab in &mut state.tabs {
+                        for pane in &mut tab.panes {
+                            pane.suspend_large();
+                        }
+                    }
+                }
+            } else if wparam.0 == TIMER_TOAST_CLEAR {
                 let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
                 state.toast = None;
                 let _ = InvalidateRect(hwnd, None, false);
@@ -3133,12 +3289,16 @@ unsafe fn wnd_proc_inner(
         WM_APP_FILE_OP_DONE => {
             if lparam.0 != 0 {
                 let outcome = *Box::from_raw(lparam.0 as *mut AsyncFileOpOutcome);
-                if state.active_file_op.as_ref().is_some_and(|op| op.id == outcome.op_id) {
+                if state
+                    .active_file_op
+                    .as_ref()
+                    .is_some_and(|op| op.id == outcome.op_id)
+                {
                     state.active_file_op = None;
                     let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
                 }
-                if outcome.clear_clipboard_hdrop {
-                    clipboard_clear_if_hdrop(hwnd);
+                if let Some(sequence) = outcome.clear_clipboard_hdrop {
+                    clipboard_clear_if_hdrop(hwnd, sequence);
                 }
                 if let Some(ref txt) = outcome.clipboard_text {
                     let _ = clipboard_set_text(hwnd, txt);
@@ -3244,11 +3404,13 @@ unsafe fn wnd_proc_inner(
         }
         WM_APP_UPDATE_APPLIED => {
             state.update_checking = false;
-            let boxed = Box::from_raw(
-                lparam.0 as *mut std::result::Result<(PathBuf, Vec<String>), String>,
-            );
+            let boxed = Box::from_raw(lparam.0 as *mut std::result::Result<(PathBuf, Vec<String>), String>);
             let mut should_destroy = false;
             match *boxed {
+                Ok(_) if state.active_file_op.is_some() || crate::shot::recorder::is_recording() => {
+                    state.update_label = "Обновление отложено".into();
+                    state.show_toast(hwnd, "Завершите запись или операцию и повторите обновление");
+                }
                 Ok((exe_path, args)) => {
                     // Release all global hotkeys, keyboard hook & single-instance mutex FIRST so the new
                     // version claims single-instance & hotkeys on the very first try!
@@ -3298,12 +3460,21 @@ unsafe fn wnd_proc_inner(
         }
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
+                let _ = KillTimer(hwnd, TIMER_SUSPEND);
+                let initial = state.pane().needs_initial_load;
+                state.ensure_visible_panes_started();
                 let cur_dir = state.pane().saved_path.clone();
                 state.start_dir_watcher(cur_dir.clone());
-                if !is_this_pc_path(&cur_dir) && state.active_file_op.is_none() {
+                if initial {
+                    state.refresh_inspector();
+                }
+                if !initial && !is_this_pc_path(&cur_dir) && state.active_file_op.is_none() {
                     state.reload_current_silent();
                 }
             } else {
+                let _ = SetTimer(hwnd, TIMER_SUSPEND, 30000, None);
+                state.renderer = None;
+                state.invalidate_media();
                 state.watch_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
                 let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
@@ -3322,7 +3493,6 @@ unsafe fn wnd_proc_inner(
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
                 let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
                 return LRESULT(0);
             }
             let _ = (state,);
@@ -3393,7 +3563,9 @@ unsafe fn wnd_proc_inner(
                 state.width = nw;
                 state.height = nh;
                 state.clamp_scroll();
-                state.renderer.resize(state.width, state.height, state.dpi);
+                if let Some(r) = &mut state.renderer {
+                    r.resize(state.width, state.height, state.dpi);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -3413,7 +3585,9 @@ unsafe fn wnd_proc_inner(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            state.renderer.resize(state.width, state.height, state.dpi);
+            if let Some(r) = &mut state.renderer {
+                r.resize(state.width, state.height, state.dpi);
+            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -3425,9 +3599,16 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_PAINT => {
-            if IsIconic(hwnd).as_bool() || state.width == 0 || state.height == 0 {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || state.width == 0
+                || state.height == 0
+            {
                 let _ = ValidateRect(hwnd, None);
                 return LRESULT(0);
+            }
+            if state.renderer.is_none() {
+                state.renderer = Renderer::new().ok();
             }
             let tab_views: Vec<TabViewInfo> = state
                 .tabs
@@ -3547,14 +3728,16 @@ unsafe fn wnd_proc_inner(
                 loading_anim_tick: state.loading_anim_tick,
             };
 
-            let _ = state.renderer.render(
-                hwnd,
-                state.width,
-                state.height,
-                state.dpi,
-                &frame,
-                &mut state.hits,
-            );
+            if let Some(renderer) = state.renderer.as_mut() {
+                let _ = renderer.render(
+                    hwnd,
+                    state.width,
+                    state.height,
+                    state.dpi,
+                    &frame,
+                    &mut state.hits,
+                );
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -3643,14 +3826,15 @@ unsafe fn wnd_proc_inner(
                         false,
                         true,
                         move |op_id, prog| {
-                            let rep = copy_or_move_paths_with_progress(
-                                &drop_paths,
-                                &dst_dir,
-                                false,
-                                Some(&prog),
-                            );
+                            let rep =
+                                copy_or_move_paths_with_progress(&drop_paths, &dst_dir, false, Some(&prog));
                             let toast_msg = if rep.cancelled {
                                 Some(format!("Перетаскивание отменено (выполнено: {})", rep.completed))
+                            } else if rep.partial_errors > 0 {
+                                Some(format!(
+                                    "Скопировано: {}, ошибок: {}",
+                                    rep.completed, rep.partial_errors
+                                ))
                             } else if rep.completed > 0 {
                                 Some(format!("Скопировано перетаскиванием: {}", rep.completed))
                             } else if let Some(err_txt) = rep.first_error {
@@ -3662,7 +3846,7 @@ unsafe fn wnd_proc_inner(
                                 op_id,
                                 toast_msg,
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: is_active_p && rep.completed > 0,
                                 reload_other_pane: if !is_active_p && rep.completed > 0 {
                                     Some((tab_idx, target_pane, dst_reload))
@@ -3984,6 +4168,7 @@ unsafe fn wnd_proc_inner(
                     }
                     ClickAction::ToggleSettings => {
                         state.settings_open = false;
+                        state.ensure_settings();
                         sync_settings_window(
                             state.settings_hwnd,
                             &state.settings,
@@ -4640,7 +4825,7 @@ unsafe fn wnd_proc_inner(
                                     op_id,
                                     toast_msg: msg,
                                     clipboard_text: None,
-                                    clear_clipboard_hdrop: false,
+                                    clear_clipboard_hdrop: None,
                                     reload_active: false,
                                     reload_other_pane: if n > 0 {
                                         Some((tab_idx, other_idx, dst_reload))
@@ -4693,7 +4878,7 @@ unsafe fn wnd_proc_inner(
                                 op_id,
                                 toast_msg: msg,
                                 clipboard_text: None,
-                                clear_clipboard_hdrop: false,
+                                clear_clipboard_hdrop: None,
                                 reload_active: n > 0,
                                 reload_other_pane: if n > 0 {
                                     Some((tab_idx, other_idx, dst_reload))
@@ -4721,6 +4906,7 @@ unsafe fn wnd_proc_inner(
 
             if ctrl && vk == VK_OEM_COMMA.0 {
                 state.settings_open = false;
+                state.ensure_settings();
                 sync_settings_window(
                     state.settings_hwnd,
                     &state.settings,
@@ -4958,10 +5144,27 @@ mod tests {
             exited_child_for_target(&deep, Path::new(r"F:\")),
             Some("buhlo".to_string())
         );
-        assert_eq!(
-            exited_child_for_target(Path::new(r"F:\buhlo"), &deep),
-            None
-        );
+        assert_eq!(exited_child_for_target(Path::new(r"F:\buhlo"), &deep), None);
+    }
+
+    #[test]
+    fn suspended_pane_restores_selection_by_name() {
+        let mut p = PaneState::new_placeholder(PathBuf::from("sample"), true);
+        p.needs_initial_load = false;
+        p.listing = DirListing::load_benchmark(4096);
+        p.apply_filter("", true);
+        p.select_single(3);
+        p.selected_set.insert(7);
+        p.scroll_y = 123.;
+        p.suspend_large();
+        assert!(p.listing.entries.is_empty() && p.visible_indices.capacity() == 0);
+        p.listing = DirListing::load_benchmark(4096);
+        p.listing.entries.swap(3, 15);
+        p.apply_filter("", true);
+        p.restore_selection();
+        assert_eq!(p.selected_vis, Some(15));
+        assert_eq!(p.selected_set, HashSet::from([7, 15]));
+        assert_eq!(p.scroll_y, 123.);
     }
 
     #[test]

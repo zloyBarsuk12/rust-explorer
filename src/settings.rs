@@ -1,4 +1,19 @@
 use std::path::{Path, PathBuf};
+
+fn save_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("ini.{}.{}.tmp", std::process::id(), id));
+    let mut f = std::fs::File::create_new(&tmp)?;
+    let result = f.write_all(contents.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::listing::SortColumn;
@@ -788,7 +803,9 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, self.to_ini_string());
+        if let Err(e) = save_atomic(&path, &self.to_ini_string()) {
+            crate::log_fault("SAVE_SETTINGS", &e.to_string());
+        }
     }
 
     pub fn drive_letter_of(path: &Path) -> Option<char> {

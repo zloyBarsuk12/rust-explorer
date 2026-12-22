@@ -341,7 +341,7 @@ pub struct Renderer {
     brush_danger: Option<ID2D1SolidColorBrush>,
     brush_success: Option<ID2D1SolidColorBrush>,
     shell_ext_cache: HashMap<String, Option<ID2D1Bitmap>>,
-    async_bmp_cache: HashMap<String, ID2D1Bitmap>,
+    async_bmp_cache: crate::memory::Cache<ID2D1Bitmap>,
     utf16_buf: Vec<u16>,
     size_buf: String,
     date_buf: String,
@@ -349,9 +349,12 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn invalidate_media(&mut self) {
+        self.async_bmp_cache.clear();
+    }
+
     pub fn new() -> Result<Self> {
-        let factory: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
         let mk_fmt = |size: f32,
@@ -423,7 +426,7 @@ impl Renderer {
             brush_danger: None,
             brush_success: None,
             shell_ext_cache: HashMap::with_capacity(64),
-            async_bmp_cache: HashMap::with_capacity(128),
+            async_bmp_cache: Default::default(),
             utf16_buf: Vec::with_capacity(256),
             size_buf: String::with_capacity(32),
             date_buf: String::with_capacity(32),
@@ -681,10 +684,7 @@ impl Renderer {
         }
         let raw_arc = query_or_enqueue_async_media(path, want_thumb, notify_hwnd)?;
         let bmp = raw_premul_to_d2d(target, &raw_arc)?;
-        if self.async_bmp_cache.len() >= 384 {
-            self.async_bmp_cache.clear();
-        }
-        self.async_bmp_cache.insert(key, bmp.clone());
+        self.async_bmp_cache.put(key, bmp.clone(), raw_arc.pbgra.len());
         Some(bmp)
     }
 

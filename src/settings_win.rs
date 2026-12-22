@@ -1465,6 +1465,24 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            st.target = None;
+            st.loaded_theme = None;
+            st.b_bg = None;
+            st.b_sidebar = None;
+            st.b_card = None;
+            st.b_pill = None;
+            st.b_soft = None;
+            st.b_hover = None;
+            st.b_border = None;
+            st.b_text = None;
+            st.b_muted = None;
+            st.b_accent = None;
+            st.b_success = None;
+            st.b_danger = None;
+            st.b_white = None;
+            LRESULT(0)
+        }
         WM_CLOSE => {
             st.recording_hotkey = None;
             set_hotkey_recording(false);
@@ -1472,7 +1490,9 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_PAINT => {
-            let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = st.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }

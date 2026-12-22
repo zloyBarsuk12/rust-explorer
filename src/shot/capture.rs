@@ -117,7 +117,7 @@ pub struct CapturedImage {
     pub width: u32,
     pub height: u32,
     /// Top-down 32-bit BGRA pixels (stride = width * 4).
-    pub bgra: Vec<u8>,
+    pub bgra: std::sync::Arc<Vec<u8>>,
 }
 
 impl CapturedImage {
@@ -129,7 +129,7 @@ impl CapturedImage {
             return Self {
                 width: 1,
                 height: 1,
-                bgra: vec![0, 0, 0, 255],
+                bgra: vec![0, 0, 0, 255].into(),
             };
         }
         let x0 = x.min(self.width.saturating_sub(1));
@@ -142,10 +142,13 @@ impl CapturedImage {
         for row in 0..ch as usize {
             let s_off = (y0 as usize + row) * src_stride + (x0 as usize * 4);
             let d_off = row * dst_stride;
-            out[d_off..d_off + dst_stride]
-                .copy_from_slice(&self.bgra[s_off..s_off + dst_stride]);
+            out[d_off..d_off + dst_stride].copy_from_slice(&self.bgra[s_off..s_off + dst_stride]);
         }
-        Self { width: cw, height: ch, bgra: out }
+        Self {
+            width: cw,
+            height: ch,
+            bgra: out.into(),
+        }
     }
 
     /// Applies real mosaic pixelation to a rectangle (e.g. hiding passwords & personal data).
@@ -157,6 +160,7 @@ impl CapturedImage {
         let by = y0.max(y1).min(self.height);
         let w = self.width as usize;
 
+        let pixels = std::sync::Arc::make_mut(&mut self.bgra);
         let mut y = ty;
         while y < by {
             let y_end = (y + b).min(by);
@@ -171,9 +175,9 @@ impl CapturedImage {
                     let row = yy as usize * w;
                     for xx in x..x_end {
                         let off = (row + xx as usize) * 4;
-                        sb += self.bgra[off] as u64;
-                        sg += self.bgra[off + 1] as u64;
-                        sr += self.bgra[off + 2] as u64;
+                        sb += pixels[off] as u64;
+                        sg += pixels[off + 1] as u64;
+                        sr += pixels[off + 2] as u64;
                         cnt += 1;
                     }
                 }
@@ -185,10 +189,10 @@ impl CapturedImage {
                         let row = yy as usize * w;
                         for xx in x..x_end {
                             let off = (row + xx as usize) * 4;
-                            self.bgra[off] = ab;
-                            self.bgra[off + 1] = ag;
-                            self.bgra[off + 2] = ar;
-                            self.bgra[off + 3] = 255;
+                            pixels[off] = ab;
+                            pixels[off + 1] = ag;
+                            pixels[off + 2] = ar;
+                            pixels[off + 3] = 255;
                         }
                     }
                 }
@@ -348,7 +352,7 @@ impl CapturedImage {
             Self {
                 width: out_w,
                 height: out_h,
-                bgra: out,
+                bgra: out.into(),
             },
             has_alpha,
         )
@@ -582,7 +586,7 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
         Some(CapturedImage {
             width: w as u32,
             height: h as u32,
-            bgra,
+            bgra: bgra.into(),
         })
     }
 }
@@ -728,7 +732,7 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
     let mut orig_pt = POINT::default();
     let had_orig_pt = unsafe { GetCursorPos(&mut orig_pt).is_ok() };
 
-    let mut stitched = first.bgra.clone();
+    let mut stitched = (*first.bgra).clone();
     let mut total_h = first.height;
     let stride = (first.width * 4) as usize;
     let mut prev = first;
@@ -787,7 +791,7 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
     Some(CapturedImage {
         width: w as u32,
         height: total_h,
-        bgra: stitched,
+        bgra: stitched.into(),
     })
 }
 
@@ -849,8 +853,12 @@ mod tests {
         let img = CapturedImage {
             width: 64,
             height: 48,
-            bgra,
+            bgra: bgra.into(),
         };
+        let mut edited = img.clone();
+        assert!(std::sync::Arc::ptr_eq(&edited.bgra, &img.bgra));
+        std::sync::Arc::make_mut(&mut edited.bgra)[0] = 0;
+        assert_ne!(edited.bgra, img.bgra);
         let (r, g, b) = img.pixel_rgb(10, 10);
         assert_eq!((r, g, b), (0x2A, 0x9D, 0xF4));
         assert_eq!(format_hex_rgb(r, g, b), "#2A9DF4");
@@ -881,7 +889,7 @@ mod tests {
         let empty = CapturedImage {
             width: 0,
             height: 0,
-            bgra: Vec::new(),
+            bgra: Vec::new().into(),
         };
         let cropped = empty.crop(0, 0, 10, 10);
         assert_eq!((cropped.width, cropped.height, cropped.bgra.len()), (1, 1, 4));
@@ -890,4 +898,58 @@ mod tests {
         let p2 = next_shot_path("shot", "png");
         assert_ne!(p1, p2);
     }
+}
+// Layer edits need no pixels. Swapping the affected area implements undo and redo
+// without keeping a second copy of the rest of the virtual desktop.
+#[derive(Clone)]
+pub(super) enum PixelChange {
+    Layers,
+    Crop(CapturedImage),
+    Region(u32, u32, CapturedImage),
+}
+
+impl PixelChange {
+    pub fn region(img: &CapturedImage, x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        let (x, y) = (x0.min(x1), y0.min(y1));
+        if x >= img.width || y >= img.height || x0 == x1 || y0 == y1 {
+            return Self::Layers;
+        }
+        Self::Region(x, y, img.crop(x, y, x0.abs_diff(x1), y0.abs_diff(y1)))
+    }
+
+    pub fn swap(&mut self, img: &mut CapturedImage) {
+        match self {
+            Self::Layers => {}
+            Self::Crop(old) => std::mem::swap(img, old),
+            Self::Region(x, y, patch) => {
+                let stride = img.width as usize * 4;
+                let width = patch.width as usize * 4;
+                let dst = std::sync::Arc::make_mut(&mut img.bgra);
+                let src = std::sync::Arc::make_mut(&mut patch.bgra);
+                for (i, row) in src.chunks_exact_mut(width).enumerate() {
+                    let offset = (*y as usize + i) * stride + *x as usize * 4;
+                    dst[offset..offset + width].swap_with_slice(row);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn blur_history_only_stores_changed_rect_and_round_trips() {
+    let mut img = CapturedImage {
+        width: 128,
+        height: 64,
+        bgra: (0..128 * 64 * 4).map(|i| i as u8).collect::<Vec<_>>().into(),
+    };
+    let before = img.clone();
+    let mut change = PixelChange::region(&img, 34, 21, 10, 5);
+    assert!(matches!(&change,PixelChange::Region(_,_,patch) if patch.bgra.len()==24*16*4));
+    img.pixelate_rect(34, 21, 10, 5, 12);
+    let after = img.clone();
+    assert_ne!(before.bgra, after.bgra);
+    change.swap(&mut img);
+    assert_eq!(before.bgra, img.bgra);
+    change.swap(&mut img);
+    assert_eq!(after.bgra, img.bgra);
 }

@@ -1793,7 +1793,6 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         (*state_ptr).tm_hwnd = create_task_menu(main_hwnd, hwnd, settings).unwrap_or_default();
         (*state_ptr).tp_hwnd = create_tray_popup(hwnd, (*state_ptr).tm_hwnd, settings).unwrap_or_default();
-        (*state_ptr).fp_hwnd = create_fan_popover(main_hwnd, hwnd, settings).unwrap_or_default();
         init_tray_host(hwnd, (*state_ptr).tp_hwnd, settings.hide_windows_taskbar);
         let _ = crate::sys_controls::ensure_preloaded_keyboard_layouts_loaded();
         set_media_only_patefon(settings.media_only_patefon);
@@ -6096,6 +6095,10 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     TaskAction::ToggleFanPopover => {
+                        if state.fp_hwnd.0.is_null() {
+                            state.fp_hwnd = create_fan_popover(state.main_hwnd, hwnd, &state.settings)
+                                .unwrap_or_default();
+                        }
                         let was_vis = IsWindowVisible(state.fp_hwnd).as_bool();
                         hide_all_flyouts(state);
                         if !was_vis {
