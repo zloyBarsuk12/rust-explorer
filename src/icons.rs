@@ -853,12 +853,175 @@ pub fn load_shell_icon_by_ext(ext_lower: &str, is_dir: bool) -> Option<RawPremul
     }
 }
 
+// Recognize only the standard Windows resource form. Leave custom icon
+// handlers, overlays, redirected folders and relative paths to the shell.
+fn system_folder_icon(value: &str) -> Option<i32> {
+    let (module, index) = value.trim().rsplit_once(',')?;
+    if !module.eq_ignore_ascii_case(r"%SystemRoot%\system32\imageres.dll") {
+        return None;
+    }
+    index
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|n| (-65535..0).contains(n))
+}
+
+fn profile_folder_bitmap(path: &Path) -> Option<RawPremulBitmap> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows::core::w;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    };
+    if !is_special_shell_folder_path(path) {
+        return None;
+    }
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    if !profile.is_absolute() || path.parent()? != profile {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let attrs = metadata.file_attributes();
+    let skip = FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0;
+    if !metadata.is_dir()
+        || attrs & skip != 0
+        || attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0
+    {
+        return None;
+    }
+    let ini = path.join("desktop.ini");
+    match std::fs::symlink_metadata(&ini) {
+        Ok(info) if info.is_file() && info.file_attributes() & skip == 0 => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return load_stock_folder_icon(),
+        _ => return None,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetPrivateProfileStringW(
+            section: PCWSTR,
+            key: PCWSTR,
+            default: PCWSTR,
+            out: *mut u16,
+            len: u32,
+            file: PCWSTR,
+        ) -> u32;
+    }
+    let filename: Vec<u16> = ini.as_os_str().encode_wide().chain([0]).collect();
+    let mut value = [0u16; 260];
+    let len = unsafe {
+        GetPrivateProfileStringW(
+            w!(".ShellClassInfo"),
+            w!("IconResource"),
+            w!(""),
+            value.as_mut_ptr(),
+            value.len() as u32,
+            PCWSTR(filename.as_ptr()),
+        )
+    } as usize;
+    if len == 0 || len >= value.len() - 1 {
+        return None;
+    }
+    let index = system_folder_icon(&String::from_utf16(&value[..len]).ok()?)?;
+    // Obtain the system module from Windows, never from folder-supplied text.
+    let mut info = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SHGetStockIconInfo(
+            SIID_FOLDER,
+            windows::Win32::UI::Shell::SHGSI_ICONLOCATION,
+            &mut info,
+        )
+        .ok()?;
+    }
+    let resource = info.szPath;
+    let end = resource.iter().position(|&c| c == 0)?;
+    let module = String::from_utf16(&resource[..end]).ok()?;
+    if !module.to_ascii_lowercase().ends_with(r"\imageres.dll") {
+        return None;
+    }
+    resource_bitmap(&resource, index)
+}
+
+#[test]
+fn only_standard_folder_resources_take_the_fast_path() {
+    assert_eq!(
+        system_folder_icon(r"%SystemRoot%\system32\imageres.dll,-112"),
+        Some(-112)
+    );
+    assert_eq!(
+        system_folder_icon(r"%SYSTEMROOT%\System32\IMAGERES.DLL, -183"),
+        Some(-183)
+    );
+    for custom in [
+        r"..\imageres.dll,-112",
+        r"\\server\icons.dll,-3",
+        r"%SystemRoot%\system32\imageres.dll,2",
+        r"%SystemRoot%\system32\imageres.dll,-99999999",
+        "",
+    ] {
+        assert_eq!(system_folder_icon(custom), None);
+    }
+}
+
+// Ask Windows for the resource location directly. Creating
+// the system image lists pins a set of GDI bitmaps for the process lifetime.
+fn resource_bitmap(path: &[u16; 260], index: i32) -> Option<RawPremulBitmap> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, PrivateExtractIconsW, SM_CXICON, SM_CYICON,
+    };
+    let end = path.iter().position(|&c| c == 0)?;
+    if end < 3 || path[1] != b':' as u16 || path[2] != b'\\' as u16 {
+        return None;
+    }
+    let mut icons = [HICON::default()];
+    unsafe {
+        let count = PrivateExtractIconsW(
+            path,
+            index,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            Some(&mut icons),
+            None,
+            0,
+        );
+        let icon = icons[0];
+        if icon.is_invalid() {
+            return None;
+        }
+        let bmp = if count == 1 {
+            hicon_to_raw_premul(icon.0 as isize, 48)
+        } else {
+            None
+        };
+        let _ = DestroyIcon(icon);
+        bmp
+    }
+}
+
+#[test]
+fn invalid_resource_locations_fall_back_to_the_shell() {
+    assert!(resource_bitmap(&[0; 260], 0).is_none());
+    assert!(resource_bitmap(&[65; 260], 0).is_none());
+    let mut relative = [0; 260];
+    relative[..3].copy_from_slice(&[46, 92, 97]);
+    assert!(resource_bitmap(&relative, 0).is_none());
+}
+
 fn load_stock_icon_by_id(id: SHSTOCKICONID) -> Option<RawPremulBitmap> {
     let mut sii = SHSTOCKICONINFO {
         cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
         ..Default::default()
     };
     unsafe {
+        if SHGetStockIconInfo(id, windows::Win32::UI::Shell::SHGSI_ICONLOCATION, &mut sii).is_ok() {
+            let resource = sii.szPath;
+            if let Some(bitmap) = resource_bitmap(&resource, sii.iIcon) {
+                return Some(bitmap);
+            }
+        }
         if SHGetStockIconInfo(id, SHGSI_ICON, &mut sii).is_err() || sii.hIcon.is_invalid() {
             return None;
         }
@@ -941,6 +1104,9 @@ fn load_real_path_shell_icon(path: &Path) -> Option<RawPremulBitmap> {
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     let mut shfi = SHFILEINFOW::default();
     unsafe {
+        if let Some(bitmap) = profile_folder_bitmap(path) {
+            return Some(bitmap);
+        }
         let res = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(0),

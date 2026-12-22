@@ -22,3 +22,28 @@ pub(crate) fn hwnd_target(
     }
     unsafe { factory.CreateHwndRenderTarget(original, hwnd) }
 }
+
+/// A single-threaded Direct2D factory is reusable within one UI thread.
+/// Each HWND still owns its own target, brushes and bitmaps. Keep the
+/// file manager's factory separate: its large buffers must die on hide.
+pub(crate) fn shell_factory() -> Result<ID2D1Factory> {
+    thread_local! {
+        static FACTORY: std::cell::OnceCell<ID2D1Factory> = const { std::cell::OnceCell::new() };
+    }
+    FACTORY.with(|slot| {
+        if let Some(factory) = slot.get() {
+            return Ok(factory.clone());
+        }
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let _ = slot.set(factory.clone());
+        Ok(factory)
+    })
+}
+
+#[test]
+fn shell_windows_reuse_the_factory_on_the_ui_thread() {
+    use windows::core::Interface;
+    let first = shell_factory().unwrap();
+    let second = shell_factory().unwrap();
+    assert_eq!(first.as_raw(), second.as_raw());
+}

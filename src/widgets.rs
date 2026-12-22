@@ -233,8 +233,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         RegisterClassExW(&wc);
     }
 
-    let factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let factory: ID2D1Factory = crate::graphics::shell_factory()?;
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
     let mk = |font: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
