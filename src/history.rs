@@ -270,6 +270,14 @@ pub fn exclusive(src: &Path, dst: &Path) -> Result<()> {
         )
     }
 }
+pub(crate) fn recycle_work(path: &Path) -> Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = recycle(path);
+        CoUninitialize();
+        result
+    }
+}
 fn recycle(path: &Path) -> Result<()> {
     unsafe {
         let item = shell_item(path)?;

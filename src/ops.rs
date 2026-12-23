@@ -304,7 +304,8 @@ pub fn clipboard_get_text(hwnd: HWND) -> Option<String> {
             let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
             if !ptr.is_null() {
                 let mut len = 0usize;
-                while len < 4096 && *ptr.add(len) != 0 {
+                let limit=(windows::Win32::System::Memory::GlobalSize(HGLOBAL(h.0))/2).min(4096);
+                while len < limit && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);

@@ -78,7 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
-    TabName,Space,Icon(PathBuf),Batch(bool),Except,
+    TabName,Space,Icon(PathBuf),Batch(bool),Except,Clips,
     Path,
     Mask,
     Rename(PathBuf),
@@ -388,6 +388,7 @@ struct AppState {
     favorites: Vec<FavoriteItem>,
     drives: Vec<DriveInfo>,
     tabs: Vec<TabState>,
+    shelf:shelf::Shelf,
     visits: visits::Visits,
     active_tab: usize,
     search_query: String,
@@ -435,6 +436,7 @@ struct AppState {
 mod drag;
 mod visits;
 mod spaces;
+mod shelf;
 pub(crate) mod controls;
 mod batch;
 mod actions;
@@ -2349,6 +2351,7 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if matches!(pr.kind,PromptKind::Clips){unsafe{self.search_clips(hwnd,&pr.input)}return}
         if matches!(pr.kind,PromptKind::Except){
             self.settings.hide_except=pr.input.chars().filter(|c|!c.is_control()).take(512).collect();
             self.settings.save();update_taskbar_settings(self.taskbar_hwnd,&self.settings);return
@@ -2378,7 +2381,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except=>return,
+            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except|PromptKind::Clips=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2613,6 +2616,7 @@ pub fn run(
         favorites: crate::selection::favorites(),
         drag_group:false,drag_file:false,drop_registration:None,
         drives: scan_drives_fast(),
+        shelf:shelf::Shelf::default(),
         visits: visits::Visits::default(),
         tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
         active_tab: 0,
@@ -3841,6 +3845,8 @@ unsafe fn wnd_proc_inner(
             }
             LRESULT(0)
         }
+        WM_CLIPBOARDUPDATE=>{state.shelf.capture(hwnd);LRESULT(0)}
+        shelf::READY=>{state.shelf.receive();LRESULT(0)}
         controls::OPEN=>{state.control_menu(hwnd);LRESULT(0)}
         WM_QUERYENDSESSION=>{state.save_session();LRESULT(1)}
         WM_CLOSE => {
@@ -5134,6 +5140,7 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl&&shift&&vk==0x59{state.shelf_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x46{state.control_menu(hwnd);return LRESULT(0);}
             let vk=if ctrl && shift && !alt{
                 state.settings.shortcuts.bytes().position(|k|k as u16==vk).map_or(vk,|i|b"ABCDEGHLPRSTV"[i] as u16)
@@ -5571,6 +5578,7 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _=windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
             drop(state.drop_registration.take());
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
             let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
