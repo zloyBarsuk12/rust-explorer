@@ -437,6 +437,7 @@ mod drag;
 mod visits;
 mod spaces;
 mod shelf;
+mod disks;
 pub(crate) mod controls;
 mod batch;
 mod actions;
@@ -5140,6 +5141,7 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl&&shift&&vk==0x49{state.disk_menu(hwnd);return LRESULT(0);}
             if ctrl&&shift&&vk==0x59{state.shelf_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x46{state.control_menu(hwnd);return LRESULT(0);}
             let vk=if ctrl && shift && !alt{

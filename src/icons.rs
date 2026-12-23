@@ -1134,7 +1134,7 @@ pub fn needs_per_file_shell_icon(ext_lower: &str) -> bool {
     matches!(ext_lower, "exe" | "lnk" | "ico" | "url" | "msi" | "scr")
 }
 
-fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPremulBitmap> {
+pub(crate) fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPremulBitmap> {
     if path.as_os_str().to_string_lossy().starts_with(r"\\") {
         return None;
     }
