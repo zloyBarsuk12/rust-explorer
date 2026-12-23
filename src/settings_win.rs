@@ -117,6 +117,7 @@ struct SettingsWinState {
     hwnd: HWND,
     main_hwnd: HWND,
     target: Option<ID2D1RenderTarget>,
+    frame_factory: Option<std::rc::Rc<ID2D1Factory>>,
     strip: Option<crate::strip::Strip>,
     legacy: bool,
     paint_range: (f32, f32),
@@ -213,6 +214,7 @@ pub fn create_settings_window(
         hwnd: HWND::default(),
         main_hwnd,
         target: None,
+        frame_factory: None,
         strip: None,
         legacy: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
         paint_range: (f32::MIN, f32::MAX),
@@ -385,6 +387,7 @@ impl SettingsWinState {
 
     fn release_surface(&mut self) {
         self.strip = None;
+        self.frame_factory = None;
         self.last_paint = None;
         self.target = None;
         self.loaded_theme = None;
@@ -418,9 +421,8 @@ impl SettingsWinState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let factory: ID2D1Factory = unsafe {
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?
-            };
+            let factory = crate::graphics::frame_factory()?;
+            self.frame_factory = Some(factory.clone());
             if !self.legacy {
                 if let Ok((strip, target)) = crate::strip::Strip::new(
                     &factory, &rt_props, self.width, strip_height(self.dpi),
@@ -1592,8 +1594,9 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             st.set_sensor_refresh(false);
             let _ = KillTimer(hwnd, RELEASE_PAINT);
             st.release_surface();
-            st.hits.clear();
+            st.hits = Vec::new();
             st.hover_idx = None;
+            crate::window::settings_hidden(st.main_hwnd);
             crate::window::release_idle_heap();
             LRESULT(0)
         }

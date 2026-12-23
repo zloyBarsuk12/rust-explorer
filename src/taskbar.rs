@@ -1103,7 +1103,8 @@ pub struct TaskbarState {
     fp_hwnd: HWND,
     last_external_fg: HWND,
     factory: ID2D1Factory,
-    target: Option<ID2D1HwndRenderTarget>,
+    buffer: crate::graphics::ShellBuffer,
+    target: Option<ID2D1RenderTarget>,
     loaded_theme: Option<ThemeId>,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
     dynamic_icon_bitmap_cache: HashMap<u64, ID2D1Bitmap>,
@@ -1686,6 +1687,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         tp_hwnd: HWND::default(),
         fp_hwnd: HWND::default(),
         last_external_fg: main_hwnd,
+        buffer: Default::default(),
         factory,
         target: None,
         loaded_theme: None,
@@ -1894,8 +1896,12 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         state.height = h.max(1) as u32;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         if let Some(ref target) = state.target {
-            target.SetDpi(state.dpi, state.dpi);
-            let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
+            let size = target.GetPixelSize();
+            if size.width != state.width || size.height != state.height {
+                state.release_surface();
+            } else {
+                target.SetDpi(state.dpi, state.dpi);
+            }
         }
         if settings.taskbar_enabled && settings.hide_windows_taskbar {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
@@ -2665,6 +2671,7 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
 impl TaskbarState {
     fn release_surface(&mut self) {
         self.target = None;
+        self.buffer.clear();
         self.loaded_theme = None;
         self.icon_cache.clear();
         self.dynamic_icon_bitmap_cache.clear();
@@ -2706,7 +2713,7 @@ impl TaskbarState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
+            self.target = Some(self.buffer.create(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
             self.icon_cache.clear();
             self.dynamic_icon_bitmap_cache.clear();
@@ -2762,7 +2769,7 @@ impl TaskbarState {
         Ok(())
     }
 
-    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+    fn draw_str(&mut self, target: &ID2D1RenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -2773,7 +2780,7 @@ impl TaskbarState {
     #[allow(clippy::too_many_arguments)]
     fn draw_running_group_slot(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         g: &TaskGroup,
         draw_x: f32,
         item_w: f32,
@@ -4206,11 +4213,12 @@ impl TaskbarState {
             self.hits.push(TaskHit { left: ram_r.left, right: ram_r.right, action: TaskAction::OpenSettings });
         }
 
-        let hr = unsafe { target.EndDraw(None, None) };
-        if hr.is_err() {
+        let result = unsafe { target.EndDraw(None, None) }
+            .and_then(|_| self.buffer.present(self.hwnd));
+        if result.is_err() {
             self.release_surface();
         }
-        Ok(())
+        result
     }
 }
 
@@ -5991,7 +5999,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_PAINT => {
-            if IsWindowVisible(hwnd).as_bool() {
+            if IsWindowVisible(hwnd).as_bool() && state.render().is_err() {
                 let _ = state.render();
             }
             let _ = ValidateRect(hwnd, None);

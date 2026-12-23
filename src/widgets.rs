@@ -83,7 +83,8 @@ struct WidgetState {
     main_hwnd: HWND,
     kind: WidgetKind,
     factory: ID2D1Factory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
+    buffer: crate::graphics::ShellBuffer,
     dpi: f32,
     loaded_theme: Option<ThemeId>,
     big_fmt: IDWriteTextFormat,
@@ -283,6 +284,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         kind,
         factory,
         target: None,
+        buffer: Default::default(),
         dpi: init_dpi,
         loaded_theme: None,
         big_fmt: mk(w!("Segoe UI Variable Display"), 32.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -402,6 +404,22 @@ fn ru_month_gen(m: u16) -> &'static str {
 }
 
 impl WidgetState {
+    fn release_surface(&mut self) {
+        self.buffer.clear();
+        self.target = None;
+        self.loaded_theme = None;
+        self.b_bg = None;
+        self.b_pill = None;
+        self.b_soft = None;
+        self.b_border = None;
+        self.b_text = None;
+        self.b_muted = None;
+        self.b_accent = None;
+        self.b_success = None;
+        self.b_amber = None;
+        self.b_danger = None;
+    }
+
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -417,7 +435,7 @@ impl WidgetState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
+            self.target = Some(self.buffer.create(&self.factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -443,7 +461,7 @@ impl WidgetState {
         Ok(())
     }
 
-    fn draw_str(&mut self, target: &ID2D1HwndRenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+    fn draw_str(&mut self, target: &ID2D1RenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -452,7 +470,7 @@ impl WidgetState {
     }
 
     fn draw_bar(
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         x: f32,
         y: f32,
         w: f32,
@@ -617,11 +635,12 @@ impl WidgetState {
             }
         }
 
-        if unsafe { target.EndDraw(None, None) }.is_err() {
-            self.target = None;
-            self.loaded_theme = None;
+        let result = unsafe { target.EndDraw(None, None) }
+            .and_then(|_| self.buffer.present(self.hwnd));
+        if result.is_err() {
+            self.release_surface();
         }
-        Ok(())
+        result
     }
 }
 
@@ -654,13 +673,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let ph = ((lh as f32) * new_scale).round().max(1.0) as i32;
             st.width = pw as u32;
             st.height = ph as u32;
-            if let Some(ref target) = st.target {
-                target.SetDpi(st.dpi, st.dpi);
-                let _ = target.Resize(&D2D_SIZE_U {
-                    width: st.width,
-                    height: st.height,
-                });
-            }
+            st.release_surface();
             if lparam.0 != 0 {
                 let rc = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -766,22 +779,11 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_SHOWWINDOW if wparam.0 == 0 => {
-            st.target = None;
-            st.loaded_theme = None;
-            st.b_bg = None;
-            st.b_pill = None;
-            st.b_soft = None;
-            st.b_border = None;
-            st.b_text = None;
-            st.b_muted = None;
-            st.b_accent = None;
-            st.b_success = None;
-            st.b_amber = None;
-            st.b_danger = None;
+            st.release_surface();
             LRESULT(0)
         }
         WM_PAINT => {
-            if IsWindowVisible(hwnd).as_bool() {
+            if IsWindowVisible(hwnd).as_bool() && st.render().is_err() {
                 let _ = st.render();
             }
             let _ = ValidateRect(hwnd, None);

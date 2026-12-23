@@ -474,6 +474,14 @@ pub(crate) unsafe fn shot_closed(main: HWND) {
     }
 }
 const TIMER_SUSPEND: usize = 84;
+const SUSPEND_MS: u32 = 3500;
+
+// Settings can outlive the main window's one-shot cleanup timer.
+pub(crate) unsafe fn settings_hidden(main: HWND) {
+    if !main.0.is_null() && !IsWindowVisible(main).as_bool() {
+        let _ = SetTimer(main, TIMER_SUSPEND, SUSPEND_MS, None);
+    }
+}
 const TIMER_SETTLE: usize = 85;
 const FRAME_IDLE_MS: u32 = 1500;
 
@@ -661,11 +669,12 @@ impl AppState {
     // release only the surface so hit testing survives the idle interval.
     fn release_frame(&mut self) {
         self.renderer = None;
-        if self.last_paint.take().is_some() {
-            // A hide/minimize cancels the normal idle cleanup. Return freed
-            // render allocations before the next rapid reopen.
-            unsafe { release_idle_heap(); }
-        }
+        self.last_paint = None;
+        self.hits = Vec::new();
+        clear_async_media_cache(true);
+        // Release after dropping *all* frame data, even when the settle
+        // timer has already released just the drawing surface.
+        unsafe { release_idle_heap(); }
     }
 
     fn scale(&self) -> f32 {
@@ -2502,7 +2511,7 @@ impl AppState {
     }
 
     fn invalidate_media(&mut self) {
-        clear_async_media_cache();
+        clear_async_media_cache(false);
         if let Some(r) = &mut self.renderer {
             r.invalidate_media();
         }
@@ -3530,7 +3539,7 @@ unsafe fn wnd_proc_inner(
                             pane.suspend_large();
                         }
                     }
-                    state.invalidate_media();
+                    clear_async_media_cache(true);
                     if !state.settings_hwnd.0.is_null() && !IsWindowVisible(state.settings_hwnd).as_bool(){
                         let _=DestroyWindow(state.settings_hwnd);
                         state.settings_hwnd=HWND::default();
@@ -3899,10 +3908,8 @@ unsafe fn wnd_proc_inner(
                 }
             } else {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
-                let _ = SetTimer(hwnd, TIMER_SUSPEND, 8000, None);
+                let _ = SetTimer(hwnd, TIMER_SUSPEND, SUSPEND_MS, None);
                 state.release_frame();
-                state.hits = Vec::new();
-                state.invalidate_media();
                 state.watch_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
                 let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
@@ -3990,7 +3997,6 @@ unsafe fn wnd_proc_inner(
             if wparam.0 == 1 {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
                 state.release_frame();
-                state.invalidate_media();
                 return LRESULT(0);
             }
             let nw = (lparam.0 & 0xFFFF) as u32;

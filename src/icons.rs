@@ -1225,6 +1225,7 @@ struct MediaJob {
 #[derive(Default)]
 struct AsyncMediaStore {
     workers: usize,
+    suspended: bool,
     generation: u64,
     ready: crate::memory::Cache<Option<Arc<RawPremulBitmap>>>,
     in_flight: HashSet<String>,
@@ -1246,6 +1247,7 @@ const MEDIA_IDLE: std::time::Duration = if cfg!(test) {
 fn wake_worker(pair: &Arc<(Mutex<AsyncMediaStore>, Condvar)>, store: &mut AsyncMediaStore, limit: usize) {
     // Update the worker count and the queue under the same lock, including
     // idle shutdown, so a concurrent enqueue cannot strand a request.
+    store.suspended = false;
     if store.workers >= limit {
         pair.1.notify_one();
         return;
@@ -1264,11 +1266,16 @@ fn wake_worker(pair: &Arc<(Mutex<AsyncMediaStore>, Condvar)>, store: &mut AsyncM
                         Err(p) => p.into_inner(),
                     };
                     while guard.queue.is_empty() {
-                        let (next, timeout) = cvar
-                            .wait_timeout(guard, MEDIA_IDLE)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = next;
-                        if timeout.timed_out() && guard.queue.is_empty() {
+                        if !guard.suspended {
+                            let (next, timeout) = cvar
+                                .wait_timeout(guard, MEDIA_IDLE)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next;
+                            if !timeout.timed_out() && !guard.suspended {
+                                continue;
+                            }
+                        }
+                        if guard.queue.is_empty() {
                             guard.workers -= 1;
                             drop(guard);
                             if com {
@@ -1408,18 +1415,26 @@ pub fn query_or_enqueue_async_media(
 pub fn media_usage()->usize{
  [SHELL_ICON_WORKER.get(),WIC_THUMB_WORKER.get()].into_iter().flatten().filter_map(|p|p.0.try_lock().ok().map(|g|g.ready.bytes())).sum()
 }
-/// Clears negative/cached media entries on manual F5 refresh so newly modified images re-decode cleanly.
-pub fn clear_async_media_cache() {
+fn discard_media(pair: &(Mutex<AsyncMediaStore>, Condvar), suspend: bool) {
+    let mut store = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    // Drop the collections as well as their entries. A decoder finishing
+    // an older generation cannot repopulate the cache after a close.
+    store.generation = store.generation.wrapping_add(1);
+    store.ready.clear();
+    store.queue = VecDeque::new();
+    store.in_flight = HashSet::new();
+    if suspend {
+        store.suspended = true;
+        pair.1.notify_all();
+    }
+}
+
+pub fn clear_async_media_cache(suspend: bool) {
     for pool in [SHELL_ICON_WORKER.get(), WIC_THUMB_WORKER.get()]
         .into_iter()
         .flatten()
     {
-        if let Ok(mut g) = pool.0.lock() {
-            g.ready.clear();
-            g.generation = g.generation.wrapping_add(1);
-            g.queue.clear();
-            g.in_flight.clear();
-        }
+        discard_media(pool, suspend);
     }
 }
 
@@ -1551,5 +1566,38 @@ fn media_pool_restarts_after_idle_and_delivers_both_requests() {
             assert!(start.elapsed().as_secs() < 5);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+#[test]
+fn suspend_then_reopen_discards_stale_media_and_delivers_new_request() {
+    let pair: Arc<(Mutex<AsyncMediaStore>, Condvar)> = Default::default();
+    let enqueue = |key: &str| {
+        let mut store = pair.0.lock().unwrap();
+        let generation = store.generation;
+        store.in_flight.insert(key.to_owned());
+        store.queue.push_back(MediaJob {
+            generation,
+            key: key.to_owned(),
+            kind: MediaJobKind::ImageThumb(PathBuf::new()),
+            notify_hwnd: 0,
+        });
+        wake_worker(&pair, &mut store, 1);
+    };
+    enqueue("old");
+    discard_media(&pair, true);
+    enqueue("new");
+    let start = std::time::Instant::now();
+    loop {
+        let mut store = pair.0.lock().unwrap();
+        assert!(store.ready.get("old").is_none());
+        assert!(!store.suspended);
+        if store.ready.get("new").is_some() {
+            assert!(store.in_flight.is_empty());
+            break;
+        }
+        drop(store);
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

@@ -354,6 +354,7 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     target: Option<ID2D1RenderTarget>,
     band_width: u32,
+    frame_factory: Option<std::rc::Rc<ID2D1Factory>>,
     strip: Option<Strip>,
     use_dc: bool,
     paint_range: (f32, f32),
@@ -401,6 +402,7 @@ impl Renderer {
         self.target = None;
         self.band_width = 0;
         self.strip = None;
+        self.frame_factory = None;
         self.loaded_theme = None;
         self.shell_ext_cache.clear();
         self.async_bmp_cache.clear();
@@ -482,6 +484,7 @@ impl Renderer {
             dwrite,
             target: None,
             band_width: 0,
+            frame_factory: None,
             strip: None,
             use_dc: false,
             paint_range: (f32::MIN, f32::MAX),
@@ -577,7 +580,9 @@ impl Renderer {
         if (self.loaded_font_scale - font_scale).abs() > 0.005 {
             self.rebuild_fonts(font_scale)?;
         }
-        if self.strip.as_ref().is_some_and(|s| width > s.width) {
+        // Use 96 logical units per band. This bounds the scratch buffer and
+        // keeps text aligned even on a monitor with fractional scaling.
+        if self.strip.as_ref().is_some_and(|s| width > s.width || s.height != dpi.max(1.0) as u32) {
             self.release_surface();
         }
         if self.target.is_none() {
@@ -600,9 +605,10 @@ impl Renderer {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+            let factory = crate::graphics::frame_factory()?;
+            self.frame_factory = Some(factory.clone());
             if !self.prefer_hwnd && !self.use_dc {
-                if let Ok((strip, target)) = Strip::new(&factory, &rt_props, band_width(0, width), BAND_HEIGHT) {
+                if let Ok((strip, target)) = Strip::new(&factory, &rt_props, band_width(0, width), dpi.max(1.0) as u32) {
                     self.strip = Some(strip);
                     self.target = Some(target);
                 }
