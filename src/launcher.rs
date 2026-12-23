@@ -56,7 +56,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
             let title = String::from_utf16_lossy(&buf[..n as usize]);
             if !title.starts_with("Rust Launcher") && title != "Program Manager" {
                 rows.push(Row(
-                    format!("Окно · {title}"),
+                    local_format!("Окно · {title}","Window · {title}"),
                     Action::Switch(hwnd.0 as isize),
                 ));
             }
@@ -76,7 +76,7 @@ fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
         }
         if sub == "net" {
             return vec![Row(
-                "Трафик приложений · открыть монитор ресурсов Windows".into(),
+                crate::lang::t("Трафик приложений · открыть монитор ресурсов Windows","App traffic · open Resource Monitor").into(),
                 Action::System("resmon.exe", ""),
             )];
         }
@@ -99,12 +99,12 @@ fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
     }
     if let Some(s) = q.strip_prefix('=') {
         if let Some(n) = find::calc(s) {
-            rows.push(Row(format!("Скопировать результат · {n}"), Action::Copy(n)));
+            rows.push(Row(local_format!("Скопировать результат · {n}","Copy result · {n}"), Action::Copy(n)));
         }
         return rows;
     }
     if let Some(s) = text.strip_prefix('?') {
-        return vec![Row(format!("Искать в Google · {s}"), Action::Web(web(s)))];
+        return vec![Row(local_format!("Искать в Google · {s}","Google search · {s}"), Action::Web(web(s)))];
     }
     if let Some(s) = text.strip_prefix('!') {
         for base in ["ProgramFiles", "ProgramFiles(x86)"]
@@ -135,17 +135,17 @@ fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
         return rows;
     }
     if Path::new(text).is_absolute() && Path::new(text).is_dir() {
-        rows.push(Row(format!("Папка · {text}"), Action::Folder(text.into())))
+        rows.push(Row(local_format!("Папка · {text}","Folder · {text}"), Action::Folder(text.into())))
     }
     for f in crate::selection::favorites() {
-        rows.push(Row(format!("Папка · {}", f.label), Action::Folder(f.path)));
+        rows.push(Row(local_format!("Папка · {}","Folder · {}", f.label), Action::Folder(f.path)));
     }
     rows.push(Row(
-        "Настройки Windows".into(),
+        crate::lang::t("Настройки Windows","Windows Settings").into(),
         Action::Web("ms-settings:".into()),
     ));
-    rows.push(Row("Заметка · TextEdit и Handy".into(), Action::Note));
-    rows.push(Row("Промпты · открыть папку".into(), Action::Prompts));
+    rows.push(Row(crate::lang::t("Заметка · TextEdit и Handy","Note · TextEdit and Handy").into(), Action::Note));
+    rows.push(Row(crate::lang::t("Промпты · открыть папку","Prompts · open folder").into(), Action::Prompts));
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM(std::ptr::addr_of_mut!(rows) as isize));
     }
@@ -181,8 +181,8 @@ unsafe fn go(hwnd: HWND, a: &Action) -> bool {
             if !arg.is_empty() {
                 if MessageBoxW(
                     hwnd,
-                    &HSTRING::from(format!("Изменить конфигурацию экранов ({arg})?")),
-                    w!("Мониторы"),
+                    &HSTRING::from(local_format!("Изменить конфигурацию экранов ({arg})?","Change displays ({arg})?")),
+                    crate::lang::wide(w!("Мониторы"),w!("Displays")),
                     MB_YESNO | MB_DEFBUTTON2,
                 ) != IDYES
                 {
@@ -277,7 +277,7 @@ pub unsafe fn run() -> Result<()> {
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         class,
-        w!("Rust Launcher    ·    Enter выбрать    ·    Esc закрыть"),
+        crate::lang::wide(w!("Rust Launcher    ·    Enter выбрать    ·    Esc закрыть"),w!("Rust Launcher    ·    Enter select    ·    Esc close")),
         WS_CAPTION | WS_SYSMENU,
         (sw - width) / 2,
         (sh - height) / 3,
@@ -313,7 +313,7 @@ pub unsafe fn run() -> Result<()> {
     let help = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("STATIC"),
-        w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"),
+        crate::lang::wide(w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"),w!("@ windows   ·   : system   ·   / files    ·   ! Everything   ·   ? web   ·   = 3*5")),
         WS_CHILD | WS_VISIBLE,
         14,
         49,
@@ -385,7 +385,7 @@ pub unsafe fn run() -> Result<()> {
             if text != prev {
                 if prev.trim() == ":net" {
                     net = dashboard::Net::default();
-                    let _=SetWindowTextW(help,w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"));
+                    let _=SetWindowTextW(help,crate::lang::wide(w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"),w!("@ windows   ·   : system   ·   / files    ·   ! Everything   ·   ? web   ·   = 3*5")));
                 }
                 cancel.store(true, Ordering::Relaxed);
                 prev = text.clone();
@@ -406,7 +406,7 @@ pub unsafe fn run() -> Result<()> {
                             list,
                             LB_ADDSTRING,
                             WPARAM(0),
-                            LPARAM(w!("Нет результатов или источник недоступен").as_ptr() as isize),
+                            LPARAM(crate::lang::wide(w!("Нет результатов или источник недоступен"),w!("No matches or source unavailable")).as_ptr() as isize),
                         );
                     }
                     SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
@@ -484,7 +484,7 @@ pub unsafe fn run() -> Result<()> {
                         if go(hwnd, &row.1) {
                             break;
                         }
-                        MessageBoxW(hwnd,w!("Не удалось открыть выбранный объект. Для заметок нужен запущенный TextEdit в трее."),w!("Rust Launcher"),MB_OK);
+                        MessageBoxW(hwnd,crate::lang::wide(w!("Не удалось открыть выбранный объект. Для заметок нужен запущенный TextEdit в трее."),w!("Could not open item. Notes require TextEdit running in the tray.")),w!("Rust Launcher"),MB_OK);
                     }
                     continue;
                 }

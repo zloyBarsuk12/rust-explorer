@@ -19,6 +19,7 @@ impl<T> Default for Cache<T> {
     }
 }
 impl<T> Cache<T> {
+    pub fn bytes(&self)->usize{self.bytes}
     pub fn clear(&mut self) {
         *self = Self::default();
     }

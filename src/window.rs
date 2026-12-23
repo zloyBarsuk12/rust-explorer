@@ -437,6 +437,7 @@ mod drag;
 mod visits;
 mod spaces;
 mod shelf;
+mod maintenance;
 pub(crate) mod integrations;
 mod disks;
 pub(crate) mod controls;
@@ -647,10 +648,10 @@ impl AppState {
 
     unsafe fn bind_launcher(&mut self,hwnd:HWND){
         const KEYS:&str="ABCDEGHLPRSTV";
-        let names=["Действия","Переименование","Пути","Папки","Расширения","Метки","История","Markdown","Терминал","Недавние","Сеанс","Вернуть вкладку","Вид"];
+        let names=[crate::lang::t("Действия","Actions"),crate::lang::t("Переименование","Rename"),crate::lang::t("Пути","Paths"),crate::lang::t("Папки","Folders"),crate::lang::t("Расширения","Extensions"),crate::lang::t("Метки","Tags"),crate::lang::t("История","History"),"Markdown",crate::lang::t("Терминал","Terminal"),crate::lang::t("Недавние","Recent"),"Сеанс",crate::lang::t("Вернуть вкладку","Restore tab"),crate::lang::t("Вид","View")];
         let Ok(menu)=CreatePopupMenu() else{return};
         for (i,key) in [32,75,76,70,71,80,0].into_iter().enumerate(){
-            let label=match key{0=>"Отключить глобальный вызов".into(),32=>"Ctrl+Alt+Space".into(),_=>format!("Ctrl+Alt+{}",key as u8 as char)};
+            let label=match key{0=>crate::lang::t("Отключить глобальный вызов","Disable global shortcut").into(),32=>"Ctrl+Alt+Space".into(),_=>format!("Ctrl+Alt+{}",key as u8 as char)};
             let _=AppendMenuW(menu,if self.settings.launcher_key==key{MF_CHECKED}else{MF_STRING},i+1,&windows::core::HSTRING::from(label));
         }
         let _=AppendMenuW(menu,MF_SEPARATOR,0,None);
@@ -661,7 +662,7 @@ impl AppState {
             }
             let _=AppendMenuW(menu,MF_POPUP,sub.0 as usize,&windows::core::HSTRING::from(format!("{} · Ctrl+Shift+{key}",names[i])));
         }
-        let _=AppendMenuW(menu,MF_STRING,9,w!("Сбросить сочетания Ctrl+Shift"));
+        let _=AppendMenuW(menu,MF_STRING,9,crate::lang::wide(w!("Сбросить сочетания Ctrl+Shift"),w!("Reset Ctrl+Shift shortcuts")));
         let mut pt=POINT::default();let _=GetCursorPos(&mut pt);
         let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,None).0;
         let _=DestroyMenu(menu);
@@ -675,7 +676,7 @@ impl AppState {
                     keys.swap(pos,code/16);
                     self.settings.shortcuts=String::from_utf8(keys).unwrap();
                     self.settings.save();
-                    self.show_toast(hwnd,"Сочетания обменены");
+                    self.show_toast(hwnd,crate::lang::t("Сочетания обменены","Shortcuts swapped"));
                 }
             }
             return;
@@ -685,7 +686,7 @@ impl AppState {
         self.hotkeys.launcher=register_mod_vk_hotkey(hwnd,HOTKEY_LAUNCHER,3,key);
         if key!=0&&!self.hotkeys.launcher{
             self.hotkeys.launcher=register_mod_vk_hotkey(hwnd,HOTKEY_LAUNCHER,3,self.settings.launcher_key);
-            self.show_toast(hwnd,"Сочетание занято");return
+            self.show_toast(hwnd,crate::lang::t("Сочетание занято","Shortcut in use"));return
         }
         self.settings.launcher_key=key;self.settings.save();
     }
@@ -1131,7 +1132,7 @@ impl AppState {
                 let drv = &self.drives[vi];
                 let saved_vm = self.settings.view_for_path(&drv.path);
                 let hw_line = if drv.hw_info.is_empty() {
-                    "Локальный накопитель".to_string()
+                    crate::lang::t("Локальный накопитель","Local drive").to_string()
                 } else {
                     drv.hw_info.clone()
                 };
@@ -1155,7 +1156,7 @@ impl AppState {
                     is_dir: true,
                     size_str: drv.stats.clone(),
                     date_str: if drv.is_sleeping {
-                        "Спящий режим".to_string()
+                        crate::lang::t("Спящий режим","Sleep").to_string()
                     } else {
                         format!("{:.0}% занято", (drv.used_ratio * 100.0).round())
                     },
@@ -1165,12 +1166,12 @@ impl AppState {
                 self.inspector_cache = Some(CachedInspector {
                     full_path: fav.path.clone(),
                     name: fav.label.to_string(),
-                    kind_label: "Закреплённая папка".to_string(),
+                    kind_label: crate::lang::t("Закреплённая папка","Pinned folder").to_string(),
                     is_dir: true,
-                    size_str: "Папка".to_string(),
-                    date_str: "Быстрый доступ".to_string(),
+                    size_str: crate::lang::t("Папка","Folder").to_string(),
+                    date_str: crate::lang::t("Быстрый доступ","Quick access").to_string(),
                     preview_text: if show_insp {
-                        "Чтение папки…".to_string()
+                        crate::lang::t("Чтение папки…","Reading folder…").to_string()
                     } else {
                         "Закреплённая папка.\nДвойной клик или Enter для открытия.".to_string()
                     },
@@ -1195,7 +1196,7 @@ impl AppState {
         let name = p.listing.name_of(&entry).to_string();
         let full_path = p.listing.current_path.join(&name);
         let kind_label = if entry.is_dir {
-            "Папка с файлами".to_string()
+            crate::lang::t("Папка с файлами","File folder").to_string()
         } else {
             let ext = full_path
                 .extension()
@@ -1210,7 +1211,7 @@ impl AppState {
         let preview_text = if in_bench {
             "Синтетическая запись стресс-теста (50 000 элементов).".to_string()
         } else if show_insp {
-            "Загрузка предпросмотра…".to_string()
+            crate::lang::t("Загрузка предпросмотра…","Loading preview…").to_string()
         } else {
             String::new()
         };
@@ -1815,25 +1816,25 @@ impl AppState {
         let mut items = Vec::with_capacity(14);
 
         if let Some((ref path, is_dir)) = target {
-            items.push(ContextMenuItem { label: "Открыть", shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
+            items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
             if is_dir {
-                items.push(ContextMenuItem { label: "Открыть в новой вкладке", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
-                items.push(ContextMenuItem { label:"В избранное / убрать", shortcut:"", danger:false, separator_above:false, action:ContextAction::PinFolder });
+                items.push(ContextMenuItem { label: crate::lang::t("Открыть в новой вкладке","Open in new tab"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
+                items.push(ContextMenuItem { label:crate::lang::t("В избранное / убрать","Toggle favorite"), shortcut:"", danger:false, separator_above:false, action:ContextAction::PinFolder });
             } else {
-                items.push(ContextMenuItem { label: "Открыть в Блокноте", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNotepad });
+                items.push(ContextMenuItem { label: crate::lang::t("Открыть в Блокноте","Open in Notepad"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNotepad });
             }
-            items.push(ContextMenuItem { label: "Открыть здесь Терминал", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenTerminal });
+            items.push(ContextMenuItem { label: crate::lang::t("Открыть здесь Терминал","Open terminal here"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenTerminal });
 
-            items.push(ContextMenuItem { label: "Копировать", shortcut: "Ctrl+C", danger: false, separator_above: true, action: ContextAction::Copy });
-            items.push(ContextMenuItem { label: "Вырезать", shortcut: "Ctrl+X", danger: false, separator_above: false, action: ContextAction::Cut });
+            items.push(ContextMenuItem { label: crate::lang::t("Копировать","Copy"), shortcut: "Ctrl+C", danger: false, separator_above: true, action: ContextAction::Copy });
+            items.push(ContextMenuItem { label: crate::lang::t("Вырезать","Cut"), shortcut: "Ctrl+X", danger: false, separator_above: false, action: ContextAction::Cut });
             if has_clip {
                 if is_dir {
-                    items.push(ContextMenuItem { label: "Вставить в эту папку", shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
+                    items.push(ContextMenuItem { label: crate::lang::t("Вставить в эту папку","Paste into folder"), shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
                 }
-                items.push(ContextMenuItem { label: "Вставить сюда", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
+                items.push(ContextMenuItem { label: crate::lang::t("Вставить сюда","Paste here"), shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
             }
-            items.push(ContextMenuItem { label: "Дублировать", shortcut: "Ctrl+D", danger: false, separator_above: false, action: ContextAction::Duplicate });
-            items.push(ContextMenuItem { label: "Сжать в .zip", shortcut: "", danger: false, separator_above: true, action: ContextAction::ZipArchive });
+            items.push(ContextMenuItem { label: crate::lang::t("Дублировать","Duplicate"), shortcut: "Ctrl+D", danger: false, separator_above: false, action: ContextAction::Duplicate });
+            items.push(ContextMenuItem { label: crate::lang::t("Сжать в .zip","Compress to ZIP"), shortcut: "", danger: false, separator_above: true, action: ContextAction::ZipArchive });
             let is_archive = !is_dir
                 && path
                     .extension()
@@ -1841,33 +1842,33 @@ impl AppState {
                     .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "tar" | "7z" | "gz"))
                     .unwrap_or(false);
             if is_archive {
-                items.push(ContextMenuItem { label: "Распаковать архив", shortcut: "", danger: false, separator_above: false, action: ContextAction::ZipExtract });
+                items.push(ContextMenuItem { label: crate::lang::t("Распаковать архив","Extract archive"), shortcut: "", danger: false, separator_above: false, action: ContextAction::ZipExtract });
             }
-            items.push(ContextMenuItem { label: "Копировать полный путь", shortcut: "", danger: false, separator_above: true, action: ContextAction::CopyPath });
-            items.push(ContextMenuItem { label: "Копировать имя", shortcut: "", danger: false, separator_above: false, action: ContextAction::CopyName });
+            items.push(ContextMenuItem { label: crate::lang::t("Копировать полный путь","Copy full path"), shortcut: "", danger: false, separator_above: true, action: ContextAction::CopyPath });
+            items.push(ContextMenuItem { label: crate::lang::t("Копировать имя","Copy name"), shortcut: "", danger: false, separator_above: false, action: ContextAction::CopyName });
             if !is_dir {
-                items.push(ContextMenuItem { label: "Вычислить SHA-256", shortcut: "", danger: false, separator_above: false, action: ContextAction::ComputeSha256 });
+                items.push(ContextMenuItem { label: crate::lang::t("Вычислить SHA-256","Calculate SHA-256"), shortcut: "", danger: false, separator_above: false, action: ContextAction::ComputeSha256 });
             }
 
-            items.push(ContextMenuItem { label: "Переименовать…", shortcut: "F2", danger: false, separator_above: true, action: ContextAction::Rename });
-            items.push(ContextMenuItem { label: "Создать папку…", shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
-            items.push(ContextMenuItem { label: "Удалить в Корзину", shortcut: "Del", danger: true, separator_above: true, action: ContextAction::Trash });
-            items.push(ContextMenuItem { label: "Удалить навсегда", shortcut: "Shift+Del", danger: true, separator_above: false, action: ContextAction::DeletePermanent });
+            items.push(ContextMenuItem { label: crate::lang::t("Переименовать…","Rename…"), shortcut: "F2", danger: false, separator_above: true, action: ContextAction::Rename });
+            items.push(ContextMenuItem { label: crate::lang::t("Создать папку…","New folder…"), shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
+            items.push(ContextMenuItem { label: crate::lang::t("Удалить в Корзину","Move to Recycle Bin"), shortcut: "Del", danger: true, separator_above: true, action: ContextAction::Trash });
+            items.push(ContextMenuItem { label: crate::lang::t("Удалить навсегда","Delete permanently"), shortcut: "Shift+Del", danger: true, separator_above: false, action: ContextAction::DeletePermanent });
 
-            items.push(ContextMenuItem { label: "Показать в Проводнике Win", shortcut: "", danger: false, separator_above: true, action: ContextAction::RevealWinExplorer });
-            items.push(ContextMenuItem { label: "Свойства Windows", shortcut: "Alt+Enter", danger: false, separator_above: false, action: ContextAction::Properties });
+            items.push(ContextMenuItem { label: crate::lang::t("Показать в Проводнике Win","Show in Windows Explorer"), shortcut: "", danger: false, separator_above: true, action: ContextAction::RevealWinExplorer });
+            items.push(ContextMenuItem { label: crate::lang::t("Свойства Windows","Windows properties"), shortcut: "Alt+Enter", danger: false, separator_above: false, action: ContextAction::Properties });
         } else {
             // Empty space right-click
             if has_clip {
-                items.push(ContextMenuItem { label: "Вставить", shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
+                items.push(ContextMenuItem { label: crate::lang::t("Вставить","Paste"), shortcut: "Ctrl+V", danger: false, separator_above: false, action: ContextAction::Paste });
             }
-            items.push(ContextMenuItem { label: "Создать папку…", shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
-            items.push(ContextMenuItem { label: "Создать текстовый файл…", shortcut: "", danger: false, separator_above: false, action: ContextAction::NewTextFile });
-            items.push(ContextMenuItem { label: "Открыть здесь Терминал", shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenTerminal });
-            items.push(ContextMenuItem { label:"Выделить по маске…", shortcut:"Ctrl+M", danger:false, separator_above:false, action:ContextAction::Mask });
-            items.push(ContextMenuItem { label:"Инверсия выделения", shortcut:"Ctrl+I", danger:false, separator_above:false, action:ContextAction::Invert });
-            items.push(ContextMenuItem { label: "Обновить папку", shortcut: "F5", danger: false, separator_above: false, action: ContextAction::Refresh });
-            items.push(ContextMenuItem { label: "Свойства папки", shortcut: "", danger: false, separator_above: true, action: ContextAction::Properties });
+            items.push(ContextMenuItem { label: crate::lang::t("Создать папку…","New folder…"), shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
+            items.push(ContextMenuItem { label: crate::lang::t("Создать текстовый файл…","New text file…"), shortcut: "", danger: false, separator_above: false, action: ContextAction::NewTextFile });
+            items.push(ContextMenuItem { label: crate::lang::t("Открыть здесь Терминал","Open terminal here"), shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenTerminal });
+            items.push(ContextMenuItem { label:crate::lang::t("Выделить по маске…","Select by mask…"), shortcut:"Ctrl+M", danger:false, separator_above:false, action:ContextAction::Mask });
+            items.push(ContextMenuItem { label:crate::lang::t("Инверсия выделения","Invert selection"), shortcut:"Ctrl+I", danger:false, separator_above:false, action:ContextAction::Invert });
+            items.push(ContextMenuItem { label: crate::lang::t("Обновить папку","Refresh folder"), shortcut: "F5", danger: false, separator_above: false, action: ContextAction::Refresh });
+            items.push(ContextMenuItem { label: crate::lang::t("Свойства папки","Folder properties"), shortcut: "", danger: false, separator_above: true, action: ContextAction::Properties });
         }
 
         self.context_menu = Some(ContextMenuState {
@@ -1892,7 +1893,7 @@ impl AppState {
 
         match act {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
-            ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:"Выделить по маске  •  *.jpg; *.png; файл-?.txt",input:String::new()}),
+            ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
             ContextAction::Open => self.activate_selected(hwnd),
             ContextAction::OpenNewTab => {
@@ -1936,7 +1937,7 @@ impl AppState {
                     if list.len() > 1 {
                         self.show_toast(hwnd, format!("Скопировано объектов: {}", list.len()));
                     } else {
-                        self.show_toast(hwnd, "Скопировано в буфер обмена");
+                        self.show_toast(hwnd, crate::lang::t("Скопировано в буфер обмена","Copied to clipboard"));
                     }
                 }
             }
@@ -1954,7 +1955,7 @@ impl AppState {
                     if list.len() > 1 {
                         self.show_toast(hwnd, format!("Вырезано объектов: {}", list.len()));
                     } else {
-                        self.show_toast(hwnd, "Вырезано в буфер обмена");
+                        self.show_toast(hwnd, crate::lang::t("Вырезано в буфер обмена","Cut to clipboard"));
                     }
                 }
             }
@@ -1969,13 +1970,13 @@ impl AppState {
                     cur_dir.clone()
                 };
                 if is_this_pc_path(&dst_dir) {
-                    self.show_toast(hwnd, "Сначала откройте диск или папку для вставки");
+                    self.show_toast(hwnd, crate::lang::t("Сначала откройте диск или папку для вставки","Open a drive or folder first"));
                 } else {
                     let sequence =
                         unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
                     let (clip_paths, is_move) = clipboard_read_drop_files(hwnd);
                     if clip_paths.is_empty() {
-                        self.show_toast(hwnd, "В буфере обмена нет файлов");
+                        self.show_toast(hwnd, crate::lang::t("В буфере обмена нет файлов","No files on clipboard"));
                     } else {
                         let other_pane_reload = if self.settings.dual_pane {
                             let other_idx = 1 - self.active_pane_idx();
@@ -1989,7 +1990,7 @@ impl AppState {
                             None
                         };
                         if !is_move&&self.active_file_op.is_some(){self.enqueue(hwnd,clip_paths,dst_dir);return}
-                        let op_title = if is_move { "Перемещение" } else { "Копирование" };
+                        let op_title = if is_move { crate::lang::t("Перемещение","Moving") } else { crate::lang::t("Копирование","Copying") };
                         self.launch_bg_file_op(hwnd, op_title, false, true, move |op_id, prog| {
                             let rep = copy_or_move_paths_with_progress(
                                 &clip_paths,
@@ -2013,7 +2014,7 @@ impl AppState {
                             } else if let Some(err_txt) = rep.first_error {
                                 Some(format!("Ошибка: {}", err_txt))
                             } else {
-                                Some("Не удалось скопировать выбранные объекты".to_string())
+                                Some(crate::lang::t("Не удалось скопировать выбранные объекты","Could not copy selection").to_string())
                             };
                             AsyncFileOpOutcome {
                                 op_id,
@@ -2049,7 +2050,7 @@ impl AppState {
                     if !list.is_empty() {
                         self.launch_bg_file_op(
                             hwnd,
-                            "Дублирование",
+                            crate::lang::t("Дублирование","Duplicating"),
                             false,
                             true,
                             move |op_id, prog| {
@@ -2062,11 +2063,11 @@ impl AppState {
                                 } else if rep.completed > 1 {
                                     format!("Создано копий: {}", rep.completed)
                                 } else if rep.completed == 1 {
-                                    "Создана копия".to_string()
+                                    crate::lang::t("Создана копия","Copy created").to_string()
                                 } else if let Some(err_txt) = rep.first_error {
                                     format!("Ошибка: {}", err_txt)
                                 } else {
-                                    "Не удалось создать копию".to_string()
+                                    crate::lang::t("Не удалось создать копию","Could not create copy").to_string()
                                 };
                                 AsyncFileOpOutcome {
                                     op_id,
@@ -2085,21 +2086,21 @@ impl AppState {
             ContextAction::CopyPath => {
                 let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
                 if clipboard_set_text(hwnd, &p.to_string_lossy()) {
-                    self.show_toast(hwnd, "Путь скопирован в буфер");
+                    self.show_toast(hwnd, crate::lang::t("Путь скопирован в буфер","Path copied"));
                 }
             }
             ContextAction::CopyName => {
                 if let Some((p, _)) = cm_target {
                     if let Some(n) = p.file_name() {
                         if clipboard_set_text(hwnd, &n.to_string_lossy()) {
-                            self.show_toast(hwnd, "Имя файла скопировано");
+                            self.show_toast(hwnd, crate::lang::t("Имя файла скопировано","Name copied"));
                         }
                     }
                 }
             }
             ContextAction::ComputeSha256 => {
                 if let Some((p, false)) = cm_target {
-                    self.launch_bg_file_op(hwnd, "Расчёт SHA-256", false, true, move |op_id, prog| {
+                    self.launch_bg_file_op(hwnd, crate::lang::t("Расчёт SHA-256","Calculating SHA-256"), false, true, move |op_id, prog| {
                         match compute_sha256_hex_with_progress(&p, Some(&prog)) {
                             Ok(hex) => {
                                 let short = hex[..16.min(hex.len())].to_string();
@@ -2115,7 +2116,7 @@ impl AppState {
                             }
                             Err(_) if prog.is_cancelled() => AsyncFileOpOutcome {
                                 op_id,
-                                toast_msg: Some("Расчёт SHA-256 отменён".to_string()),
+                                toast_msg: Some(crate::lang::t("Расчёт SHA-256 отменён","SHA-256 cancelled").to_string()),
                                 clipboard_text: None,
                                 clear_clipboard_hdrop: None,
                                 reload_active: false,
@@ -2124,7 +2125,7 @@ impl AppState {
                             },
                             Err(_) => AsyncFileOpOutcome {
                                 op_id,
-                                toast_msg: Some("Не удалось прочитать файл".to_string()),
+                                toast_msg: Some(crate::lang::t("Не удалось прочитать файл","File read failed").to_string()),
                                 clipboard_text: None,
                                 clear_clipboard_hdrop: None,
                                 reload_active: false,
@@ -2146,7 +2147,7 @@ impl AppState {
                 };
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
                     let dst_dir = cur_dir.clone();
-                    self.launch_bg_file_op(hwnd, "Сжатие в ZIP", true, false, move |op_id, prog| {
+                    self.launch_bg_file_op(hwnd, crate::lang::t("Сжатие в ZIP","Creating ZIP"), true, false, move |op_id, prog| {
                         if let Some(first) = list.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
                             prog.set_current(first);
                         }
@@ -2164,7 +2165,7 @@ impl AppState {
                         } else {
                             AsyncFileOpOutcome {
                                 op_id,
-                                toast_msg: Some("Не удалось создать ZIP-архив".to_string()),
+                                toast_msg: Some(crate::lang::t("Не удалось создать ZIP-архив","Failed to create ZIP").to_string()),
                                 clipboard_text: None,
                                 clear_clipboard_hdrop: None,
                                 reload_active: false,
@@ -2180,7 +2181,7 @@ impl AppState {
                     let dst_dir = cur_dir.clone();
                     self.launch_bg_file_op(
                         hwnd,
-                        "Распаковка архива",
+                        crate::lang::t("Распаковка архива","Extracting archive"),
                         true,
                         false,
                         move |op_id, prog| {
@@ -2201,7 +2202,7 @@ impl AppState {
                             } else {
                                 AsyncFileOpOutcome {
                                     op_id,
-                                    toast_msg: Some("Ошибка распаковки архива".to_string()),
+                                    toast_msg: Some(crate::lang::t("Ошибка распаковки архива","Extraction failed").to_string()),
                                     clipboard_text: None,
                                     clear_clipboard_hdrop: None,
                                     reload_active: false,
@@ -2222,7 +2223,7 @@ impl AppState {
                             .unwrap_or_default();
                         self.prompt = Some(PromptState {
                             kind: PromptKind::Rename(p),
-                            title: "Переименовать объект",
+                            title: crate::lang::t("Переименовать объект","Rename item"),
                             input: cur_name,
                         });
                     }
@@ -2230,30 +2231,30 @@ impl AppState {
             }
             ContextAction::NewFolder => {
                 if is_this_pc_path(&cur_dir) {
-                    self.show_toast(hwnd, "Откройте диск или папку, чтобы создать папку");
+                    self.show_toast(hwnd, crate::lang::t("Откройте диск или папку, чтобы создать папку","Open a folder or drive first"));
                 } else {
                     self.prompt = Some(PromptState {
                         kind: PromptKind::NewFolder,
-                        title: "Создать новую папку",
-                        input: suggest_unique_new_name(&cur_dir, "Новая папка", ""),
+                        title: crate::lang::t("Создать новую папку","Create folder"),
+                        input: suggest_unique_new_name(&cur_dir, crate::lang::t("Новая папка","New folder"), ""),
                     });
                 }
             }
             ContextAction::NewTextFile => {
                 if is_this_pc_path(&cur_dir) {
-                    self.show_toast(hwnd, "Откройте диск или папку, чтобы создать файл");
+                    self.show_toast(hwnd, crate::lang::t("Откройте диск или папку, чтобы создать файл","Open a folder or drive first"));
                 } else {
                     self.prompt = Some(PromptState {
                         kind: PromptKind::NewTextFile,
-                        title: "Создать текстовый файл",
-                        input: suggest_unique_new_name(&cur_dir, "заметка", ".txt"),
+                        title: crate::lang::t("Создать текстовый файл","Create text file"),
+                        input: suggest_unique_new_name(&cur_dir, crate::lang::t("заметка","note"), ".txt"),
                     });
                 }
             }
             ContextAction::Refresh => {
                 spawn_async_drives_refresh(hwnd);
                 self.reload_current();
-                self.show_toast(hwnd, "Обновлено");
+                self.show_toast(hwnd, crate::lang::t("Обновлено","Refreshed"));
             }
             ContextAction::Trash => {
                 let paths = self.selected_paths();
@@ -2267,7 +2268,7 @@ impl AppState {
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
                     self.launch_bg_file_op(
                         hwnd,
-                        "Удаление в Корзину",
+                        crate::lang::t("Удаление в Корзину","Recycling"),
                         true,
                         false,
                         move |op_id, prog| {
@@ -2282,8 +2283,8 @@ impl AppState {
                             if !matches!(&result, Ok((n,false)) if *n==list.len()){crate::history::discard();}
                             let (ok_n, msg) = match result {
                                 Ok((n, _)) if n > 1 => (n, Some(format!("В Корзину перемещено: {}", n))),
-                                Ok((1, _)) => (1, Some("Перемещено в Корзину".to_string())),
-                                Ok(_) => (0, Some("Объект не найден".to_string())),
+                                Ok((1, _)) => (1, Some(crate::lang::t("Перемещено в Корзину","Moved to Recycle Bin").to_string())),
+                                Ok(_) => (0, Some(crate::lang::t("Объект не найден","Item missing").to_string())),
                                 Err(reason) => (0, Some(format!("Удаление: {}", reason))),
                             };
                             AsyncFileOpOutcome {
@@ -2311,7 +2312,7 @@ impl AppState {
                 if !list.is_empty() && !is_this_pc_path(&cur_dir) {
                     self.launch_bg_file_op(
                         hwnd,
-                        "Удаление навсегда",
+                        crate::lang::t("Удаление навсегда","Deleting permanently"),
                         false,
                         true,
                         move |op_id, prog| {
@@ -2323,8 +2324,8 @@ impl AppState {
                             let (ok_n, msg) = match trash_or_delete_with_progress(&list, true, Some(&prog)) {
                                 Ok((n, true)) => (n, Some(format!("Удаление отменено (удалено: {})", n))),
                                 Ok((n, false)) if n > 1 => (n, Some(format!("Удалено безвозвратно: {}", n))),
-                                Ok((1, false)) => (1, Some("Удалено безвозвратно".to_string())),
-                                Ok(_) => (0, Some("Объект не найден".to_string())),
+                                Ok((1, false)) => (1, Some(crate::lang::t("Удалено безвозвратно","Deleted permanently").to_string())),
+                                Ok(_) => (0, Some(crate::lang::t("Объект не найден","Item missing").to_string())),
                                 Err(reason) => (0, Some(format!("Удаление: {}", reason))),
                             };
                             AsyncFileOpOutcome {
@@ -2366,7 +2367,7 @@ impl AppState {
         if matches!(pr.kind,PromptKind::Path){
             let path=address::expand(&self.pane().saved_path,&pr.input);
             if path.is_absolute(){self.navigate_active(path,true)}else{
-                self.prompt=Some(pr);self.show_toast(hwnd,"Введите полный путь к папке");
+                self.prompt=Some(pr);self.show_toast(hwnd,crate::lang::t("Введите полный путь к папке","Enter full folder path"));
             }
             return;
         }
@@ -2398,14 +2399,14 @@ impl AppState {
                     let is_case_only = old_name.eq_ignore_ascii_case(&valid_name);
                     if !is_case_only && std::fs::symlink_metadata(&dst).is_ok() {
                         self.prompt = Some(pr);
-                        self.show_toast(hwnd, "Объект с таким именем уже существует");
+                        self.show_toast(hwnd, crate::lang::t("Объект с таким именем уже существует","Name already exists"));
                         return;
                     }
                     match crate::history::exclusive(old_path, &dst).map_err(|e|std::io::Error::from_raw_os_error(e.code().0 & 65535)) {
                         Ok(()) => {
                             crate::history::renamed(old_path,&dst);
                             self.reload_current();
-                            self.show_toast(hwnd, "Переименовано");
+                            self.show_toast(hwnd, crate::lang::t("Переименовано","Renamed"));
                         }
                         Err(e) => {
                             self.prompt = Some(pr);
@@ -2421,13 +2422,13 @@ impl AppState {
                 let dst = cur_dir.join(&valid_name);
                 if std::fs::symlink_metadata(&dst).is_ok() {
                     self.prompt = Some(pr);
-                    self.show_toast(hwnd, "Папка или файл с таким именем уже существует");
+                    self.show_toast(hwnd, crate::lang::t("Папка или файл с таким именем уже существует","Name already exists"));
                     return;
                 }
                 match std::fs::create_dir(&dst) {
                     Ok(()) => {
                         self.reload_current();
-                        self.show_toast(hwnd, "Папка создана");
+                        self.show_toast(hwnd, crate::lang::t("Папка создана","Folder created"));
                     }
                     Err(e) => {
                         self.prompt = Some(pr);
@@ -2442,7 +2443,7 @@ impl AppState {
                 let dst = cur_dir.join(&valid_name);
                 if std::fs::symlink_metadata(&dst).is_ok() {
                     self.prompt = Some(pr);
-                    self.show_toast(hwnd, "Файл с таким именем уже существует");
+                    self.show_toast(hwnd, crate::lang::t("Файл с таким именем уже существует","File exists"));
                     return;
                 }
                 match std::fs::OpenOptions::new()
@@ -2452,7 +2453,7 @@ impl AppState {
                 {
                     Ok(_) => {
                         self.reload_current();
-                        self.show_toast(hwnd, "Файл создан");
+                        self.show_toast(hwnd, crate::lang::t("Файл создан","File created"));
                     }
                     Err(e) => {
                         self.prompt = Some(pr);
@@ -2518,7 +2519,7 @@ impl AppState {
         }
         self.update_checking = true;
         if !silent {
-            self.update_label = "Проверка обновлений на GitHub...".to_string();
+            self.update_label = crate::lang::t("Проверка обновлений на GitHub...","Checking GitHub for updates…").to_string();
         }
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -2584,6 +2585,11 @@ pub fn run(
 
     crate::library::init();
     let mut settings = AppSettings::load();
+    if crate::lang::portable_base().is_some() && !shell_mode {
+        settings.taskbar_enabled=false;
+        settings.hide_windows_taskbar=false;
+        settings.explorer_watchdog=false;
+    }
     if shell_mode {
         let dirty = !settings.taskbar_enabled || !settings.hide_windows_taskbar;
         settings.taskbar_enabled = true;
@@ -2724,6 +2730,7 @@ pub fn run(
             crate::sys_controls::ensure_windows_desktop_host_async(hide_native);
         }
         start_telemetry_poller(&st.settings);
+        crate::sys_controls::monitor_bar(st.taskbar_hwnd);
         crate::sys_controls::start_explorer_watchdog(st.settings.explorer_watchdog, hide_native);
         // Start silently as taskbar/shell without popping the file-manager window unless explicitly requested!
         let hide_on_start = !fallback
@@ -2904,7 +2911,7 @@ pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
                 } else {
                     crate::reclaim_single_instance_mutex();
                     ensure_all_hotkeys(main_hwnd, &st.settings, &mut st.hotkeys, true);
-                    st.show_toast(main_hwnd, "Запуск от имени администратора отменён");
+                    st.show_toast(main_hwnd, crate::lang::t("Запуск от имени администратора отменён","Admin launch cancelled"));
                     let _ = InvalidateRect(main_hwnd, None, false);
                     false
                 }
@@ -3475,6 +3482,11 @@ unsafe fn wnd_proc_inner(
                             pane.suspend_large();
                         }
                     }
+                    state.invalidate_media();
+                    if !state.settings_hwnd.0.is_null() && !IsWindowVisible(state.settings_hwnd).as_bool(){
+                        let _=DestroyWindow(state.settings_hwnd);
+                        state.settings_hwnd=HWND::default();
+                    }
                     release_idle_heap();
                 }
             } else if wparam.0 == TIMER_TOAST_CLEAR {
@@ -3563,7 +3575,7 @@ unsafe fn wnd_proc_inner(
                 state.show_toast(hwnd, msg_text.clone());
                 crate::tray_host::notify_shell_toast_app(
                     "Rust Shell",
-                    "Значки рабочего стола",
+                    crate::lang::t("Значки рабочего стола","Desktop icons"),
                     &msg_text,
                 );
                 if !state.settings_hwnd.0.is_null() {
@@ -3673,7 +3685,7 @@ unsafe fn wnd_proc_inner(
         address::READY=>{
             if let Some((raw,answer))=address::REPLY.lock().unwrap().take(){
                 if let Some(pr)=state.prompt.as_mut().filter(|p|matches!(p.kind,PromptKind::Path)&&p.input==raw){
-                    if let Some(value)=answer {pr.input=value;}else{state.show_toast(hwnd,"Папка не найдена");}
+                    if let Some(value)=answer {pr.input=value;}else{state.show_toast(hwnd,crate::lang::t("Папка не найдена","Folder missing"));}
                     let _=InvalidateRect(hwnd,None,false);
                 }
             }
@@ -3772,8 +3784,8 @@ unsafe fn wnd_proc_inner(
             let mut should_destroy = false;
             match *boxed {
                 Ok(_) if state.active_file_op.is_some() || crate::shot::recorder::is_recording() => {
-                    state.update_label = "Обновление отложено".into();
-                    state.show_toast(hwnd, "Завершите запись или операцию и повторите обновление");
+                    state.update_label = crate::lang::t("Обновление отложено","Update deferred").into();
+                    state.show_toast(hwnd, crate::lang::t("Завершите запись или операцию и повторите обновление","Finish recording or file operation and try again"));
                 }
                 Ok((exe_path, args)) => {
                     // Release all global hotkeys, keyboard hook & single-instance mutex FIRST so the new
@@ -4202,14 +4214,14 @@ unsafe fn wnd_proc_inner(
                 }
                 let dst_dir = state.tab().panes[target_pane].listing.current_path.clone();
                 if is_this_pc_path(&dst_dir) {
-                    state.show_toast(hwnd, "Откройте папку или диск, чтобы перетащить сюда файлы");
+                    state.show_toast(hwnd, crate::lang::t("Откройте папку или диск, чтобы перетащить сюда файлы","Open a folder or drive before dropping files"));
                 } else {
                     let tab_idx = state.active_tab;
                     let dst_reload = dst_dir.clone();
                     let is_active_p = target_pane == state.active_pane_idx();
                     state.launch_bg_file_op(
                         hwnd,
-                        "Копирование (Drag&Drop)",
+                        crate::lang::t("Копирование (Drag&Drop)","Copying dropped files"),
                         false,
                         true,
                         move |op_id, prog| {
@@ -4227,7 +4239,7 @@ unsafe fn wnd_proc_inner(
                             } else if let Some(err_txt) = rep.first_error {
                                 Some(format!("Ошибка: {}", err_txt))
                             } else {
-                                Some("Не удалось скопировать перетащенные файлы".to_string())
+                                Some(crate::lang::t("Не удалось скопировать перетащенные файлы","Could not copy dropped files").to_string())
                             };
                             AsyncFileOpOutcome {
                                 op_id,
@@ -4422,7 +4434,7 @@ unsafe fn wnd_proc_inner(
             }
             if hit_entry && wparam.0&4!=0 {state.system_menu(hwnd);return LRESULT(0);}
             // Right-clicking on empty folder whitespace in Left/Right pane MUST focus that pane
-            // so "Вставить" / "Создать папку" targets the clicked pane instead of the old one!
+            // so crate::lang::t("Вставить","Paste") / crate::lang::t("Создать папку","New folder") targets the clicked pane instead of the old one!
             if !hit_entry {
                 if let Some(p_idx) = state.dual_pane_at_point(lx, ly) {
                     state.focus_pane(p_idx, true);
@@ -4648,9 +4660,9 @@ unsafe fn wnd_proc_inner(
                         state.pane_mut().apply_filter(&q, sh);
                         state.refresh_inspector();
                         let lbl = match sc {
-                            SortColumn::Name => "Сортировка: По имени (А–Я)",
-                            SortColumn::Date => "Сортировка: Сначала новые",
-                            SortColumn::Size => "Сортировка: Сначала крупные",
+                            SortColumn::Name => crate::lang::t("Сортировка: По имени (А–Я)","Sort by name (A–Z)"),
+                            SortColumn::Date => crate::lang::t("Сортировка: Сначала новые","Newest first"),
+                            SortColumn::Size => crate::lang::t("Сортировка: Сначала крупные","Largest first"),
                         };
                         state.show_toast(hwnd, lbl);
                     }
@@ -4679,7 +4691,7 @@ unsafe fn wnd_proc_inner(
                         state.settings.save();
                         state.clamp_scroll();
                         state.refresh_inspector();
-                        if state.settings.folder(&target_p).is_some(){state.show_toast(hwnd,"Вид папки сохранён");}
+                        if state.settings.folder(&target_p).is_some(){state.show_toast(hwnd,crate::lang::t("Вид папки сохранён","Folder view saved"));}
                         else if let Some(ch) = AppSettings::drive_letter_of(&target_p) {
                             state.show_toast(
                                 hwnd,
@@ -4812,7 +4824,7 @@ unsafe fn wnd_proc_inner(
                         let sh = state.settings.show_hidden;
                         state.pane_mut().apply_filter(&q, sh);
                         state.refresh_inspector();
-                        state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
+                        state.show_toast(hwnd, if sh { crate::lang::t("Скрытые файлы: Показаны","Hidden files shown") } else { crate::lang::t("Скрытые файлы: Скрыты","Hidden files hidden") });
                     }
                     ClickAction::TaskbarOpacityDown => {
                         // Decreasing transparency ("−") makes the taskbar more opaque
@@ -4839,9 +4851,9 @@ unsafe fn wnd_proc_inner(
                         state.show_toast(
                             hwnd,
                             if state.settings.media_only_patefon {
-                                "Медиа-виджет привязан только к Патефону"
+                                crate::lang::t("Медиа-виджет привязан только к Патефону","Patefon only")
                             } else {
-                                "Медиа-виджет: все аудиоплееры"
+                                crate::lang::t("Медиа-виджет: все аудиоплееры","All audio players")
                             },
                         );
                     }
@@ -4897,7 +4909,7 @@ unsafe fn wnd_proc_inner(
                     }
                     ClickAction::RelaunchAsAdmin => {
                         if crate::sys_controls::is_process_elevated() {
-                            state.show_toast(hwnd, "Rust Shell уже работает от имени Администратора");
+                            state.show_toast(hwnd, crate::lang::t("Rust Shell уже работает от имени Администратора","Already running as administrator"));
                         } else {
                             let _ = (state,);
                             trigger_relaunch_admin_from_taskbar(hwnd);
@@ -4913,7 +4925,7 @@ unsafe fn wnd_proc_inner(
                     ClickAction::CancelFileOp => {
                         if let Some(ref op) = state.active_file_op {
                             op.progress.cancel.store(true, Ordering::Relaxed);
-                            op.progress.set_current("отмена…");
+                            op.progress.set_current(crate::lang::t("отмена…","cancelling…"));
                         }
                     }
                 }
@@ -5013,15 +5025,15 @@ unsafe fn wnd_proc_inner(
                     if slot == 1 {
                         state.settings.layout_hotkey_mods = 0;
                         state.settings.layout_hotkey_vk = 0;
-                        state.show_toast(hwnd, "Смена языка сброшена на стандарт (Win+Space)");
+                        state.show_toast(hwnd, crate::lang::t("Смена языка сброшена на стандарт (Win+Space)","Layout reset to Win+Space"));
                     } else if slot == 2 {
                         state.settings.punto_hotkey_mods = 0;
                         state.settings.punto_hotkey_vk = 0x13;
-                        state.show_toast(hwnd, "Клавиша Punto сброшена на Pause");
+                        state.show_toast(hwnd, crate::lang::t("Клавиша Punto сброшена на Pause","Punto reset to Pause"));
                     } else {
                         state.settings.shot_hotkey_mods = 0;
                         state.settings.shot_hotkey_vk = 0x2C;
-                        state.show_toast(hwnd, "Клавиша скриншота сброшена на PrintScreen");
+                        state.show_toast(hwnd, crate::lang::t("Клавиша скриншота сброшена на PrintScreen","Capture reset to PrintScreen"));
                     }
                 } else if slot == 1 {
                     state.settings.layout_hotkey_mods = mods;
@@ -5143,6 +5155,7 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl&&shift&&vk==0x55{state.maintenance(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x4F{state.integrations(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x49{state.disk_menu(hwnd);return LRESULT(0);}
             if ctrl&&shift&&vk==0x59{state.shelf_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
@@ -5162,7 +5175,7 @@ unsafe fn wnd_proc_inner(
             if ctrl && vk==0x51 {state.queue_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && shift && matches!(vk,0x42|0x44) {
                 let create=vk==0x44;
-                state.prompt=Some(PromptState{kind:PromptKind::Batch(create),title:if create{"Папки · разделяйте точкой с запятой"}else{"{name}-{n}  ·  старое=>новое  ·  re:шаблон=>замена"},input:String::new()});
+                state.prompt=Some(PromptState{kind:PromptKind::Batch(create),title:if create{crate::lang::t("Папки · разделяйте точкой с запятой","Folders · separate with semicolons")}else{"{name}-{n}  ·  старое=>новое  ·  re:шаблон=>замена"},input:String::new()});
                 let _=InvalidateRect(hwnd,None,false);return LRESULT(0);
             }
             if ctrl && shift && vk==0x47 {state.organize(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
@@ -5173,13 +5186,13 @@ unsafe fn wnd_proc_inner(
             if ctrl && !shift && vk==0x4C{
                 let path=&state.pane().saved_path;
                 let input=if is_this_pc_path(path){String::new()}else{format!("{}\\",path.display().to_string().trim_end_matches('\\'))};
-                state.prompt=Some(PromptState{kind:PromptKind::Path,title:"Путь · Tab дополнить · Del очистить",input});
+                state.prompt=Some(PromptState{kind:PromptKind::Path,title:crate::lang::t("Путь · Tab дополнить · Del очистить","Path · Tab complete · Del clear"),input});
                 let _=InvalidateRect(hwnd,None,false);
                 return LRESULT(0);
             }
             if ctrl && shift && vk==0x50 {
                 if lparam.0 & (1<<30)==0 && !address::terminal(&state.pane().saved_path){
-                    state.show_toast(hwnd,"Не удалось открыть PowerShell в этой папке");
+                    state.show_toast(hwnd,crate::lang::t("Не удалось открыть PowerShell в этой папке","Cannot open PowerShell here"));
                 }
                 return LRESULT(0);
             }
@@ -5194,10 +5207,10 @@ unsafe fn wnd_proc_inner(
                 if lparam.0 & (1<<30)==0 {
                     let msg=if vk==0x45{
                         state.settings.hide_known_extensions^=true;
-                        if state.settings.hide_known_extensions{"Скрыты расширения документов и медиа"}else{"Показаны все расширения"}
+                        if state.settings.hide_known_extensions{crate::lang::t("Скрыты расширения документов и медиа","Document and media extensions hidden")}else{crate::lang::t("Показаны все расширения","All extensions visible")}
                     }else{
                         state.settings.mark_recent^=true;
-                        if state.settings.mark_recent{"Подсвечены изменения за 24 часа"}else{"Подсветка изменений отключена"}
+                        if state.settings.mark_recent{crate::lang::t("Подсвечены изменения за 24 часа","Changes in last 24h highlighted")}else{crate::lang::t("Подсветка изменений отключена","Highlighting off")}
                     };
                     state.settings.save();
                     state.show_toast(hwnd,msg);
@@ -5208,14 +5221,14 @@ unsafe fn wnd_proc_inner(
             if ctrl && shift && matches!(vk,0x43|0x4C){
                 let items=state.selected_paths();
                 if !items.is_empty() && clipboard_set_text(hwnd,&crate::preview::links(&items,vk==0x4C)){
-                    state.show_toast(hwnd,if vk==0x4C{"Ссылки Markdown скопированы"}else{"Пути в кавычках скопированы"});
+                    state.show_toast(hwnd,if vk==0x4C{crate::lang::t("Ссылки Markdown скопированы","Markdown links copied")}else{crate::lang::t("Пути в кавычках скопированы","Quoted paths copied")});
                 }
                 return LRESULT(0);
             }
             if vk==32 && ctrl {
                 let items=state.selected_paths();
                 if !items.is_empty() && lparam.0 & (1<<30)==0 {
-                    state.launch_bg_file_op(hwnd,"Подсчёт размера",true,true,move |op_id,prog|AsyncFileOpOutcome{
+                    state.launch_bg_file_op(hwnd,crate::lang::t("Подсчёт размера","Calculating size"),true,true,move |op_id,prog|AsyncFileOpOutcome{
                         op_id,toast_msg:Some(crate::preview::sizes(&items,&prog)),clipboard_text:None,clear_clipboard_hdrop:None,
                         reload_active:false,reload_other_pane:None,refresh_drives:false,
                     });
@@ -5229,7 +5242,7 @@ unsafe fn wnd_proc_inner(
                         if let Some(i)=p.selected_vis.filter(|&i|i<p.visible_indices.len()){
                             let start=i.saturating_sub(250);
                             let paths=p.visible_indices.iter().skip(start).take(501).map(|&ei|p.listing.current_path.join(p.listing.name_of(&p.listing.entries[ei]))).collect();
-                            if crate::preview::launch(paths,i-start).is_err(){state.show_toast(hwnd,"Не удалось открыть просмотр")}
+                            if crate::preview::launch(paths,i-start).is_err(){state.show_toast(hwnd,crate::lang::t("Не удалось открыть просмотр","Preview unavailable"))}
                         }
                     }
                 }
@@ -5237,12 +5250,12 @@ unsafe fn wnd_proc_inner(
             }
             if ctrl && vk==0x4A {
                 let info=windows::core::HSTRING::from(crate::history::summary());
-                MessageBoxW(hwnd,&info,windows::core::w!("Файловые операции"),MB_OK|MB_ICONINFORMATION);
+                MessageBoxW(hwnd,&info,crate::lang::wide(w!("Файловые операции"),w!("File operations")),MB_OK|MB_ICONINFORMATION);
                 return LRESULT(0);
             }
             if ctrl && matches!(vk,0x5A|0x59){
                 let redo=vk==0x59;
-                state.launch_bg_file_op(hwnd,if redo{"Повтор"}else{"Отмена"},true,false,move |op_id,_|AsyncFileOpOutcome{
+                state.launch_bg_file_op(hwnd,if redo{crate::lang::t("Повтор","Redo")}else{crate::lang::t("Отмена","Cancel")},true,false,move |op_id,_|AsyncFileOpOutcome{
                     op_id,toast_msg:Some(crate::history::replay(redo)),clipboard_text:None,clear_clipboard_hdrop:None,
                     reload_active:true,reload_other_pane:None,refresh_drives:false,
                 });
@@ -5299,7 +5312,7 @@ unsafe fn wnd_proc_inner(
                 let sh = state.settings.show_hidden;
                 state.pane_mut().apply_filter(&q, sh);
                 state.refresh_inspector();
-                state.show_toast(hwnd, if sh { "Скрытые файлы: Показаны" } else { "Скрытые файлы: Скрыты" });
+                state.show_toast(hwnd, if sh { crate::lang::t("Скрытые файлы: Показаны","Hidden files shown") } else { crate::lang::t("Скрытые файлы: Скрыты","Hidden files hidden") });
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
@@ -5345,7 +5358,7 @@ unsafe fn wnd_proc_inner(
                         let dst_reload = dst_dir.clone();
                         state.launch_bg_file_op(
                             hwnd,
-                            "F5 Копирование",
+                            crate::lang::t("F5 Копирование","F5 Copy"),
                             false,
                             true,
                             move |op_id, prog| {
@@ -5365,7 +5378,7 @@ unsafe fn wnd_proc_inner(
                                 } else if let Some(err_txt) = rep.first_error {
                                     Some(format!("F5: {}", err_txt))
                                 } else {
-                                    Some("F5: не удалось скопировать объекты".to_string())
+                                    Some(crate::lang::t("F5: не удалось скопировать объекты","F5 Copy failed").to_string())
                                 };
                                 AsyncFileOpOutcome {
                                     op_id,
@@ -5398,7 +5411,7 @@ unsafe fn wnd_proc_inner(
                     let dst_reload = dst_dir.clone();
                     state.launch_bg_file_op(
                         hwnd,
-                        "F6 Перемещение",
+                        crate::lang::t("F6 Перемещение","F6 Move"),
                         false,
                         true,
                         move |op_id, prog| {
@@ -5418,7 +5431,7 @@ unsafe fn wnd_proc_inner(
                             } else if let Some(err_txt) = rep.first_error {
                                 Some(format!("F6: {}", err_txt))
                             } else {
-                                Some("F6: не удалось переместить объекты".to_string())
+                                Some(crate::lang::t("F6: не удалось переместить объекты","F6 Move failed").to_string())
                             };
                             AsyncFileOpOutcome {
                                 op_id,
@@ -5474,7 +5487,7 @@ unsafe fn wnd_proc_inner(
                 state.settings.font_scale = 1.10;
                 state.sync_settings(hwnd);
                 state.clamp_scroll();
-                state.show_toast(hwnd, "Шрифт сброшен (110%)");
+                state.show_toast(hwnd, crate::lang::t("Шрифт сброшен (110%)","Font reset (110%)"));
             } else if ctrl && vk == VK_T.0 {
                 let p = PathBuf::from(THIS_PC_SENTINEL);
                 let sh = state.settings.show_hidden;
@@ -5485,7 +5498,7 @@ unsafe fn wnd_proc_inner(
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
                 if state.tabs.len() > 1 {
-                    if state.tab().pinned{state.show_toast(hwnd,"Вкладка закреплена");return LRESULT(0)}
+                    if state.tab().pinned{state.show_toast(hwnd,crate::lang::t("Вкладка закреплена","Tab pinned"));return LRESULT(0)}
                     state.close_at(state.active_tab);
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;

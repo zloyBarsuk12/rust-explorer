@@ -1405,6 +1405,9 @@ pub fn query_or_enqueue_async_media(
     None
 }
 
+pub fn media_usage()->usize{
+ [SHELL_ICON_WORKER.get(),WIC_THUMB_WORKER.get()].into_iter().flatten().filter_map(|p|p.0.try_lock().ok().map(|g|g.ready.bytes())).sum()
+}
 /// Clears negative/cached media entries on manual F5 refresh so newly modified images re-decode cleanly.
 pub fn clear_async_media_cache() {
     for pool in [SHELL_ICON_WORKER.get(), WIC_THUMB_WORKER.get()]

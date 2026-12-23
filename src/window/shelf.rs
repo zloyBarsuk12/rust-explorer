@@ -180,13 +180,13 @@ impl AppState {
                 &windows::core::HSTRING::from(s.replace('&', "&&")),
             );
         };
-        add(1, "Добавить выделение на полку", false);
+        add(1, crate::lang::t("Добавить выделение на полку","Add selection to shelf"), false);
         add(
             2,
             &format!("Копировать файлы с полки ({})", self.shelf.files.len()),
             false,
         );
-        add(3, "Очистить полку ссылок", false);
+        add(3, crate::lang::t("Очистить полку ссылок","Clear shelf"), false);
         if let Ok(files) = CreatePopupMenu() {
             for (i, p) in self.shelf.files.iter().enumerate() {
                 let _ = AppendMenuW(
@@ -200,35 +200,35 @@ impl AppState {
                 menu,
                 MF_POPUP,
                 files.0 as usize,
-                w!("Убрать ссылку с полки"),
+                crate::lang::wide(w!("Убрать ссылку с полки"),w!("Remove from shelf")),
             );
         }
-        add(4, "Открыть рабочую папку", false);
-        add(5, "Предложить очистку старых файлов…", false);
+        add(4, crate::lang::t("Открыть рабочую папку","Open work folder"), false);
+        add(5, crate::lang::t("Предложить очистку старых файлов…","Review old files…"), false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(6, "История текста на этот сеанс", self.shelf.enabled);
+        add(6, crate::lang::t("История текста на этот сеанс","Text history for this session"), self.shelf.enabled);
         if self.shelf.enabled {
-            add(7, "Найти в истории…", false);
-            add(8, "Сбросить поиск", false);
-            add(9, "Очистить всю историю", false);
+            add(7, crate::lang::t("Найти в истории…","Search history…"), false);
+            add(8, crate::lang::t("Сбросить поиск","Reset search"), false);
+            add(9, crate::lang::t("Очистить всю историю","Clear history"), false);
             for pinned in [true, false] {
                 for (i, (text, pin)) in self.shelf.clips.iter().enumerate() {
                     if *pin != pinned || !text.to_lowercase().contains(&self.shelf.query) {
                         continue;
                     }
                     if let Ok(sub) = CreatePopupMenu() {
-                        let _ = AppendMenuW(sub, MF_STRING, 1000 + i, w!("Копировать"));
+                        let _ = AppendMenuW(sub, MF_STRING, 1000 + i, crate::lang::wide(w!("Копировать"),w!("Copy")));
                         let _ = AppendMenuW(
                             sub,
                             MF_STRING,
                             1100 + i,
                             if *pin {
-                                w!("Открепить")
+                                crate::lang::wide(w!("Открепить"),w!("Unpin"))
                             } else {
-                                w!("Закрепить")
+                                crate::lang::wide(w!("Закрепить"),w!("Pin"))
                             },
                         );
-                        let _ = AppendMenuW(sub, MF_STRING, 1200 + i, w!("Удалить из истории"));
+                        let _ = AppendMenuW(sub, MF_STRING, 1200 + i, crate::lang::wide(w!("Удалить из истории"),w!("Remove from history")));
                         let sample = text
                             .chars()
                             .take(60)
@@ -265,21 +265,21 @@ impl AppState {
         match id{
  1=>{for p in self.selected_paths(){if self.shelf.files.len()>=256{break}if !self.shelf.files.contains(&p){self.shelf.files.push(p);}}
  self.show_toast(hwnd,format!("На полке · {} из 256",self.shelf.files.len()));}
- 2=>{if !self.shelf.files.is_empty()&&clipboard_copy_files(hwnd,&self.shelf.files,false){self.show_toast(hwnd,"Вставьте файлы через Ctrl+V")}}
+ 2=>{if !self.shelf.files.is_empty()&&clipboard_copy_files(hwnd,&self.shelf.files,false){self.show_toast(hwnd,crate::lang::t("Вставьте файлы через Ctrl+V","Paste files with Ctrl+V"))}}
  3=>self.shelf.files.clear(),
  4|5=>{
- let Some(root)=std::env::var_os("LOCALAPPDATA")else{return};
+ let Some(root)=crate::lang::portable_base().map(PathBuf::into_os_string).or_else(||std::env::var_os("LOCALAPPDATA"))else{return};
  let root=PathBuf::from(root).join("rust-explorer").join("Work");
- if std::fs::create_dir_all(&root).is_err()||crate::history::stamp(&root).is_none(){return self.show_toast(hwnd,"Рабочая папка недоступна")}
+ if std::fs::create_dir_all(&root).is_err()||crate::history::stamp(&root).is_none(){return self.show_toast(hwnd,crate::lang::t("Рабочая папка недоступна","Work folder unavailable"))}
  if id==4{self.navigate_active(root,true)}else{self.clean_work(hwnd,root)}
  }
  6=>{
  if self.shelf.enabled{
  let _=RemoveClipboardFormatListener(hwnd);self.shelf.enabled=false;self.shelf.clear();
- }else if MessageBoxW(hwnd,w!("Сохранять до 32 скопированных текстов в памяти до выхода? Фильтр пропускает известные менеджеры паролей и некоторые секреты, но не распознаёт всё. При отключении список очищается."),w!("История буфера"),MB_YESNO|MB_DEFBUTTON2)==IDYES{
- self.shelf.enabled=AddClipboardFormatListener(hwnd).is_ok();if !self.shelf.enabled{self.show_toast(hwnd,"Не удалось включить историю")}}
+ }else if MessageBoxW(hwnd,w!("Сохранять до 32 скопированных текстов в памяти до выхода? Фильтр пропускает известные менеджеры паролей и некоторые секреты, но не распознаёт всё. При отключении список очищается."),crate::lang::wide(w!("История буфера"),w!("Clipboard history")),MB_YESNO|MB_DEFBUTTON2)==IDYES{
+ self.shelf.enabled=AddClipboardFormatListener(hwnd).is_ok();if !self.shelf.enabled{self.show_toast(hwnd,crate::lang::t("Не удалось включить историю","Could not enable history"))}}
  }
- 7=>self.prompt=Some(PromptState{kind:PromptKind::Clips,title:"Поиск по истории текста",input:String::new()}),
+ 7=>self.prompt=Some(PromptState{kind:PromptKind::Clips,title:crate::lang::t("Поиск по истории текста","Search clipboard history"),input:String::new()}),
  8=>self.shelf.query.clear(),9=>self.shelf.clear(),
  100..=355=>{self.shelf.files.remove(id as usize-100);}
  1000..=1031=>{if let Some((s,_))=self.shelf.clips.get(id as usize-1000){let _=clipboard_set_text(hwnd,s);}}
@@ -296,7 +296,7 @@ impl AppState {
         let raw = hwnd.0 as isize;
         self.launch_bg_file_op(
             hwnd,
-            "Очистка рабочей папки",
+            crate::lang::t("Очистка рабочей папки","Clean work folder"),
             true,
             true,
             move |op_id, prog| {
@@ -327,7 +327,7 @@ impl AppState {
                         MessageBoxW(
                             HWND(raw as *mut _),
                             &msg,
-                            w!("Рабочая папка"),
+                            crate::lang::wide(w!("Рабочая папка"),w!("Work folder")),
                             MB_YESNOCANCEL | MB_DEFBUTTON2,
                         )
                     };

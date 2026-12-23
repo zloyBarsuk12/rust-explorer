@@ -1,3 +1,8 @@
+macro_rules! status_label {
+ ($buf:expr,$ru:literal,$en:literal $(,$arg:expr)* $(,)?) => {
+ if crate::lang::english(){write!($buf,$en $(,$arg)*)}else{write!($buf,$ru $(,$arg)*)}
+ }
+}
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -1058,7 +1063,7 @@ impl Renderer {
         draw_gear_icon(&target, set_rect.left + 14.0, TITLEBAR_H * 0.5, &b_muted);
         self.draw_str(
             &target,
-            "Настройки",
+            crate::lang::t("Настройки","Settings"),
             &f_small,
             D2D_RECT_F { left: set_rect.left + 26.0, top: set_rect.top, right: set_rect.right - 4.0, bottom: set_rect.bottom },
             &b_muted,
@@ -1101,7 +1106,7 @@ impl Renderer {
         for (bx, bw, sym, enabled, act) in [
             (8.0, 28.0, "←", frame.can_back, ClickAction::NavBack),
             (40.0, 28.0, "→", frame.can_forward, ClickAction::NavForward),
-            (72.0, 64.0, "↑ Вверх", !on_this_pc, ClickAction::NavUp),
+            (72.0, 64.0, crate::lang::t("↑ Вверх","↑ Up"), !on_this_pc, ClickAction::NavUp),
             (
                 140.0,
                 72.0,
@@ -1183,7 +1188,7 @@ impl Renderer {
         self.draw_entry_shell_icon(
             &target,
             Some(&this_pc_p),
-            "Этот компьютер",
+            crate::lang::t("Этот компьютер","This PC"),
             false,
             addr_box_r.left + 9.0,
             addr_cy - 8.0,
@@ -1200,7 +1205,7 @@ impl Renderer {
         };
         self.draw_str(
             &target,
-            "Этот компьютер",
+            crate::lang::t("Этот компьютер","This PC"),
             if on_this_pc { &f_bold } else { &f_small },
             root_r,
             if on_this_pc { &b_text } else { &b_muted },
@@ -1291,11 +1296,11 @@ impl Renderer {
         draw_search_icon(&target, search_r.left + 14.0, addr_cy, if frame.search_focused { &b_accent } else { &b_muted });
         if frame.search_query.is_empty() {
             let ph = if on_this_pc {
-                "Поиск"
+                crate::lang::t("Поиск","Search")
             } else if frame.search_focused {
-                "Введите имя файла..."
+                crate::lang::t("Введите имя файла...","Enter a file name…")
             } else {
-                "Поиск в папке (Ctrl+F)"
+                crate::lang::t("Поиск в папке (Ctrl+F)","Search folder (Ctrl+F)")
             };
             self.draw_str(
                 &target,
@@ -1333,9 +1338,9 @@ impl Renderer {
         let term_r = D2D_RECT_F { left: det_r.left - 38.0, top: cmd_y0, right: det_r.left - 6.0, bottom: cmd_y1 };
         let view_r = D2D_RECT_F { left: term_r.left - 128.0, top: cmd_y0, right: term_r.left - 6.0, bottom: cmd_y1 };
         let sort_lbl = match frame.sort_col {
-            SortColumn::Name => "⇅ Имя",
-            SortColumn::Date => "⇅ Дата",
-            SortColumn::Size => "⇅ Размер",
+            SortColumn::Name => crate::lang::t("⇅ Имя","⇅ Name"),
+            SortColumn::Date => crate::lang::t("⇅ Дата","⇅ Date"),
+            SortColumn::Size => crate::lang::t("⇅ Размер","⇅ Size"),
         };
         let sort_r = D2D_RECT_F { left: view_r.left - 80.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
 
@@ -1352,7 +1357,7 @@ impl Renderer {
         draw_cmd_plus_circle(&target, new_r.left + 15.0, cmd_cy, n_brush);
         self.draw_str(
             &target,
-            "Создать",
+            crate::lang::t("Создать","New"),
             &f_small,
             D2D_RECT_F { left: new_r.left + 29.0, top: cmd_y0, right: new_r.right - 4.0, bottom: cmd_y1 },
             if on_this_pc { &b_muted } else { &b_text },
@@ -1366,12 +1371,12 @@ impl Renderer {
         lx += 8.0;
 
         let cmd_actions: [(u8, &str, bool, ContextAction); 6] = [
-            (0, "Вырезать", has_sel, ContextAction::Cut),
-            (1, "Копировать", has_sel, ContextAction::Copy),
-            (2, "Вставить", !on_this_pc, ContextAction::Paste),
-            (3, "Имя", has_sel, ContextAction::Rename),
-            (4, "В ZIP", has_sel, ContextAction::ZipArchive),
-            (5, "Удалить", has_sel, ContextAction::Trash),
+            (0, crate::lang::t("Вырезать","Cut"), has_sel, ContextAction::Cut),
+            (1, crate::lang::t("Копировать","Copy"), has_sel, ContextAction::Copy),
+            (2, crate::lang::t("Вставить","Paste"), !on_this_pc, ContextAction::Paste),
+            (3, crate::lang::t("Имя","Name"), has_sel, ContextAction::Rename),
+            (4, crate::lang::t("В ZIP","ZIP"), has_sel, ContextAction::ZipArchive),
+            (5, crate::lang::t("Удалить","Delete"), has_sel, ContextAction::Trash),
         ];
         let hidden_commands=crate::library::read().commands;
         for (glyph_id, lbl, enabled, c_act) in cmd_actions {
@@ -1502,7 +1507,7 @@ impl Renderer {
         if det_w >= 50.0 {
             self.draw_str(
                 &target,
-                "Сведения",
+                crate::lang::t("Сведения","Details"),
                 &f_small,
                 D2D_RECT_F { left: det_r.left + 26.0, top: cmd_y0, right: det_r.right - 4.0, bottom: cmd_y1 },
                 if frame.settings.show_inspector { &b_accent } else { &b_text },
@@ -1558,7 +1563,7 @@ impl Renderer {
             self.draw_entry_shell_icon(
                 &target,
                 Some(&this_pc_p),
-                "Этот компьютер",
+                crate::lang::t("Этот компьютер","This PC"),
                 false,
                 18.0,
                 sy + 6.0,
@@ -1568,7 +1573,7 @@ impl Renderer {
             );
             self.draw_str(
                 &target,
-                "Этот компьютер",
+                crate::lang::t("Этот компьютер","This PC"),
                 if on_this_pc { &f_bold } else { &f_small },
                 D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 30.0 },
                 &b_text,
@@ -1584,7 +1589,7 @@ impl Renderer {
             sy += 34.0;
 
             let pin=D2D_RECT_F{left:8.0,top:sy,right:SIDEBAR_W-8.0,bottom:sy+24.0};
-            self.draw_str(&target,"  ＋  Избранное",&f_small,pin,&b_muted);
+            self.draw_str(&target,crate::lang::t("  ＋  Избранное","  ＋  Favorites"),&f_small,pin,&b_muted);
             hits.push(HitRegion{left:pin.left,top:pin.top,right:pin.right,bottom:pin.bottom,is_titlebar_control:false,action:ClickAction::PinHere});
             sy+=26.0;
             // Pinned Favorites with real Windows 11 colorful folder icons
@@ -1705,10 +1710,10 @@ impl Renderer {
                         1.0,
                         frame.notify_hwnd,
                     );
-                    let is_optical = drv.volume_name == "Оптический привод"
+                    let is_optical = drv.volume_name == crate::lang::t("Оптический привод","Optical drive")
                         || drv.hw_info.contains("UDF")
                         || drv.hw_info.contains("CDFS");
-                    let nav_title = if drv.volume_name == "Оптический привод" {
+                    let nav_title = if drv.volume_name == crate::lang::t("Оптический привод","Optical drive") {
                         format!("DVD/ISO ({})", drv.label)
                     } else {
                         format!("{} ({})", drv.volume_name, drv.label)
@@ -1727,7 +1732,7 @@ impl Renderer {
                     );
                     let is_high = drv.used_ratio > 0.85 && !is_optical && !drv.is_sleeping;
                     let pct_txt = if drv.is_sleeping {
-                        "сон".to_string()
+                        crate::lang::t("сон","idle").to_string()
                     } else if is_optical {
                         "ISO".to_string()
                     } else {
@@ -1964,7 +1969,7 @@ impl Renderer {
                 &b_text,
             );
             dy += 22.0;
-            let kind_display = if rich_kind == "Файл данных" && !insp.kind_label.is_empty() {
+            let kind_display = if rich_kind == crate::lang::t("Файл данных","Data file") && !insp.kind_label.is_empty() {
                 insp.kind_label
             } else {
                 rich_kind
@@ -1983,7 +1988,7 @@ impl Renderer {
             }
             dy += 10.0;
 
-            for (k, v) in [("Размер", insp.size_str), ("Изменён", insp.date_str)] {
+            for (k, v) in [(crate::lang::t("Размер","Size"), insp.size_str), (crate::lang::t("Изменён","Modified"), insp.date_str)] {
                 self.draw_str(&target, k, &f_small, D2D_RECT_F { left: ix0 + 18.0, top: dy, right: ix0 + 96.0, bottom: dy + 22.0 }, &b_muted);
                 self.draw_str(&target, v, &f_small, D2D_RECT_F { left: ix0 + 98.0, top: dy, right: ix1 - 16.0, bottom: dy + 22.0 }, &b_text);
                 dy += 24.0;
@@ -2015,9 +2020,9 @@ impl Renderer {
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: act_l_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
                 target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: act_r_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
             }
-            self.draw_str(&target, "Открыть", &f_center, open_r, &b_on_accent);
-            self.draw_str(&target, ">_ Терминал", &f_csmall, act_l_r, &b_text);
-            self.draw_str(&target, "Копия пути", &f_csmall, act_r_r, &b_text);
+            self.draw_str(&target, crate::lang::t("Открыть","Open"), &f_center, open_r, &b_on_accent);
+            self.draw_str(&target, crate::lang::t(">_ Терминал",">_ Terminal"), &f_csmall, act_l_r, &b_text);
+            self.draw_str(&target, crate::lang::t("Копия пути","Copy path"), &f_csmall, act_r_r, &b_text);
 
             hits.push(HitRegion { left: open_r.left, top: open_r.top, right: open_r.right, bottom: open_r.bottom, is_titlebar_control: false, action: ClickAction::OpenSelected });
             hits.push(HitRegion { left: act_l_r.left, top: act_l_r.top, right: act_l_r.right, bottom: act_l_r.bottom, is_titlebar_control: false, action: ClickAction::ContextItem(ContextAction::OpenTerminal) });
@@ -2075,7 +2080,7 @@ impl Renderer {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_r, radiusX: 6.0, radiusY: 6.0 }, &b_pill);
                     target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_r, radiusX: 6.0, radiusY: 6.0 }, &b_border, 1.0, None);
                 }
-                self.draw_str(&target, "Отмена", &f_csmall, btn_r, &b_danger);
+                self.draw_str(&target, crate::lang::t("Отмена","Cancel"), &f_csmall, btn_r, &b_danger);
                 hits.push(HitRegion {
                     left: btn_r.left,
                     top: btn_r.top,
@@ -2157,31 +2162,23 @@ impl Renderer {
             if let Some(vi) = active_pane.selected_vis {
                 if let Some(drv) = frame.drives.get(vi) {
                     if drv.hw_info.is_empty() {
-                        let _ = write!(
-                            st,
-                            "Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть",
+                        let _ = status_label!(st,"Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть","Selected {} ({})  •  {}  •  Double-click or Enter to open",
                             drv.volume_name, drv.label, drv.free_line
                         );
                     } else {
-                        let _ = write!(
-                            st,
-                            "Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть",
+                        let _ = status_label!(st,"Выбрано: {} ({})  •  {}  •  Двойной клик / Enter — открыть","Selected {} ({})  •  {}  •  Double-click or Enter to open",
                             drv.volume_name, drv.label, drv.hw_info
                         );
                     }
                 } else if let Some(fav) = frame.favorites.get(vi.saturating_sub(frame.drives.len())) {
-                    let _ = write!(
-                        st,
-                        "Выбрано: {} (Быстрый доступ)  •  Двойной клик / Enter — открыть",
+                    let _ = status_label!(st,"Выбрано: {} (Быстрый доступ)  •  Двойной клик / Enter — открыть","Selected {} (Quick access)  •  Double-click or Enter to open",
                         fav.label
                     );
                 } else {
-                    let _ = write!(st, "Устройств и дисков: {}", frame.drives.len());
+                    let _ = status_label!(st,"Устройств и дисков: {}","Drives and devices  {}", frame.drives.len());
                 }
             } else {
-                let _ = write!(
-                    st,
-                    "Устройств и дисков: {}  |  Двойной клик — открыть диск",
+                let _ = status_label!(st,"Устройств и дисков: {}  |  Двойной клик — открыть диск","Drives and devices  {}  ∙  Double-click to open",
                     frame.drives.len()
                 );
             }
@@ -2189,7 +2186,7 @@ impl Renderer {
             let vis_count = active_pane.visible_indices.len();
             let sel_count = active_pane.selected_set.len();
             if sel_count > 1 {
-                let _ = write!(st, "Элементов: {}   |   Выбрано элементов: {}", vis_count, sel_count);
+                let _ = status_label!(st,"Элементов: {}   |   Выбрано элементов: {}","Items  {}   ∙   Selected  {}", vis_count, sel_count);
             } else if let Some(sel_e) = active_pane
                 .selected_vis
                 .and_then(|vi| active_pane.visible_indices.get(vi))
@@ -2197,14 +2194,14 @@ impl Renderer {
             {
                 let sname = active_pane.listing.name_of(sel_e);
                 if sel_e.is_dir {
-                    let _ = write!(st, "Элементов: {}   |   Выбрано: {}", vis_count, sname);
+                    let _ = status_label!(st,"Элементов: {}   |   Выбрано: {}","Items  {}   ∙   Selected  {}", vis_count, sname);
                 } else {
                     let mut sb = String::new();
                     format_size(sel_e.size, false, &mut sb);
-                    let _ = write!(st, "Элементов: {}   |   Выбрано: {} ({})", vis_count, sname, sb);
+                    let _ = status_label!(st,"Элементов: {}   |   Выбрано: {} ({})","Items  {}   ∙   Selected  {} ({})", vis_count, sname, sb);
                 }
             } else {
-                let _ = write!(st, "Элементов: {}", vis_count);
+                let _ = status_label!(st,"Элементов: {}","Items  {}", vis_count);
             }
         }
         self.draw_str(&target, &st, &f_small, D2D_RECT_F { left: 16.0, top: h - STATUS_H, right: w * 0.62, bottom: h }, &b_muted);
@@ -2302,7 +2299,7 @@ impl Renderer {
         let mut cy = bounds.top + 16.0 - pane.scroll_y;
 
         // Section 1: Устройства и диски (N)
-        let drv_hdr = format!("▾   Устройства и диски ({})", drives.len());
+        let drv_hdr = local_format!("▾   Устройства и диски ({})","▾   Devices and drives ({})", drives.len());
         self.draw_str(
             target,
             &drv_hdr,
@@ -2376,7 +2373,7 @@ impl Renderer {
             // Small per-drive view badge in top-right corner (`Таблица` / `Плитка` / `Эскизы` + `Сон`)
             let d_vm = settings.view_for_path(&drv.path);
             let vm_lbl = if drv.is_sleeping {
-                format!("Сон · {}", d_vm.label_ru())
+                local_format!("Сон · {}","Sleep · {}", d_vm.label_ru())
             } else {
                 d_vm.label_ru().to_string()
             };
@@ -2448,7 +2445,7 @@ impl Renderer {
 
         // Section 2: Быстрый доступ (Pinned Folders — single-click selects, double-click opens!)
         if !favorites.is_empty() && cy + 30.0 < bounds.bottom {
-            let fav_hdr = format!("▾   Быстрый доступ ({})", favorites.len());
+            let fav_hdr = local_format!("▾   Быстрый доступ ({})","▾   Quick access ({})", favorites.len());
             self.draw_str(
                 target,
                 &fav_hdr,
@@ -2517,7 +2514,7 @@ impl Renderer {
                 );
                 self.draw_str(
                     target,
-                    "Закреплённая папка",
+                    crate::lang::t("Закреплённая папка","Pinned folder"),
                     &f_small,
                     D2D_RECT_F { left: fx + 54.0, top: fy + 29.0, right: fr.right - 10.0, bottom: fy + 49.0 },
                     &b_muted,
@@ -2855,7 +2852,7 @@ impl Renderer {
             if pane_is_tpc {
                 self.draw_str(
                     target,
-                    "💻 Этот компьютер",
+                    crate::lang::t("💻 Этот компьютер","💻 This PC"),
                     if pane.active_pane { &f_bold } else { &f_small },
                     D2D_RECT_F {
                         left: bx,
@@ -3039,9 +3036,9 @@ impl Renderer {
                         notify_hwnd,
                     );
                     let title = if is_hdd_target {
-                        format!("Пробуждение жёсткого диска «{}»…", p_disp)
+                        local_format!("Пробуждение жёсткого диска «{}»…","Waking drive {}…", p_disp)
                     } else {
-                        format!("Чтение каталога «{}»…", p_disp)
+                        local_format!("Чтение каталога «{}»…","Reading folder {}…", p_disp)
                     };
                     let desc = if is_hdd_target {
                         "Жёсткий диск (HDD) выходит из спящего режима — раскрутка шпинделя займёт несколько секунд. Окно и панель задач не зависают — можно вернуться назад."
@@ -3068,7 +3065,7 @@ impl Renderer {
                         target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_pill);
                         target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: back_r, radiusX: 6.5, radiusY: 6.5 }, &b_border, 1.0, None);
                     }
-                    self.draw_str(target, "← Вернуться назад", &f_center, back_r, &b_text);
+                    self.draw_str(target, crate::lang::t("← Вернуться назад","← Go back"), &f_center, back_r, &b_text);
                     let cancel_act = if pane.can_back {
                         ClickAction::PaneNavBack(pane_id)
                     } else {
@@ -3102,9 +3099,9 @@ impl Renderer {
             let sort_col=options.sort;
             let sort_asc=options.asc;
             let arrow = if sort_asc { "  ˄" } else { "  ˅" };
-            let name_hdr = if sort_col == SortColumn::Name { format!("Имя{}", arrow) } else { "Имя".to_string() };
-            let date_hdr = if sort_col == SortColumn::Date { format!("Дата изменения{}", arrow) } else { "Дата изменения".to_string() };
-            let size_hdr = if sort_col == SortColumn::Size { format!("Размер{}", arrow) } else { "Размер".to_string() };
+            let name_hdr = if sort_col == SortColumn::Name { local_format!("Имя{}","Name{}", arrow) } else { crate::lang::t("Имя","Name").to_string() };
+            let date_hdr = if sort_col == SortColumn::Date { local_format!("Дата изменения{}","Modified{}", arrow) } else { crate::lang::t("Дата изменения","Date modified").to_string() };
+            let size_hdr = if sort_col == SortColumn::Size { local_format!("Размер{}","Size{}", arrow) } else { crate::lang::t("Размер","Size").to_string() };
 
             // Authentic Windows 11 Details column layout: Имя | Дата изменения | Тип | Размер
             let size_l = bounds.right - if !options.size{12.0}else if options.bytes{135.0}else{106.0};
@@ -3121,7 +3118,7 @@ impl Renderer {
                 hits.push(HitRegion { left: date_r.left, top: list_top, right: date_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Date) });
             }
             if show_type {
-                self.draw_str(target, if options.groups{"Группа"}else if options.extension{"Расширение"}else{"Тип"}, &f_small, D2D_RECT_F { left: type_l, top: list_top, right: size_l - 8.0, bottom: col_bot }, &b_muted);
+                self.draw_str(target, if options.groups{crate::lang::t("Группа","Group")}else if options.extension{crate::lang::t("Расширение","Extension")}else{crate::lang::t("Тип","Type")}, &f_small, D2D_RECT_F { left: type_l, top: list_top, right: size_l - 8.0, bottom: col_bot }, &b_muted);
             }
             if options.size {
             let size_r = D2D_RECT_F { left: size_l, top: list_top, right: bounds.right - 18.0, bottom: col_bot };
@@ -3286,7 +3283,7 @@ impl Renderer {
                 }
 
                 if show_type {
-                    let label=if options.groups{crate::views::GROUPS[group as usize]}else if options.extension&&!entry.is_dir{crate::views::extension(ename)}else{kind_s};
+                    let label=if options.groups{crate::views::groups()[group as usize]}else if options.extension&&!entry.is_dir{crate::views::extension(ename)}else{kind_s};
                     self.draw_str(target, label, &f_small, D2D_RECT_F { left: type_l, top: y, right: size_l - 8.0, bottom: y + row_h }, &b_muted);
                 }
 
@@ -3330,7 +3327,7 @@ impl Renderer {
             }
         } else if mode == ViewMode::Tiles {
             // ================================================================
-            // AUTHENTIC WINDOWS EXPLORER "ПЛИТКА" (HORIZONTAL MULTI-COLUMN TILES)
+            // AUTHENTIC WINDOWS EXPLORER crate::lang::t("ПЛИТКА","TILES") (HORIZONTAL MULTI-COLUMN TILES)
             // ================================================================
             list_top = self.draw_sticky_parent_up_row(
                 target,
@@ -3823,9 +3820,9 @@ impl Renderer {
         }
 
         let up_lbl = if at_drive_root {
-            "⤴  [..]  К списку дисков (Этот компьютер)"
+            crate::lang::t("⤴  [..]  К списку дисков (Этот компьютер)","⤴  [..]  Drives (This PC)")
         } else {
-            "⤴  [..]  На уровень выше"
+            crate::lang::t("⤴  [..]  На уровень выше","⤴  [..]  Parent folder")
         };
         self.draw_str(
             target,
@@ -3965,8 +3962,8 @@ impl Renderer {
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ok_r, radiusX: 6.5, radiusY: 6.5 }, b_soft);
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cancel_r, radiusX: 6.5, radiusY: 6.5 }, b_pill);
         }
-        self.draw_str(target, "Готово", f_center, ok_r, b_text);
-        self.draw_str(target, "Отмена", f_center, cancel_r, b_text);
+        self.draw_str(target, crate::lang::t("Готово","Ready"), f_center, ok_r, b_text);
+        self.draw_str(target, crate::lang::t("Отмена","Cancel"), f_center, cancel_r, b_text);
 
         hits.push(HitRegion { left: ok_r.left, top: ok_r.top, right: ok_r.right, bottom: ok_r.bottom, is_titlebar_control: false, action: ClickAction::PromptConfirm });
         hits.push(HitRegion { left: cancel_r.left, top: cancel_r.top, right: cancel_r.right, bottom: cancel_r.bottom, is_titlebar_control: false, action: ClickAction::PromptCancel });
@@ -4005,7 +4002,7 @@ impl Renderer {
             target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 16.0, radiusY: 16.0 }, b_border, 1.0, None);
         }
 
-        self.draw_str(target, "Настройки Rust Shell & Explorer", f_bold, D2D_RECT_F { left: mx + 20.0, top: my + 12.0, right: mx + mw - 56.0, bottom: my + 38.0 }, b_text);
+        self.draw_str(target, crate::lang::t("Настройки Rust Shell & Explorer","Rust Shell & Explorer Settings"), f_bold, D2D_RECT_F { left: mx + 20.0, top: my + 12.0, right: mx + mw - 56.0, bottom: my + 38.0 }, b_text);
 
         let close_r = D2D_RECT_F { left: mx + mw - 44.0, top: my + 12.0, right: mx + mw - 16.0, bottom: my + 38.0 };
         unsafe {
@@ -4015,7 +4012,7 @@ impl Renderer {
         hits.push(HitRegion { left: close_r.left, top: close_r.top, right: close_r.right, bottom: close_r.bottom, is_titlebar_control: false, action: ClickAction::ToggleSettings });
 
         let mut cy = my + 46.0;
-        self.draw_str(target, "Цветовая тема оформления:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Цветовая тема оформления:","Color theme"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
 
         let mut px = mx + 20.0;
@@ -4032,8 +4029,8 @@ impl Renderer {
         }
         cy += 36.0;
 
-        self.draw_str(target, "Материал стекла DWM:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 335.0, bottom: cy + 18.0 }, b_muted);
-        self.draw_str(target, "Размер шрифта (Ctrl +/-):", f_small, D2D_RECT_F { left: mx + 350.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Материал стекла DWM:","DWM material"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 335.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Размер шрифта (Ctrl +/-):","Font size (Ctrl +/-)"), f_small, D2D_RECT_F { left: mx + 350.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
         let mut bx = mx + 20.0;
         for bd in [BackdropMode::Acrylic, BackdropMode::Mica, BackdropMode::MicaAlt] {
@@ -4065,12 +4062,12 @@ impl Renderer {
         hits.push(HitRegion { left: fp_r.left, top: fp_r.top, right: fp_r.right, bottom: fp_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleUp });
         cy += 36.0;
 
-        self.draw_str(target, "Иконки:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 76.0, bottom: cy + 28.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Иконки:","Icons"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + 76.0, bottom: cy + 28.0 }, b_muted);
         let im_r = D2D_RECT_F { left: mx + 78.0, top: cy, right: mx + 108.0, bottom: cy + 28.0 };
         let iv_r = D2D_RECT_F { left: mx + 110.0, top: cy, right: mx + 156.0, bottom: cy + 28.0 };
         let ip_r = D2D_RECT_F { left: mx + 158.0, top: cy, right: mx + 188.0, bottom: cy + 28.0 };
 
-        self.draw_str(target, "Прозрачн.:", f_small, D2D_RECT_F { left: mx + 198.0, top: cy, right: mx + 278.0, bottom: cy + 28.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Прозрачн.:","Opacity"), f_small, D2D_RECT_F { left: mx + 198.0, top: cy, right: mx + 278.0, bottom: cy + 28.0 }, b_muted);
         let om_r = D2D_RECT_F { left: mx + 280.0, top: cy, right: mx + 310.0, bottom: cy + 28.0 };
         let ov_r = D2D_RECT_F { left: mx + 312.0, top: cy, right: mx + 362.0, bottom: cy + 28.0 };
         let op_r = D2D_RECT_F { left: mx + 364.0, top: cy, right: mx + 394.0, bottom: cy + 28.0 };
@@ -4095,7 +4092,7 @@ impl Renderer {
         self.draw_str(target, &opct, f_center, ov_r, b_text);
         self.draw_str(target, "+", f_center, op_r, b_text);
 
-        self.draw_str(target, if settings.show_hidden { "Скрытые: Вкл" } else { "Скрытые: Выкл" }, f_center, hid_r, b_text);
+        self.draw_str(target, if settings.show_hidden { crate::lang::t("Скрытые: Вкл","Hidden files on") } else { crate::lang::t("Скрытые: Выкл","Hidden files off") }, f_center, hid_r, b_text);
         hits.push(HitRegion { left: im_r.left, top: im_r.top, right: im_r.right, bottom: im_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleDown });
         hits.push(HitRegion { left: ip_r.left, top: ip_r.top, right: ip_r.right, bottom: ip_r.bottom, is_titlebar_control: false, action: ClickAction::IconScaleUp });
         hits.push(HitRegion { left: om_r.left, top: om_r.top, right: om_r.right, bottom: om_r.bottom, is_titlebar_control: false, action: ClickAction::TaskbarOpacityDown });
@@ -4113,56 +4110,56 @@ impl Renderer {
             hits.push(HitRegion { left: r.left, top: r.top, right: r.right, bottom: r.bottom, is_titlebar_control: false, action });
         };
 
-        self.draw_str(target, "Виджеты на панели задач:", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Виджеты на панели задач:","Taskbar widgets"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
-        draw_btn(self, mx + 20.0, cy, 124.0, if settings.widget_cpu_ram { "✓ CPU / ОЗУ" } else { "CPU / ОЗУ" }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
-        draw_btn(self, mx + 152.0, cy, 124.0, if settings.widget_media { "✓ Медиа « ▶ »" } else { "Медиа « ▶ »" }, settings.widget_media, false, ClickAction::ToggleWidgetMedia);
-        draw_btn(self, mx + 284.0, cy, 140.0, if settings.media_only_patefon { "✓ Только Патефонъ" } else { "Плеер: Все" }, settings.media_only_patefon, false, ClickAction::ToggleMediaOnlyPatefon);
-        draw_btn(self, mx + 432.0, cy, 108.0, if settings.widget_weather { "✓ Погода °C" } else { "Погода °C" }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
+        draw_btn(self, mx + 20.0, cy, 124.0, if settings.widget_cpu_ram { crate::lang::t("✓ CPU / ОЗУ","✓ CPU / RAM") } else { crate::lang::t("CPU / ОЗУ","CPU / RAM") }, settings.widget_cpu_ram, false, ClickAction::ToggleWidgetCpuRam);
+        draw_btn(self, mx + 152.0, cy, 124.0, if settings.widget_media { crate::lang::t("✓ Медиа « ▶ »","✓ Media « ▶ »") } else { crate::lang::t("Медиа « ▶ »","Media « ▶ »") }, settings.widget_media, false, ClickAction::ToggleWidgetMedia);
+        draw_btn(self, mx + 284.0, cy, 140.0, if settings.media_only_patefon { crate::lang::t("✓ Только Патефонъ","✓ Patefon only") } else { crate::lang::t("Плеер: Все","All players") }, settings.media_only_patefon, false, ClickAction::ToggleMediaOnlyPatefon);
+        draw_btn(self, mx + 432.0, cy, 108.0, if settings.widget_weather { crate::lang::t("✓ Погода °C","✓ Weather °C") } else { crate::lang::t("Погода °C","Weather °C") }, settings.widget_weather, false, ClickAction::ToggleWidgetWeather);
         cy += 38.0;
 
-        self.draw_str(target, "Горячие клавиши (кликните чтобы задать свою клавишу, Esc = сброс):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Горячие клавиши (кликните чтобы задать свою клавишу, Esc = сброс):","Click a shortcut to record a new one, Esc to reset"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
         let l_lbl = if recording_hotkey == Some(1) {
-            "Нажмите...".to_string()
+            crate::lang::t("Нажмите...","Press…").to_string()
         } else {
-            format!("Язык: {}", format_hotkey_label(settings.layout_hotkey_mods, settings.layout_hotkey_vk, "Win+Spc"))
+            local_format!("Язык: {}","Language  {}", format_hotkey_label(settings.layout_hotkey_mods, settings.layout_hotkey_vk, "Win+Spc"))
         };
         let p_lbl = if recording_hotkey == Some(2) {
-            "Нажмите...".to_string()
+            crate::lang::t("Нажмите...","Press…").to_string()
         } else {
             format!("Punto: {}", format_hotkey_label(settings.punto_hotkey_mods, settings.punto_hotkey_vk, "Pause"))
         };
         let s_lbl = if recording_hotkey == Some(3) {
-            "Нажмите...".to_string()
+            crate::lang::t("Нажмите...","Press…").to_string()
         } else {
-            format!("Шот: {}", format_hotkey_label(settings.shot_hotkey_mods, settings.shot_hotkey_vk, "PrtSc"))
+            local_format!("Шот: {}","Capture  {}", format_hotkey_label(settings.shot_hotkey_mods, settings.shot_hotkey_vk, "PrtSc"))
         };
         draw_btn(self, mx + 20.0, cy, 132.0, &l_lbl, recording_hotkey == Some(1), false, ClickAction::RecordLayoutHotkey);
         draw_btn(self, mx + 158.0, cy, 122.0, &p_lbl, recording_hotkey == Some(2), false, ClickAction::RecordPuntoHotkey);
         draw_btn(self, mx + 286.0, cy, 132.0, &s_lbl, recording_hotkey == Some(3), false, ClickAction::RecordShotHotkey);
-        draw_btn(self, mx + 424.0, cy, 116.0, if settings.punto_auto { "Авто: Вкл" } else { "Авто: Выкл" }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
+        draw_btn(self, mx + 424.0, cy, 116.0, if settings.punto_auto { crate::lang::t("Авто: Вкл","Auto on") } else { crate::lang::t("Авто: Выкл","Auto off") }, settings.punto_auto, false, ClickAction::TogglePuntoAuto);
         cy += 38.0;
 
-        self.draw_str(target, "Формат панели задач (Rust Taskbar):", f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
+        self.draw_str(target, crate::lang::t("Формат панели задач (Rust Taskbar):","Taskbar layout"), f_small, D2D_RECT_F { left: mx + 20.0, top: cy, right: mx + mw - 20.0, bottom: cy + 18.0 }, b_muted);
         cy += 22.0;
 
-        draw_btn(self, mx + 20.0, cy, 255.0, "Во всю ширину (по умолчанию)", settings.taskbar_style == TaskbarStyle::FullWidth, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FullWidth));
-        draw_btn(self, mx + 285.0, cy, 255.0, "Плавающий док по центру", settings.taskbar_style == TaskbarStyle::FloatingDock, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FloatingDock));
+        draw_btn(self, mx + 20.0, cy, 255.0, crate::lang::t("Во всю ширину (по умолчанию)","Full width (default)"), settings.taskbar_style == TaskbarStyle::FullWidth, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FullWidth));
+        draw_btn(self, mx + 285.0, cy, 255.0, crate::lang::t("Плавающий док по центру","Centered floating dock"), settings.taskbar_style == TaskbarStyle::FloatingDock, false, ClickAction::SetTaskbarStyle(TaskbarStyle::FloatingDock));
         cy += 36.0;
 
-        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_compact { "Иконки: Компактные (Win 11)" } else { "Иконки: С подписями" }, settings.taskbar_compact, false, ClickAction::ToggleTaskbarCompact);
-        draw_btn(self, mx + 285.0, cy, 255.0, if settings.hide_windows_taskbar { "Штатная панель Win: Скрыта" } else { "Штатная панель Win: Видна" }, settings.hide_windows_taskbar, false, ClickAction::ToggleHideWinTaskbar);
+        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_compact { crate::lang::t("Иконки: Компактные (Win 11)","Compact icons (Win 11)") } else { crate::lang::t("Иконки: С подписями","Labeled icons") }, settings.taskbar_compact, false, ClickAction::ToggleTaskbarCompact);
+        draw_btn(self, mx + 285.0, cy, 255.0, if settings.hide_windows_taskbar { crate::lang::t("Штатная панель Win: Скрыта","Win taskbar hidden") } else { crate::lang::t("Штатная панель Win: Видна","Win taskbar visible") }, settings.hide_windows_taskbar, false, ClickAction::ToggleHideWinTaskbar);
         cy += 36.0;
 
-        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_enabled { "Rust Taskbar: Включена" } else { "Rust Taskbar: Выключена" }, settings.taskbar_enabled, false, ClickAction::ToggleTaskbarEnabled);
-        draw_btn(self, mx + 285.0, cy, 255.0, "Откатить Shell (explorer.exe)", false, true, ClickAction::RollbackShell);
+        draw_btn(self, mx + 20.0, cy, 255.0, if settings.taskbar_enabled { crate::lang::t("Rust Taskbar: Включена","Rust Taskbar enabled") } else { crate::lang::t("Rust Taskbar: Выключена","Rust Taskbar disabled") }, settings.taskbar_enabled, false, ClickAction::ToggleTaskbarEnabled);
+        draw_btn(self, mx + 285.0, cy, 255.0, crate::lang::t("Откатить Shell (explorer.exe)","Restore Windows shell"), false, true, ClickAction::RollbackShell);
         cy += 38.0;
 
         let admin_lbl = if crate::sys_controls::is_process_elevated() {
-            "✓ Режим Администратора"
+            crate::lang::t("✓ Режим Администратора","✓ Administrator")
         } else {
-            "Права Админа (UAC)"
+            crate::lang::t("Права Админа (UAC)","Admin (UAC)")
         };
         draw_btn(self, mx + 20.0, cy, 178.0, admin_lbl, crate::sys_controls::is_process_elevated(), false, ClickAction::RelaunchAsAdmin);
         draw_btn(self, mx + 206.0, cy, 334.0, update_btn_label, update_available, false, ClickAction::CheckOrApplyUpdate);

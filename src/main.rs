@@ -1,5 +1,11 @@
 #![windows_subsystem = "windows"]
 
+macro_rules! local_format {
+    ($ru:literal,$en:literal $(,$arg:expr)* $(,)?) => {
+        if crate::lang::english(){format!($en $(,$arg)*)}else{format!($ru $(,$arg)*)}
+    }
+}
+mod lang;
 mod desktop_icons;
 mod dropfiles;
 mod selection;
@@ -61,7 +67,7 @@ fn now_unix_secs() -> u64 {
 }
 
 fn fault_log_path() -> PathBuf {
-    if let Some(ad) = std::env::var_os("APPDATA") {
+    if let Some(ad) = lang::base() {
         let dir = PathBuf::from(ad).join("rust-explorer");
         let _ = std::fs::create_dir_all(&dir);
         return dir.join("panic.log");
@@ -220,6 +226,7 @@ unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>) {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn perform_uninstall() {
+    if lang::portable_base().is_some(){return}
     taskbar::rollback_shell();
 
     // Remove Windows Installed Apps entry
@@ -258,6 +265,7 @@ fn perform_uninstall() {
 }
 
 fn main(){
+    lang::init();
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--launcher")){
         unsafe{let _=launcher::run();}return
     }
@@ -289,7 +297,7 @@ fn main(){
                 return;
             }
             "--enable-shell" => {
-                taskbar::enable_shell_replacement();
+                if lang::portable_base().is_none(){taskbar::enable_shell_replacement();}
                 shell_mode = true;
             }
             "--shell-mode" => {
@@ -316,12 +324,12 @@ fn main(){
         }
     }
 
-    let migrated_legacy = taskbar::migrate_legacy_winlogon_shell();
+    let migrated_legacy = lang::portable_base().is_none() && taskbar::migrate_legacy_winlogon_shell();
     if migrated_legacy {
         shell_mode = true;
     }
     let explicit_silent = start_hidden || shell_mode;
-    if !shell_mode && taskbar::is_rust_shell_registered() {
+    if !shell_mode && lang::portable_base().is_none() && taskbar::is_rust_shell_registered() {
         shell_mode = true;
     }
 

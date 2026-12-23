@@ -11,21 +11,22 @@ impl AppState {
                 &windows::core::HSTRING::from(text.replace('&', "&&")),
             );
         };
-        add(1, "Система · звук, сеть и мониторы", false);
-        add(2, "Уведомления Rust Explorer", false);
-        add(3, "Тихий режим проводника", self.settings.quiet);
-        add(4, "Панели на других мониторах", self.settings.extra_panels);
+        add(1, crate::lang::t("Система · звук, сеть и мониторы","System · audio, network and displays"), false);
+        add(2, crate::lang::t("Уведомления Rust Explorer","Rust Explorer notifications"), false);
+        add(3, crate::lang::t("Тихий режим проводника","Explorer quiet mode"), self.settings.quiet);
+        add(4, crate::lang::t("Панели на других мониторах","Taskbars on other monitors"), self.settings.extra_panels);
         for (id, delay, label) in [
-            (5, 0, "Показывать панель постоянно"),
-            (6, 600, "Скрывать через 0,6 с"),
-            (7, 1500, "Скрывать через 1,5 с"),
-            (8, 3000, "Скрывать через 3 с"),
+            (5, 0, crate::lang::t("Показывать панель постоянно","Always show taskbar")),
+            (6, 600, crate::lang::t("Скрывать через 0,6 с","Hide after 0.6 s")),
+            (7, 1500, crate::lang::t("Скрывать через 1,5 с","Hide after 1.5 s")),
+            (8, 3000, crate::lang::t("Скрывать через 3 с","Hide after 3 s")),
         ] {
             add(id, label, self.settings.hide_delay == delay)
         }
-        add(9, "Исключения для автоскрытия…", false);
+        add(10,crate::lang::t("Обслуживание · Ctrl+Shift+U","Maintenance · Ctrl+Shift+U"),false);
+        add(9, crate::lang::t("Исключения для автоскрытия…","Auto-hide exceptions…"), false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_GRAYED, 0, w!("Стопки · избранные папки"));
+        let _ = AppendMenuW(menu, MF_GRAYED, 0, crate::lang::wide(w!("Стопки · избранные папки"),w!("Stacks · favorite folders")));
         for (i, f) in self.favorites.iter().take(24).enumerate() {
             add(i + 20, &f.label, false)
         }
@@ -49,6 +50,7 @@ impl AppState {
         .0;
         let _ = DestroyMenu(menu);
         match id {
+            10=>{self.maintenance(hwnd);return}
             1 => {
                 let _ = std::env::current_exe().and_then(|exe| {
                     std::process::Command::new(exe)
@@ -72,7 +74,7 @@ impl AppState {
                 let _ = SetForegroundWindow(hwnd);
                 self.prompt = Some(PromptState {
                     kind: PromptKind::Except,
-                    title: "Исключения · app.exe; game.exe",
+                    title: crate::lang::t("Исключения · app.exe; game.exe","Exceptions · app.exe; game.exe"),
                     input: self.settings.hide_except.clone(),
                 });
                 let _ = InvalidateRect(hwnd, None, false);
@@ -92,7 +94,7 @@ impl AppState {
                             .collect::<Vec<_>>();
                         files.sort();
                         let Ok(stack) = CreatePopupMenu() else { return };
-                        let _ = AppendMenuW(stack, MF_STRING, 1, w!("Открыть папку"));
+                        let _ = AppendMenuW(stack, MF_STRING, 1, crate::lang::wide(w!("Открыть папку"),w!("Open folder")));
                         for (i, p) in files.iter().enumerate() {
                             let _ = AppendMenuW(
                                 stack,

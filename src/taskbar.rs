@@ -1408,6 +1408,14 @@ pub fn rollback_shell() {
     }
 }
 
+pub fn disable_startup()->bool{
+ unsafe{
+ let mut key=windows::Win32::System::Registry::HKEY::default();
+ if RegOpenKeyExW(HKEY_CURRENT_USER,w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),0,KEY_SET_VALUE,&mut key).is_err(){return false}
+ let ok=RegDeleteValueW(key,w!("RustExplorerShell")).is_ok();
+ let _=RegCloseKey(key);ok
+ }
+}
 pub fn enable_shell_replacement() {
     let _ = delete_legacy_winlogon_shell_if_ours();
     if let Ok(exe) = std::env::current_exe() {
@@ -3179,7 +3187,7 @@ impl TaskbarState {
             }
         }
         if !self.settings.taskbar_compact {
-            self.draw_str(&target, "Пуск", &small_fmt, D2D_RECT_F { left: x + 32.0, top: 5.0, right: x + start_w - 6.0, bottom: h - 5.0 }, &b_text);
+            self.draw_str(&target, crate::lang::t("Пуск","Start"), &small_fmt, D2D_RECT_F { left: x + 32.0, top: 5.0, right: x + start_w - 6.0, bottom: h - 5.0 }, &b_text);
         }
         self.hits.push(TaskHit { left: start_r.left, right: start_r.right, action: TaskAction::ToggleStart });
         x += start_w + 10.0;
@@ -4266,18 +4274,18 @@ impl ControlCenterState {
             target.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, &b_card);
         }
 
-        self.draw_str(&target, "Быстрые настройки", &bold_fmt, D2D_RECT_F { left: 16.0, top: 12.0, right: w - 16.0, bottom: 36.0 }, &b_text);
+        self.draw_str(&target, crate::lang::t("Быстрые настройки","Quick settings"), &bold_fmt, D2D_RECT_F { left: 16.0, top: 12.0, right: w - 16.0, bottom: 36.0 }, &b_text);
 
         // Quick Action Tiles (2x4 Grid)
         let tiles: [(&str, CcAction, bool); 8] = [
-            ("Wi-Fi сети", CcAction::OpenUri("ms-availablenetworks:"), true),
+            (crate::lang::t("Wi-Fi сети","Wi-Fi networks"), CcAction::OpenUri("ms-availablenetworks:"), true),
             ("Bluetooth", CcAction::OpenUri("ms-settings:bluetooth"), true),
-            ("Скриншот (Shot)", CcAction::LaunchShot, true),
-            ("Запись GIF/MP4", CcAction::LaunchRecord, false),
-            ("Микшер звука", CcAction::OpenUri("ms-settings:sound"), false),
-            ("Статус сети", CcAction::OpenUri("ms-settings:network-status"), false),
-            ("Диспетчер задач", CcAction::OpenUri("taskmgr.exe"), false),
-            ("Сменить тему", CcAction::CycleTheme, true),
+            (crate::lang::t("Скриншот (Shot)","Screenshot"), CcAction::LaunchShot, true),
+            (crate::lang::t("Запись GIF/MP4","Record GIF/MP4"), CcAction::LaunchRecord, false),
+            (crate::lang::t("Микшер звука","Volume mixer"), CcAction::OpenUri("ms-settings:sound"), false),
+            (crate::lang::t("Статус сети","Network status"), CcAction::OpenUri("ms-settings:network-status"), false),
+            (crate::lang::t("Диспетчер задач","Task Manager"), CcAction::OpenUri("taskmgr.exe"), false),
+            (crate::lang::t("Сменить тему","Change theme"), CcAction::CycleTheme, true),
         ];
 
         let tw = (w - 40.0) * 0.5;
@@ -4465,7 +4473,7 @@ impl CalendarState {
 
         // Weekday headers
         let cell_w = (w - 28.0) / 7.0;
-        for (i, wd) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
+        for (i, wd) in [crate::lang::t("Пн","Mo"), crate::lang::t("Вт","Tu"), crate::lang::t("Ср","We"), crate::lang::t("Чт","Th"), crate::lang::t("Пт","Fr"), crate::lang::t("Сб","Sa"), crate::lang::t("Вс","Su")].iter().enumerate() {
             let cx = 14.0 + (i as f32) * cell_w;
             self.draw_str(&target, wd, &center_fmt, D2D_RECT_F { left: cx, top: 108.0, right: cx + cell_w, bottom: 128.0 }, &b_muted);
         }
@@ -4635,7 +4643,7 @@ impl StartMenuState {
         }
         draw_search_icon(&target, 30.0, 31.0, &b_accent);
         if self.query.is_empty() {
-            self.draw_str(&target, "Поиск установленных программ (начните печатать)...", &small_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_muted);
+            self.draw_str(&target, crate::lang::t("Поиск установленных программ (начните печатать)...","Type to find installed apps…"), &small_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_muted);
         } else {
             let q_caret = format!("{}|", self.query);
             self.draw_str(&target, &q_caret, &bold_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_text);
@@ -4646,8 +4654,8 @@ impl StartMenuState {
         let body_bot = h - 54.0;
         let split_x = 272.0;
 
-        self.draw_str(&target, "ПРОГРАММЫ", &tiny_fmt, D2D_RECT_F { left: 18.0, top: body_top, right: split_x - 10.0, bottom: body_top + 18.0 }, &b_muted);
-        self.draw_str(&target, "МЕСТА И СИСТЕМА", &tiny_fmt, D2D_RECT_F { left: split_x + 12.0, top: body_top, right: w - 16.0, bottom: body_top + 18.0 }, &b_muted);
+        self.draw_str(&target, crate::lang::t("ПРОГРАММЫ","PROGRAMS"), &tiny_fmt, D2D_RECT_F { left: 18.0, top: body_top, right: split_x - 10.0, bottom: body_top + 18.0 }, &b_muted);
+        self.draw_str(&target, crate::lang::t("МЕСТА И СИСТЕМА","PLACES AND SYSTEM"), &tiny_fmt, D2D_RECT_F { left: split_x + 12.0, top: body_top, right: w - 16.0, bottom: body_top + 18.0 }, &b_muted);
 
         let list_top = body_top + 22.0;
         let row_h = 34.0;
@@ -4729,14 +4737,14 @@ impl StartMenuState {
         // Right Column: Quick Places & System Tools
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
         let places: [(&str, StartAction, bool); 8] = [
-            ("Домашняя папка", StartAction::OpenDir(home.clone()), true),
-            ("Рабочий стол", StartAction::OpenDir(home.join("Desktop")), true),
+            (crate::lang::t("Домашняя папка","Home"), StartAction::OpenDir(home.clone()), true),
+            (crate::lang::t("Рабочий стол","Desktop"), StartAction::OpenDir(home.join("Desktop")), true),
             ("Загрузки", StartAction::OpenDir(home.join("Downloads")), true),
-            ("Скриншоты (RustShot)", StartAction::OpenDir(crate::shot::capture::shot_library_root()), true),
-            ("PowerShell Терминал", StartAction::LaunchPowerShell, false),
-            ("Параметры Windows", StartAction::OpenUri("ms-settings:"), false),
-            ("Панель управления", StartAction::OpenUri("control.exe"), false),
-            ("Настройки Rust Shell", StartAction::OpenSettings, false),
+            (crate::lang::t("Скриншоты (RustShot)","Screenshots (RustShot)"), StartAction::OpenDir(crate::shot::capture::shot_library_root()), true),
+            (crate::lang::t("PowerShell Терминал","PowerShell terminal"), StartAction::LaunchPowerShell, false),
+            (crate::lang::t("Параметры Windows","Windows Settings"), StartAction::OpenUri("ms-settings:"), false),
+            (crate::lang::t("Панель управления","Control Panel"), StartAction::OpenUri("control.exe"), false),
+            (crate::lang::t("Настройки Rust Shell","Rust Shell Settings"), StartAction::OpenSettings, false),
         ];
 
         let mut py = list_top;
@@ -4769,12 +4777,12 @@ impl StartMenuState {
         self.draw_str(&target, &uname, &bold_fmt, D2D_RECT_F { left: 18.0, top: fy0, right: 155.0, bottom: fy1 }, &b_text);
 
         let p_btns: [(&str, StartAction, bool, f32); 6] = [
-            ("Откат", StartAction::Rollback, false, 54.0),
-            ("Блок", StartAction::PowerLock, false, 48.0),
-            ("Сон", StartAction::PowerSleep, false, 44.0),
-            ("Гибернация", StartAction::PowerHibernate, false, 80.0),
-            (if self.pending_power == Some(1) { "Точно?" } else { "Рестарт" }, StartAction::PowerRestart, self.pending_power == Some(1), 64.0),
-            (if self.pending_power == Some(2) { "Точно?" } else { "Выкл" }, StartAction::PowerShutdown, true, 54.0),
+            (crate::lang::t("Откат","Restore"), StartAction::Rollback, false, 54.0),
+            (crate::lang::t("Блок","Lock"), StartAction::PowerLock, false, 48.0),
+            (crate::lang::t("Сон","Sleep"), StartAction::PowerSleep, false, 44.0),
+            (crate::lang::t("Гибернация","Hibernate"), StartAction::PowerHibernate, false, 80.0),
+            (if self.pending_power == Some(1) { crate::lang::t("Точно?","Sure?") } else { crate::lang::t("Рестарт","Restart") }, StartAction::PowerRestart, self.pending_power == Some(1), 64.0),
+            (if self.pending_power == Some(2) { crate::lang::t("Точно?","Sure?") } else { crate::lang::t("Выкл","Off") }, StartAction::PowerShutdown, true, 54.0),
         ];
 
         let mut bx = w - 14.0;
@@ -5546,7 +5554,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                             label: format!(
                                                 "{}{}",
                                                 prefix,
-                                                if short.is_empty() { "Окно" } else { &short }
+                                                if short.is_empty() { crate::lang::t("Окно","Window") } else { &short }
                                             ),
                                             danger: false,
                                             action: TmAction::Restore(*wh),
@@ -5692,19 +5700,19 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                 )
                             }
                         })
-                        .unwrap_or_else(|| "Окно приложения".to_string());
+                        .unwrap_or_else(|| crate::lang::t("Окно приложения","App window").to_string());
                     v.push(TmItem {
                         label: format!("• {}", grp_title),
                         danger: false,
                         action: TmAction::Restore(target),
                     });
                     v.push(TmItem {
-                        label: "Развернуть / Показать".to_string(),
+                        label: crate::lang::t("Развернуть / Показать","Restore / Show").to_string(),
                         danger: false,
                         action: TmAction::Restore(target),
                     });
                     v.push(TmItem {
-                        label: "Свернуть окно".to_string(),
+                        label: crate::lang::t("Свернуть окно","Minimize").to_string(),
                         danger: false,
                         action: TmAction::Minimize(target),
                     });
@@ -5712,9 +5720,9 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let is_top = (ex & WS_EX_TOPMOST.0) != 0;
                     v.push(TmItem {
                         label: if is_top {
-                            "✓ Поверх всех окон".to_string()
+                            crate::lang::t("✓ Поверх всех окон","✓ Always on top").to_string()
                         } else {
-                            "Поверх всех окон".to_string()
+                            crate::lang::t("Поверх всех окон","Always on top").to_string()
                         },
                         danger: false,
                         action: TmAction::ToggleTopMost(target),
@@ -5732,34 +5740,34 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                 .any(|p| p.eq_ignore_ascii_case(&exe_str));
                             v.push(TmItem {
                                 label: if is_pinned {
-                                    "Открепить от панели".to_string()
+                                    crate::lang::t("Открепить от панели","Unpin from taskbar").to_string()
                                 } else {
-                                    "Закрепить на панели".to_string()
+                                    crate::lang::t("Закрепить на панели","Pin to taskbar").to_string()
                                 },
                                 danger: false,
                                 action: TmAction::TogglePin(exe_str),
                             });
                             v.push(TmItem {
-                                label: "Открыть папку программы".to_string(),
+                                label: crate::lang::t("Открыть папку программы","Open app folder").to_string(),
                                 danger: false,
                                 action: TmAction::OpenExeFolder(exe_path),
                             });
                         }
                     }
                     v.push(TmItem {
-                        label: "➕ Разделитель справа".to_string(),
+                        label: crate::lang::t("➕ Разделитель справа","➕ Separator on right").to_string(),
                         danger: false,
                         action: TmAction::InsertDividerAfterSlot(live_idx),
                     });
                     if !is_self {
                         v.push(TmItem {
-                            label: "Закрыть окно".to_string(),
+                            label: crate::lang::t("Закрыть окно","Close window").to_string(),
                             danger: false,
                             action: TmAction::CloseWindow(target),
                         });
                         if pid != 0 {
                             v.push(TmItem {
-                                label: "Завершить процесс (Kill)".to_string(),
+                                label: crate::lang::t("Завершить процесс (Kill)","End process").to_string(),
                                 danger: true,
                                 action: TmAction::KillProcess(pid),
                             });
@@ -5771,22 +5779,22 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let exe_str = path.to_string_lossy().to_string();
                     vec![
                         TmItem {
-                            label: "Запустить программу".to_string(),
+                            label: crate::lang::t("Запустить программу","Run app").to_string(),
                             danger: false,
                             action: TmAction::LaunchExe(path.clone()),
                         },
                         TmItem {
-                            label: "Открыть папку программы".to_string(),
+                            label: crate::lang::t("Открыть папку программы","Open app folder").to_string(),
                             danger: false,
                             action: TmAction::OpenExeFolder(path),
                         },
                         TmItem {
-                            label: "➕ Разделитель справа".to_string(),
+                            label: crate::lang::t("➕ Разделитель справа","➕ Separator on right").to_string(),
                             danger: false,
                             action: TmAction::InsertDividerAfterSlot(live_idx),
                         },
                         TmItem {
-                            label: "Открепить от панели".to_string(),
+                            label: crate::lang::t("Открепить от панели","Unpin from taskbar").to_string(),
                             danger: true,
                             action: TmAction::TogglePin(exe_str),
                         },
@@ -5800,12 +5808,12 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         .count();
                     let mut v = vec![
                         TmItem {
-                            label: "➕ Добавить разделитель рядом".to_string(),
+                            label: crate::lang::t("➕ Добавить разделитель рядом","➕ Add adjacent separator").to_string(),
                             danger: false,
                             action: TmAction::InsertDividerAfterSlot(live_idx),
                         },
                         TmItem {
-                            label: "🗑 Удалить разделитель".to_string(),
+                            label: crate::lang::t("🗑 Удалить разделитель","🗑 Remove separator").to_string(),
                             danger: true,
                             action: TmAction::RemoveDivider(id),
                         },
@@ -5837,7 +5845,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         ("Казань", "Kazan"),
                         ("Екатеринбург", "Yekaterinburg"),
                         ("Новосибирск", "Novosibirsk"),
-                        ("Авто (по IP)", ""),
+                        (crate::lang::t("Авто (по IP)","Auto (by IP)"), ""),
                     ];
                     presets
                         .iter()
@@ -5858,20 +5866,20 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 Some(TaskAction::SwitchLanguage) => {
                     vec![
                         TmItem {
-                            label: "Сменить раскладку (RU ↔ EN)".to_string(),
+                            label: crate::lang::t("Сменить раскладку (RU ↔ EN)","Switch keyboard (RU ↔ EN)").to_string(),
                             danger: false,
                             action: TmAction::SwitchLanguage(state.last_external_fg),
                         },
                         TmItem {
-                            label: "Перевести текст (Pause / Ctrl+Alt+L)".to_string(),
+                            label: crate::lang::t("Перевести текст (Pause / Ctrl+Alt+L)","Convert text (Pause / Ctrl+Alt+L)").to_string(),
                             danger: false,
                             action: TmAction::PuntoConvert(state.last_external_fg),
                         },
                         TmItem {
                             label: if state.settings.punto_auto {
-                                "✓ Punto авто-переключатель: Вкл".to_string()
+                                crate::lang::t("✓ Punto авто-переключатель: Вкл","✓ Punto auto-switch on").to_string()
                             } else {
-                                "Punto авто-переключатель: Выкл".to_string()
+                                crate::lang::t("Punto авто-переключатель: Выкл","Punto auto-switch off").to_string()
                             },
                             danger: false,
                             action: TmAction::TogglePuntoAuto,
@@ -5881,69 +5889,69 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 _ => {
                     vec![
                         TmItem {
-                            label: "➕ Добавить разделитель значков".to_string(),
+                            label: crate::lang::t("➕ Добавить разделитель значков","➕ Add icon separator").to_string(),
                             danger: false,
                             action: TmAction::AddDividerAtX(x),
                         },
                         TmItem {
-                            label: "✂ Скриншот области (Rust Shot)".to_string(),
+                            label: crate::lang::t("✂ Скриншот области (Rust Shot)","✂ Capture area (Rust Shot)").to_string(),
                             danger: false,
                             action: TmAction::LaunchShot,
                         },
                         TmItem {
-                            label: "Диспетчер задач".to_string(),
+                            label: crate::lang::t("Диспетчер задач","Task Manager").to_string(),
                             danger: false,
                             action: TmAction::OpenTaskManager,
                         },
                         TmItem {
-                            label: "Свернуть все окна (Win+D)".to_string(),
+                            label: crate::lang::t("Свернуть все окна (Win+D)","Minimize all windows (Win+D)").to_string(),
                             danger: false,
                             action: TmAction::ShowDesktop,
                         },
                         TmItem {
-                            label: "💾 Сохранить значки рабочего стола".to_string(),
+                            label: crate::lang::t("💾 Сохранить значки рабочего стола","💾 Save desktop icons").to_string(),
                             danger: false,
                             action: TmAction::SaveDesktopIcons,
                         },
                         TmItem {
-                            label: "↺ Восстановить значки рабочего стола".to_string(),
+                            label: crate::lang::t("↺ Восстановить значки рабочего стола","↺ Restore desktop icons").to_string(),
                             danger: false,
                             action: TmAction::RestoreDesktopIcons,
                         },
                         TmItem {
                             label: if state.settings.taskbar_style == TaskbarStyle::FullWidth {
-                                "Стиль: Плавающий док".to_string()
+                                crate::lang::t("Стиль: Плавающий док","Floating dock").to_string()
                             } else {
-                                "Стиль: Во всю ширину".to_string()
+                                crate::lang::t("Стиль: Во всю ширину","Full width").to_string()
                             },
                             danger: false,
                             action: TmAction::ToggleDockStyle,
                         },
                         TmItem {
                             label: if state.settings.taskbar_compact {
-                                "Показать подписи окон".to_string()
+                                crate::lang::t("Показать подписи окон","Show window labels").to_string()
                             } else {
-                                "Компактные иконки (Win 11)".to_string()
+                                crate::lang::t("Компактные иконки (Win 11)","Compact icons (Win 11)").to_string()
                             },
                             danger: false,
                             action: TmAction::ToggleCompact,
                         },
                         TmItem {
-                            label: "Настройки Rust Shell".to_string(),
+                            label: crate::lang::t("Настройки Rust Shell","Rust Shell Settings").to_string(),
                             danger: false,
                             action: TmAction::OpenSettings,
                         },
                         TmItem {
                             label: if is_process_elevated() {
-                                "✓ Запущено от Администратора".to_string()
+                                crate::lang::t("✓ Запущено от Администратора","✓ Running as administrator").to_string()
                             } else {
-                                "Перезапустить от Админа (UAC)".to_string()
+                                crate::lang::t("Перезапустить от Админа (UAC)","Restart as admin (UAC)").to_string()
                             },
                             danger: false,
                             action: TmAction::RelaunchAsAdmin,
                         },
                         TmItem {
-                            label: "Откатить Shell (explorer.exe)".to_string(),
+                            label: crate::lang::t("Откатить Shell (explorer.exe)","Restore Windows shell").to_string(),
                             danger: true,
                             action: TmAction::Rollback,
                         },

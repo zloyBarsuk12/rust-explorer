@@ -9,7 +9,7 @@ use std::{
 use windows::core::HSTRING;
 type R<T> = std::result::Result<T, &'static str>;
 fn data() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rust-explorer"))
+    Some(PathBuf::from(crate::lang::base()?).join("rust-explorer"))
 }
 pub(crate) fn prompts() -> Option<PathBuf> {
     std::env::var_os("RUST_EXPLORER_PROMPTS")
@@ -61,14 +61,14 @@ fn render(s: &str, p: &Path) -> R<String> {
             out.push_str(&p.to_string_lossy());
             out.push_str(t)
         } else if let Some(t) = t.strip_prefix("text}") {
-            out.push_str(&read(p, 8192).ok_or("Выберите локальный текст UTF-8 до 8 КиБ")?);
+            out.push_str(&read(p, 8192).ok_or(crate::lang::t("Выберите локальный текст UTF-8 до 8 КиБ","Select a local UTF-8 text up to 8 KiB"))?);
             out.push_str(t)
         } else {
             out.push('{');
             out.push_str(t)
         }
         if out.len() > 16384 {
-            return Err("Слишком длинный промпт");
+            return Err(crate::lang::t("Слишком длинный промпт","Prompt too long"));
         }
     }
     Ok(out)
@@ -80,7 +80,7 @@ fn request(cloud: bool, text: &str, key: &str) -> R<String> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
         {
-            return Err("Проверьте OPENAI_API_KEY");
+            return Err(crate::lang::t("Проверьте OPENAI_API_KEY","Check OPENAI_API_KEY"));
         }
         (
             "https://api.openai.com/v1/responses",
@@ -117,7 +117,7 @@ fn query(cloud: bool, text: &str) -> R<String> {
             String::new()
         },
     )?;
-    let err = "Ошибка модели. Проверьте curl, соединение и настройки";
+    let err = crate::lang::t("Ошибка модели. Проверьте curl, соединение и настройки","Model error. Check curl, connection and settings");
     let mut child = Command::new(
         PathBuf::from(std::env::var_os("SystemRoot").ok_or(err)?).join(r"System32\curl.exe"),
     )
@@ -189,7 +189,7 @@ fn rules(s: &str) -> Option<Vec<(Vec<Vec<char>>, String)>> {
 fn suggestion(p: &Path, i: usize) -> Option<PathBuf> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     let prefix = match ext.as_str() {
-        "jpg" | "jpeg" | "heic" | "png" | "webp" | "bmp" => "Фото".to_string(),
+        "jpg" | "jpeg" | "heic" | "png" | "webp" | "bmp" => crate::lang::t("Фото","Photo").to_string(),
         "md" | "txt" | "docx" | "pdf" | "xlsx" => {
             let title = if matches!(ext.as_str(), "md" | "txt") {
                 read(p, 8192).unwrap_or_default()
@@ -206,7 +206,7 @@ fn suggestion(p: &Path, i: usize) -> Option<PathBuf> {
                 .take(40)
                 .collect();
             if s.trim().is_empty() {
-                "Документ".into()
+                crate::lang::t("Документ","Document").into()
             } else {
                 s
             }
@@ -234,13 +234,13 @@ fn plan(
 ) -> R<String> {
     let mut moves = Vec::new();
     if let Some(s) = recipe {
-        let rules = rules(s).ok_or("Некорректный сценарий")?;
+        let rules = rules(s).ok_or(crate::lang::t("Некорректный сценарий","Invalid rules"))?;
         for e in std::fs::read_dir(root)
-            .map_err(|_| "Папка недоступна")?
+            .map_err(|_| crate::lang::t("Папка недоступна","Folder unavailable"))?
             .flatten()
         {
             if prog.is_cancelled() {
-                return Err("Отмена");
+                return Err(crate::lang::t("Отмена","Cancel"));
             }
             if !e.file_type().is_ok_and(|f| f.is_file()) {
                 continue;
@@ -281,16 +281,16 @@ fn plan(
         }
     }
     if valid.is_empty() {
-        return Err("Нет подходящих файлов без конфликтов");
+        return Err(crate::lang::t("Нет подходящих файлов без конфликтов","No matching files without conflicts"));
     }
     if !unsafe {
         yes(
             h,
-            "Применить изменения? До 20 файлов · отмена Ctrl+Z",
+            crate::lang::t("Применить изменения? До 20 файлов · отмена Ctrl+Z","Apply up to 20 changes? Undo with Ctrl+Z"),
             &report,
         )
     } {
-        return Err("Отмена");
+        return Err(crate::lang::t("Отмена","Cancel"));
     }
     let mut done = 0;
     for (p, d, stamp) in &valid {
@@ -323,15 +323,15 @@ impl AppState {
             return;
         };
         if input.contains(['\n', '\r']) || rules(input).is_none() {
-            return self.show_toast(h, "Формат правила  *.jpg;*.png > Фото");
+            return self.show_toast(h, crate::lang::t("Формат правила  *.jpg;*.png > Фото","Rule format  *.jpg;*.png > Photos"));
         }
         let mut text = read(&p, 16384).unwrap_or_default();
         text.push_str(input);
         text.push('\n');
         if rules(&text).is_none() || crate::settings::save_atomic(&p, &text).is_err() {
-            self.show_toast(h, "Ошибка записи или уже 24 правила")
+            self.show_toast(h, crate::lang::t("Ошибка записи или уже 24 правила","Write failed or 24 rules reached"))
         } else {
-            self.show_toast(h, "Добавлено. Ctrl+Shift+O → Применить правила")
+            self.show_toast(h, crate::lang::t("Добавлено. Ctrl+Shift+O → Применить правила","Added. Ctrl+Shift+O → Apply rules"))
         }
     }
     pub(super) unsafe fn integrations(&mut self, h: HWND) {
@@ -350,14 +350,14 @@ impl AppState {
         }
         let Ok(m) = CreatePopupMenu() else { return };
         for (i, s) in [
-            "Открыть файл в TextEdit",
-            "Диктовка · открыть заметку TextEdit для Handy",
-            "Папка шаблонов · создать пример",
-            "Предложить имена · до 20 выделенных",
-            "Добавить правило сортировки",
-            "Изменить сценарий в TextEdit",
-            "Применить правила в текущей папке",
-            "Сортировать загрузки по правилам",
+            crate::lang::t("Открыть файл в TextEdit","Open file in TextEdit"),
+            crate::lang::t("Диктовка · открыть заметку TextEdit для Handy","Dictate · open TextEdit note for Handy"),
+            crate::lang::t("Папка шаблонов · создать пример","Templates · create example"),
+            crate::lang::t("Предложить имена · до 20 выделенных","Suggest names · up to 20 items"),
+            crate::lang::t("Добавить правило сортировки","Add sorting rule"),
+            crate::lang::t("Изменить сценарий в TextEdit","Edit rules in TextEdit"),
+            crate::lang::t("Применить правила в текущей папке","Apply rules in current folder"),
+            crate::lang::t("Сортировать загрузки по правилам","Sort Downloads by rules"),
         ]
         .iter()
         .enumerate()
@@ -386,7 +386,7 @@ impl AppState {
         let selected = self.selected_paths();
         let p = selected.first().unwrap_or(&root);
         let script = dir.join("rules.txt");
-        let err = "Запустите TextEdit или задайте RUST_EXPLORER_EDITOR";
+        let err = crate::lang::t("Запустите TextEdit или задайте RUST_EXPLORER_EDITOR","Start TextEdit or set RUST_EXPLORER_EDITOR");
         match id {
             1 => {
                 if !p.is_file() || !editor(p) {
@@ -403,9 +403,9 @@ impl AppState {
             }
             3 => {
                 if std::fs::create_dir_all(&folder).is_err() {
-                    return self.show_toast(h, "Папка недоступна");
+                    return self.show_toast(h, crate::lang::t("Папка недоступна","Folder unavailable"));
                 }
-                if let Ok(mut f) = std::fs::File::create_new(folder.join("Краткое содержание.md"))
+                if let Ok(mut f) = std::fs::File::create_new(folder.join(crate::lang::t("Краткое содержание.md","Summary.md")))
                 {
                     let _ = f.write_all("Кратко перескажи документ {name}.\n{text}".as_bytes());
                 }
@@ -414,13 +414,13 @@ impl AppState {
             5 => {
                 self.prompt = Some(PromptState {
                     kind: PromptKind::Recipe,
-                    title: "Маски > подпапка",
-                    input: "*.jpg;*.png > Фото".into(),
+                    title: crate::lang::t("Маски > подпапка","Masks > subfolder"),
+                    input: crate::lang::t("*.jpg;*.png > Фото","*.jpg;*.png > Photos").into(),
                 })
             }
             6 => {
                 if !script.exists() || !editor(&script) {
-                    self.show_toast(h, "Добавьте правило и запустите TextEdit")
+                    self.show_toast(h, crate::lang::t("Добавьте правило и запустите TextEdit","Add a rule and start TextEdit"))
                 }
             }
             4 | 7 | 8 => {
@@ -436,20 +436,20 @@ impl AppState {
                     windows::Win32::System::Com::CoTaskMemFree(Some(d.0.cast()));
                 }
                 if !root.is_absolute() {
-                    return self.show_toast(h, "Откройте папку");
+                    return self.show_toast(h, crate::lang::t("Откройте папку","Open a folder"));
                 }
                 let recipe = if id == 4 {
                     None
                 } else {
                     let Some(s) = read(&script, 16384) else {
-                        return self.show_toast(h, "Сначала добавьте правило");
+                        return self.show_toast(h, crate::lang::t("Сначала добавьте правило","Add a rule first"));
                     };
                     Some(s)
                 };
                 let raw = h.0 as isize;
                 self.launch_bg_file_op(
                     h,
-                    "Предпросмотр",
+                    crate::lang::t("Предпросмотр","Preview"),
                     true,
                     true,
                     move |op_id, prog| {
@@ -478,10 +478,10 @@ impl AppState {
                 };
                 let Ok(m) = CreatePopupMenu() else { return };
                 for (i, s) in [
-                    "Скопировать результат подстановки",
-                    "Редактировать в TextEdit",
-                    "Ollama · локально",
-                    "OpenAI · облако",
+                    crate::lang::t("Скопировать результат подстановки","Copy expanded prompt"),
+                    crate::lang::t("Редактировать в TextEdit","Edit in TextEdit"),
+                    crate::lang::t("Ollama · локально","Local Ollama"),
+                    crate::lang::t("OpenAI · облако","OpenAI cloud"),
                 ]
                 .iter()
                 .enumerate()
@@ -501,7 +501,7 @@ impl AppState {
                     return;
                 }
                 let text = match read(file, 8192)
-                    .ok_or("Нужен шаблон UTF-8 до 8 КиБ")
+                    .ok_or(crate::lang::t("Нужен шаблон UTF-8 до 8 КиБ","Select a UTF-8 template up to 8 KiB"))
                     .and_then(|s| render(&s, p))
                 {
                     Ok(s) => s,
@@ -509,13 +509,13 @@ impl AppState {
                 };
                 if action == 1 {
                     if crate::ops::clipboard_set_text(h, &text) {
-                        self.show_toast(h, "Скопировано")
+                        self.show_toast(h, crate::lang::t("Скопировано","Copied"))
                     }
                     return;
                 }
                 let cloud = action == 4;
                 let dest = if cloud {
-                    "https://api.openai.com/v1/responses · возможна оплата"
+                    crate::lang::t("https://api.openai.com/v1/responses · возможна оплата","https://api.openai.com/v1/responses · charges may apply")
                 } else {
                     "http://127.0.0.1:11434/api/generate"
                 };
@@ -534,7 +534,7 @@ impl AppState {
                 }
                 if !yes(
                     h,
-                    "Подтверждение отправки",
+                    crate::lang::t("Подтверждение отправки","Confirm sending"),
                     &format!("Отправить просмотренный текст ({}) на {dest}?", text.len()),
                 ) {
                     return;
@@ -542,7 +542,7 @@ impl AppState {
                 let raw = h.0 as isize;
                 self.launch_bg_file_op(
                     h,
-                    "Обработка промпта",
+                    crate::lang::t("Обработка промпта","Processing prompt"),
                     false,
                     false,
                     move |op_id, _| {
@@ -551,12 +551,12 @@ impl AppState {
                             Ok(s) => {
                                 if yes(
                                     HWND(raw as *mut _),
-                                    "Скопировать весь ответ?",
+                                    crate::lang::t("Скопировать весь ответ?","Copy entire answer?"),
                                     &s.chars().take(640).collect::<String>(),
                                 ) {
                                     clip = Some(s)
                                 }
-                                "Ответ получен"
+                                crate::lang::t("Ответ получен","Answer received")
                             }
                             Err(e) => e,
                         };

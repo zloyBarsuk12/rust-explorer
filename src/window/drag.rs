@@ -138,7 +138,7 @@ impl AppState {
     fn save_pins(&mut self, paths: Vec<PathBuf>) -> windows::core::Result<()> {
         crate::selection::save_pins(&paths).map_err(|_| windows::core::Error::from(E_FAIL))?;
         self.favorites = crate::selection::favorites();
-        self.show_toast(self.main_hwnd, "Избранное обновлено");
+        self.show_toast(self.main_hwnd, crate::lang::t("Избранное обновлено","Favorites updated"));
         unsafe {
             let _ = InvalidateRect(self.main_hwnd, None, false);
         }
@@ -149,7 +149,7 @@ impl AppState {
         if saved.contains(&dir) {
             saved.retain(|p| p != &dir);
         } else if self.favorites.iter().any(|f| f.path == dir) {
-            self.show_toast(self.main_hwnd, "Папка уже в быстром доступе");
+            self.show_toast(self.main_hwnd, crate::lang::t("Папка уже в быстром доступе","Folder already in quick access"));
             return;
         } else if dir.is_absolute() {
             saved.insert(0, dir)
@@ -157,7 +157,7 @@ impl AppState {
             return;
         }
         if self.save_pins(saved).is_err() {
-            self.show_toast(self.main_hwnd, "Не удалось сохранить избранное");
+            self.show_toast(self.main_hwnd, crate::lang::t("Не удалось сохранить избранное","Could not save favorite"));
         }
     }
     pub(super) fn start_drag(&mut self) -> Vec<PathBuf> {
@@ -219,26 +219,26 @@ pub(crate) fn receive_files(
         return Ok(DROPEFFECT_NONE);
     }
     if paths.iter().all(|p| p.parent() == Some(&dest)) && moving {
-        s.show_toast(hwnd, "Файлы уже в этой папке");
+        s.show_toast(hwnd, crate::lang::t("Файлы уже в этой папке","Files already in this folder"));
         return Ok(DROPEFFECT_NONE);
     }
     s.launch_bg_file_op(
         hwnd,
         if moving {
-            "Перемещение"
+            crate::lang::t("Перемещение","Moving")
         } else {
-            "Копирование"
+            crate::lang::t("Копирование","Copying")
         },
         false,
         true,
         move |op_id, prog| {
             let rep = copy_or_move_paths_with_progress(&paths, &dest, moving, Some(&prog));
             let status = if rep.cancelled {
-                "Отменено"
+                crate::lang::t("Отменено","Cancelled")
             } else if moving {
-                "Перемещено"
+                crate::lang::t("Перемещено","Moved")
             } else {
-                "Скопировано"
+                crate::lang::t("Скопировано","Copied")
             };
             let mut msg = format!("{}: {}", status, rep.completed);
             if let Some(err) = rep.first_error {

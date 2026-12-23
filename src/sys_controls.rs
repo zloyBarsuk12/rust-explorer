@@ -2859,12 +2859,29 @@ pub(crate) fn terminate_pid_direct(pid: u32) -> bool {
 /// 2. Detects stuck headless `explorer.exe` CPU spin-loops (>= 25% of 1 core for ~20s with no user windows)
 ///    and cleanly recovers them — restarting `explorer.exe` if it was rendering desktop icons/wallpaper
 ///    so the desktop never goes blank/gray, and re-hiding its taskbar immediately!
+static OWN_BAR:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
+pub fn monitor_bar(h:HWND){OWN_BAR.store(h.0 as isize,Ordering::Relaxed)}
+#[derive(Default)]
+struct Responsiveness{missed:u8,good:u8,fallback:bool}
+impl Responsiveness{
+ fn tick(&mut self,ok:bool)->bool{
+ if ok{self.missed=0;self.good=self.good.saturating_add(1);if self.good>=2{self.fallback=false}}
+ else{self.good=0;self.missed=self.missed.saturating_add(1);if self.missed>=2{self.fallback=true}}
+ self.fallback
+ }
+}
+#[test]fn taskbar_recovery_ignores_single_stall(){
+ let mut p=Responsiveness::default();
+ assert!(!p.tick(false));assert!(!p.tick(true));assert!(!p.tick(false));assert!(p.tick(false));assert!(p.tick(true));assert!(!p.tick(true));
+}
+
 pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
     set_explorer_watchdog_config(enabled, hide_windows_taskbar);
     if EXPLORER_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(|| {
+        let mut health=Responsiveness::default();
         let watchdog_boot = Instant::now();
         let mut tracked: HashMap<u32, (u64, Instant, u32)> = HashMap::new();
         let mut last_recovery: Option<Instant> = None;
@@ -2880,6 +2897,15 @@ pub fn start_explorer_watchdog(enabled: bool, hide_windows_taskbar: bool) {
             // Self-heal unloaded keyboard layouts (e.g. Russian 0x0419 dropped by Win11 / RDP / game)
             let _ = ensure_preloaded_keyboard_layouts_loaded();
             if EXPLORER_WATCHDOG_HIDE_BAR.load(Ordering::Relaxed) {
+                use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW,SMTO_ABORTIFHUNG,SMTO_BLOCK,WM_NULL};
+                let bar=HWND(OWN_BAR.load(Ordering::Relaxed) as *mut _);
+                let alive=!bar.0.is_null() && unsafe{SendMessageTimeoutW(bar,WM_NULL,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0),SMTO_ABORTIFHUNG|SMTO_BLOCK,900,None).0!=0};
+                let was=health.fallback;
+                if health.tick(alive){
+                    if !was{crate::log_fault("TASKBAR_TIMEOUT","Windows taskbar restored");crate::taskbar::set_windows_taskbar_visible(true)}
+                    continue
+                }
+                if was{crate::log_fault("TASKBAR_RECOVERY","Rust taskbar responding")}
                 hide_foreign_windows_taskbar();
             }
             if !EXPLORER_WATCHDOG_ENABLED.load(Ordering::Relaxed)

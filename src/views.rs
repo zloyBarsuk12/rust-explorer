@@ -121,16 +121,16 @@ pub fn group(e: &FileEntry, s: &str) -> u8 {
     }
     7
 }
-pub const GROUPS: [&str; 8] = [
-    "Папки",
-    "Изображения",
-    "Аудио и видео",
-    "Документы",
-    "Код и данные",
-    "Архивы",
-    "Программы",
-    "Прочее",
-];
+pub fn groups()->[&'static str; 8] { [
+    crate::lang::t("Папки","Folders"),
+    crate::lang::t("Изображения","Images"),
+    crate::lang::t("Аудио и видео","Audio and video"),
+    crate::lang::t("Документы","Documents"),
+    crate::lang::t("Код и данные","Code and data"),
+    crate::lang::t("Архивы","Archives"),
+    crate::lang::t("Программы","Applications"),
+    crate::lang::t("Прочее","Other"),
+]}
 #[test]
 fn view_round_trip() {
     let mut v = View::new(ViewMode::Grid, SortColumn::Date, false);

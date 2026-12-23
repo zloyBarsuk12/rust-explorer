@@ -67,7 +67,7 @@ fn invalidate_summary_cache() {
 }
 
 fn layout_file_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
+    crate::lang::base()
         .map(|p| PathBuf::from(p).join("rust-explorer").join("desktop_icons_layout.tsv"))
 }
 

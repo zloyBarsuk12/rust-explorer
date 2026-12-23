@@ -36,7 +36,7 @@ pub fn matches(masks: &[Vec<char>], name: &str) -> bool {
 
 fn file() -> Option<PathBuf> {
     Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
+        PathBuf::from(crate::lang::base()?)
             .join("rust-explorer")
             .join("favorites.txt"),
     )

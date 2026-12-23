@@ -2,7 +2,7 @@ use super::*;
 use std::io::Read;
 fn file(id: usize) -> Option<PathBuf> {
     Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
+        PathBuf::from(crate::lang::base()?)
             .join("rust-explorer")
             .join(format!("workspace-{id}.txt")),
     )
@@ -187,13 +187,13 @@ impl AppState {
                 MF_STRING
             },
             1,
-            w!("Закрепить вкладку"),
+            crate::lang::wide(w!("Закрепить вкладку"),w!("Pin tab")),
         );
         for (id, label) in [
-            (2, "Имя вкладки"),
-            (3, "Сменить цвет вкладки"),
-            (4, "Сдвинуть влево"),
-            (5, "Сдвинуть вправо"),
+            (2, crate::lang::t("Имя вкладки","Tab name")),
+            (3, crate::lang::t("Сменить цвет вкладки","Change tab color")),
+            (4, crate::lang::t("Сдвинуть влево","Move left")),
+            (5, crate::lang::t("Сдвинуть вправо","Move right")),
         ] {
             let _ = AppendMenuW(menu, MF_STRING, id, &windows::core::HSTRING::from(label));
         }
@@ -206,9 +206,9 @@ impl AppState {
                 MF_STRING
             },
             6,
-            w!("Восстанавливать сеанс при запуске"),
+            crate::lang::wide(w!("Восстанавливать сеанс при запуске"),w!("Restore session on startup")),
         );
-        let _ = AppendMenuW(menu, MF_STRING, 7, w!("Сохранить пространство…"));
+        let _ = AppendMenuW(menu, MF_STRING, 7, crate::lang::wide(w!("Сохранить пространство…"),w!("Save workspace…")));
         for id in 1..=12 {
             if let Some(s) = read(id) {
                 let name = s.lines().next().unwrap_or("").replace('&', "&&");
@@ -239,7 +239,7 @@ impl AppState {
             2 => {
                 self.prompt = Some(PromptState {
                     kind: PromptKind::TabName,
-                    title: "Имя вкладки · пустое для сброса",
+                    title: crate::lang::t("Имя вкладки · пустое для сброса","Tab name · leave blank to reset"),
                     input: self.tab().label.clone(),
                 })
             }
@@ -265,13 +265,13 @@ impl AppState {
             7 => {
                 self.prompt = Some(PromptState {
                     kind: PromptKind::Space,
-                    title: "Название · одинаковое имя заменит пространство",
+                    title: crate::lang::t("Название · одинаковое имя заменит пространство","Workspace name · matching names will be replaced"),
                     input: String::new(),
                 })
             }
             11..=22 => {
                 if !self.restore_space(id as usize - 10) {
-                    self.show_toast(hwnd, "Не удалось открыть пространство");
+                    self.show_toast(hwnd, crate::lang::t("Не удалось открыть пространство","Cannot open workspace"));
                 }
             }
             _ => return,
@@ -297,8 +297,8 @@ impl AppState {
             hwnd,
             match slot {
                 None => "Все 12 мест заняты · введите имя существующего пространства",
-                Some(id) if self.save_space(id, &title) => "Пространство сохранено",
-                _ => "Не удалось сохранить пространство",
+                Some(id) if self.save_space(id, &title) => crate::lang::t("Пространство сохранено","Workspace saved"),
+                _ => crate::lang::t("Не удалось сохранить пространство","Could not save workspace"),
             },
         );
     }

@@ -221,9 +221,9 @@ fn duplicates(hwnd: HWND, index: &mut Index, photos: bool, prog: &FileOpProgress
         let msg = windows::core::HSTRING::from(format!(
             "{}\n{}\n\n{}\n\n{}",
             if photos {
-                "Возможно похожие фотографии"
+                crate::lang::t("Возможно похожие фотографии","Possible matches")
             } else {
-                "Файлы совпадают побайтово"
+                crate::lang::t("Файлы совпадают побайтово","Files are byte-identical")
             },
             a.display(),
             b.display(),
@@ -234,7 +234,7 @@ fn duplicates(hwnd: HWND, index: &mut Index, photos: bool, prog: &FileOpProgress
             }
         ));
         let result = unsafe {
-            MessageBoxW(hwnd, &msg, w!("Сравнение"), MB_YESNOCANCEL | MB_DEFBUTTON2)
+            MessageBoxW(hwnd, &msg, crate::lang::wide(w!("Сравнение"),w!("Compare")), MB_YESNOCANCEL | MB_DEFBUTTON2)
         };
         if result == IDCANCEL {
             break;
@@ -288,7 +288,7 @@ fn missing_copy(src: &Path, rel: &Path, to: &Path, prog: &FileOpProgress) -> boo
 }
 fn sync(hwnd: HWND, left: &Path, right: &Path, index: &mut Index, prog: &FileOpProgress) -> String {
     if !compatible(left, right) {
-        return "Выберите две разные невложенные папки".into();
+        return crate::lang::t("Выберите две разные невложенные папки","Choose two separate folders").into();
     }
     let mut other = Index::default();
     other.walk(right, 0, true, prog);
@@ -305,7 +305,7 @@ fn sync(hwnd: HWND, left: &Path, right: &Path, index: &mut Index, prog: &FileOpP
     for (source, target, items) in [(left, right, &index.files), (right, left, &other.files)] {
         for (_, p) in items {
             if prog.is_cancelled() {
-                return "Сравнение остановлено".into();
+                return crate::lang::t("Сравнение остановлено","Comparison stopped").into();
             }
             let Ok(rel) = p.strip_prefix(source) else {
                 continue;
@@ -326,7 +326,7 @@ fn sync(hwnd: HWND, left: &Path, right: &Path, index: &mut Index, prog: &FileOpP
                                                 "Различается · {}\nОбе версии будут сохранены.",
                                                 rel.display()
                                             )),
-                                            w!("Сравнение"),
+                                            crate::lang::wide(w!("Сравнение"),w!("Compare")),
                                             MB_OK,
                                         );
                                     }
@@ -351,7 +351,7 @@ fn sync(hwnd: HWND, left: &Path, right: &Path, index: &mut Index, prog: &FileOpP
                         MessageBoxW(
                             hwnd,
                             &text,
-                            w!("Синхронизация без замены"),
+                            crate::lang::wide(w!("Синхронизация без замены"),w!("Sync without replacing")),
                             MB_YESNOCANCEL | MB_DEFBUTTON2,
                         )
                     };
@@ -378,10 +378,10 @@ impl AppState {
     pub(super) unsafe fn disk_menu(&mut self, hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         for (i, s) in [
-            "Занятое место и крупные файлы",
-            "Точные дубликаты",
-            "Похожие фотографии",
-            "Сравнить обе панели и дополнить папки",
+            crate::lang::t("Занятое место и крупные файлы","Disk usage and large files"),
+            crate::lang::t("Точные дубликаты","Exact duplicates"),
+            crate::lang::t("Похожие фотографии","Similar photos"),
+            crate::lang::t("Сравнить обе панели и дополнить папки","Compare panes and add missing files"),
         ]
         .iter()
         .enumerate()
@@ -409,12 +409,12 @@ impl AppState {
             .saved_path
             .clone();
         if !root.is_absolute() || id == 4 && (!self.settings.dual_pane || !other.is_absolute()) {
-            return self.show_toast(hwnd, "Откройте папку в каждой нужной панели");
+            return self.show_toast(hwnd, crate::lang::t("Откройте папку в каждой нужной панели","Open a folder in each pane"));
         }
         let raw = hwnd.0 as isize;
         self.launch_bg_file_op(
             hwnd,
-            "Анализ файлов",
+            crate::lang::t("Анализ файлов","Analyzing files"),
             true,
             true,
             move |op_id, prog| {
@@ -422,14 +422,14 @@ impl AppState {
                 let mut index = Index::default();
                 let size = index.walk(&root, 0, id != 1, &prog);
                 let result = if prog.is_cancelled() {
-                    "Отменено".to_owned()
+                    crate::lang::t("Отменено","Cancelled").to_owned()
                 } else {
                     match id {
                         1 => {
                             let mut total = String::new();
                             format_size(size, false, &mut total);
                             for (heading, chart_data) in
-                                [("Папки", index.folders), ("Крупные файлы", index.big)]
+                                [(crate::lang::t("Папки","Folders"), index.folders), (crate::lang::t("Крупные файлы","Large files"), index.big)]
                             {
                                 if chart_data.is_empty() {
                                     continue;
@@ -443,7 +443,7 @@ impl AppState {
                                 if MessageBoxW(
                                     hwnd,
                                     &report,
-                                    w!("Занятое место · до 20 позиций"),
+                                    crate::lang::wide(w!("Занятое место · до 20 позиций"),w!("Disk usage · top 20")),
                                     MB_OKCANCEL,
                                 ) == IDCANCEL
                                 {

@@ -70,22 +70,22 @@ impl AppState {
             .and_then(|exe| Command::new(exe).arg("--system-menu").args(files).spawn())
             .is_err()
         {
-            self.show_toast(hwnd, "Не удалось открыть меню · попробуйте меньше объектов")
+            self.show_toast(hwnd, crate::lang::t("Не удалось открыть меню · попробуйте меньше объектов","Cannot open menu · try fewer items"))
         }
     }
     pub(super) unsafe fn actions(&mut self, hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         for (id, s) in [
-            (1, "Системное меню Windows"),
-            (2, "Открыть архив в 7-Zip…"),
-            (3, "Скопировать имена"),
-            (4, "Скопировать пути"),
-            (5, "Ссылки Markdown"),
-            (6, "Упаковать в ZIP"),
-            (7, "Переименовать группу…"),
-            (8, "Git · изменения и ветка"),
-            (9, "Git · список веток"),
-            (10, "Git · открыть origin на GitHub"),
+            (1, crate::lang::t("Системное меню Windows","Windows context menu")),
+            (2, crate::lang::t("Открыть архив в 7-Zip…","Open archive in 7-Zip…")),
+            (3, crate::lang::t("Скопировать имена","Copy names")),
+            (4, crate::lang::t("Скопировать пути","Copy paths")),
+            (5, crate::lang::t("Ссылки Markdown","Markdown links")),
+            (6, crate::lang::t("Упаковать в ZIP","Compress to ZIP")),
+            (7, crate::lang::t("Переименовать группу…","Batch rename…")),
+            (8, crate::lang::t("Git · изменения и ветка","Git · status and branch")),
+            (9, crate::lang::t("Git · список веток","Git · branches")),
+            (10, crate::lang::t("Git · открыть origin на GitHub","Git · open origin on GitHub")),
         ] {
             let _ = AppendMenuW(menu, MF_STRING, id, &windows::core::HSTRING::from(s));
         }
@@ -106,7 +106,7 @@ impl AppState {
             1 => self.system_menu(hwnd),
             2 => {
                 let Some((path, false)) = self.selected_path_and_dir() else {
-                    return self.show_toast(hwnd, "Выберите архив");
+                    return self.show_toast(hwnd, crate::lang::t("Выберите архив","Select archive"));
                 };
                 if !path.is_absolute()
                     || !path.extension().is_some_and(|s| {
@@ -118,13 +118,13 @@ impl AppState {
                         .any(|e| s.eq_ignore_ascii_case(e))
                     })
                 {
-                    return self.show_toast(hwnd, "Выберите поддерживаемый архив");
+                    return self.show_toast(hwnd, crate::lang::t("Выберите поддерживаемый архив","Select supported archive"));
                 }
                 if installed(r"7-Zip\7zFM.exe")
                     .and_then(|exe| Command::new(exe).arg(path).spawn().ok())
                     .is_none()
                 {
-                    self.show_toast(hwnd, "Для этого действия нужен установленный 7-Zip")
+                    self.show_toast(hwnd, crate::lang::t("Для этого действия нужен установленный 7-Zip","Requires 7-Zip"))
                 }
             }
             3..=5 => {
@@ -143,7 +143,7 @@ impl AppState {
                     crate::preview::links(&paths, id == 5)
                 };
                 if clipboard_set_text(hwnd, &text) {
-                    self.show_toast(hwnd, "Скопировано")
+                    self.show_toast(hwnd, crate::lang::t("Скопировано","Copied"))
                 }
             }
             6 => self.execute_context_action(hwnd, ContextAction::ZipArchive),
@@ -179,14 +179,14 @@ impl AppState {
                 std::thread::spawn(move || {
                     let hwnd = HWND(raw as *mut _);
                     let mut s = git_output(&dir, &args)
-                        .unwrap_or_else(|| "Проверьте установку Git и наличие репозитория".into());
+                        .unwrap_or_else(|| crate::lang::t("Проверьте установку Git и наличие репозитория","Check Git installation and repository").into());
                     if id == 10 {
                         if let Some(url) = github(&s) {
                             let link = windows::core::HSTRING::from(url);
                             if MessageBoxW(
                                 hwnd,
                                 &link,
-                                w!("Открыть в браузере?"),
+                                crate::lang::wide(w!("Открыть в браузере?"),w!("Open in browser?")),
                                 MB_YESNO | MB_DEFBUTTON2,
                             ) == IDYES
                             {
@@ -194,7 +194,7 @@ impl AppState {
                             }
                             return;
                         }
-                        s = "Не найден адрес GitHub для origin".into();
+                        s = crate::lang::t("Не найден адрес GitHub для origin","No GitHub URL for origin").into();
                     }
                     let mut msg = s.lines().take(24).collect::<Vec<_>>().join("\n");
                     if s.lines().count() > 24 {

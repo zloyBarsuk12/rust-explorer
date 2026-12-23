@@ -9,36 +9,36 @@ impl AppState {
             crate::views::View::new(self.active_view_mode(), self.sort_col, self.sort_asc)
         });
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_DISABLED | MF_GRAYED, 0, w!("Вид текущей папки"));
+        let _ = AppendMenuW(menu, MF_DISABLED | MF_GRAYED, 0, crate::lang::wide(w!("Вид текущей папки"),w!("Current folder view")));
         for (id, label, on) in [
-            (1, "Список", v.mode == ViewMode::List),
-            (2, "Плитки", v.mode == ViewMode::Tiles),
-            (3, "Сетка", v.mode == ViewMode::Grid),
-            (4, "Группы по категории", v.groups),
+            (1, crate::lang::t("Список","List"), v.mode == ViewMode::List),
+            (2, crate::lang::t("Плитки","Tiles"), v.mode == ViewMode::Tiles),
+            (3, crate::lang::t("Сетка","Grid"), v.mode == ViewMode::Grid),
+            (4, crate::lang::t("Группы по категории","Group by category"), v.groups),
             (
                 5,
-                "Второй ключ · имя",
+                crate::lang::t("Второй ключ · имя","Then by name"),
                 v.secondary == Some(SortColumn::Name),
             ),
             (
                 6,
-                "Второй ключ · дата",
+                crate::lang::t("Второй ключ · дата","Then by date"),
                 v.secondary == Some(SortColumn::Date),
             ),
             (
                 7,
-                "Второй ключ · размер",
+                crate::lang::t("Второй ключ · размер","Then by size"),
                 v.secondary == Some(SortColumn::Size),
             ),
-            (8, "Второй ключ по убыванию", v.descending),
-            (9, "Дата изменения", v.date),
-            (10, "Тип", v.kind && !v.extension),
-            (11, "Расширение вместо типа", v.kind && v.extension),
-            (12, "Размер", v.size),
-            (13, "Точный размер в байтах", v.bytes),
-            (14, "Цвет по расширению", v.colors),
-            (15, "Флажки выбора", v.checks),
-            (16, "Вернуть настройки диска", false),
+            (8, crate::lang::t("Второй ключ по убыванию","Descending secondary sort"), v.descending),
+            (9, crate::lang::t("Дата изменения","Date modified"), v.date),
+            (10, crate::lang::t("Тип","Type"), v.kind && !v.extension),
+            (11, crate::lang::t("Расширение вместо типа","Extension instead of type"), v.kind && v.extension),
+            (12, crate::lang::t("Размер","Size"), v.size),
+            (13, crate::lang::t("Точный размер в байтах","Exact size in bytes"), v.bytes),
+            (14, crate::lang::t("Цвет по расширению","Color by extension"), v.colors),
+            (15, crate::lang::t("Флажки выбора","Selection checkboxes"), v.checks),
+            (16, crate::lang::t("Вернуть настройки диска","Restore drive defaults"), false),
         ] {
             if [4, 9, 16].contains(&id) {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -48,7 +48,7 @@ impl AppState {
                     menu,
                     MF_DISABLED | MF_GRAYED,
                     0,
-                    w!("Колонки и оформление списка"),
+                    crate::lang::wide(w!("Колонки и оформление списка"),w!("Columns and list appearance")),
                 );
             }
             let _ = AppendMenuW(

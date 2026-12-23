@@ -38,7 +38,7 @@ impl AppState {
         if self.jobs.push(files, dir) {
             self.show_toast(hwnd, format!("В очереди копирования · {}", self.jobs.len()));
         } else {
-            self.show_toast(hwnd, "Очередь заполнена");
+            self.show_toast(hwnd, crate::lang::t("Очередь заполнена","Queue full"));
         }
     }
     pub(super) fn next_copy(&mut self, hwnd: HWND) {
@@ -50,7 +50,7 @@ impl AppState {
         };
         self.launch_bg_file_op(
             hwnd,
-            "Копирование",
+            crate::lang::t("Копирование","Copying"),
             false,
             true,
             move |op_id, prog| {
@@ -60,7 +60,7 @@ impl AppState {
                     dir.display(),
                     r.completed,
                     r.partial_errors,
-                    if r.cancelled { "отменено" } else { "" },
+                    if r.cancelled { crate::lang::t("отменено","cancelled") } else { "" },
                     r.first_error.unwrap_or_default()
                 );
                 AsyncFileOpOutcome {
@@ -83,12 +83,12 @@ impl AppState {
                 MF_STRING,
                 1,
                 if op.progress.paused.load(Ordering::Relaxed) {
-                    w!("Продолжить")
+                    crate::lang::wide(w!("Продолжить"),w!("Resume"))
                 } else {
-                    w!("Пауза")
+                    crate::lang::wide(w!("Пауза"),w!("Pause"))
                 },
             );
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("Отменить текущую операцию"));
+            let _ = AppendMenuW(menu, MF_STRING, 2, crate::lang::wide(w!("Отменить текущую операцию"),w!("Cancel current operation")));
         }
         let _ = AppendMenuW(
             menu,
@@ -98,10 +98,10 @@ impl AppState {
                 MF_STRING
             },
             3,
-            w!("Сверять содержимое новых копий"),
+            crate::lang::wide(w!("Сверять содержимое новых копий"),w!("Verify new copies")),
         );
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Очистить очередь ожидания"));
-        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Отчёт за сеанс"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, crate::lang::wide(w!("Очистить очередь ожидания"),w!("Clear waiting queue")));
+        let _ = AppendMenuW(menu, MF_STRING, 5, crate::lang::wide(w!("Отчёт за сеанс"),w!("Session report")));
         for (items, path) in &self.jobs.waiting {
             let label = windows::core::HSTRING::from(
                 format!("{} → {}", items.len(), path.display()).replace('&', "&&"),
@@ -145,11 +145,11 @@ impl AppState {
                 MessageBoxW(
                     hwnd,
                     &windows::core::HSTRING::from(if text.is_empty() {
-                        "Нет операций".to_owned()
+                        crate::lang::t("Нет операций","No operations").to_owned()
                     } else {
                         text
                     }),
-                    w!("Последние операции"),
+                    crate::lang::wide(w!("Последние операции"),w!("Recent operations")),
                     MB_OK,
                 );
             }

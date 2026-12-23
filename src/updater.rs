@@ -15,11 +15,37 @@ pub struct ReleaseInfo {
     pub is_installer: bool,
 }
 
-/// Deletes leftover `<exe>.old` / `<exe>.new` created during a previous atomic self-update.
+pub fn previous(shell:bool)->std::result::Result<(std::path::PathBuf,Vec<String>),String>{
+ let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+ let old=exe.with_extension("exe.old");
+ let tmp=exe.with_extension("exe.new");
+ if !old.symlink_metadata().is_ok_and(|m|m.is_file()&&m.len()<64*1024*1024){return Err(crate::lang::t("Нет сохранённой сборки","No backup available").into())}
+ let mut src=std::fs::File::open(old).map_err(|e|e.to_string())?;
+ let mut out=std::fs::File::create_new(&tmp).map_err(|e|e.to_string())?;
+ let result=std::io::copy(&mut src,&mut out);
+ drop(out);
+ let digest= result.and_then(|_|crate::ops::compute_sha256_hex_with_progress(&tmp,None));
+ if !digest.is_ok_and(|d|known_release(&d)){
+ let _=std::fs::remove_file(tmp);
+ return Err(crate::lang::t("Неизвестная сборка. Откат отменён","Unrecognized build. Rollback cancelled").into())
+ }
+ let mut args=vec!["--background".into()];if shell{args.push("--shell-mode".into())}
+ Ok((tmp,args))
+}
+fn known_release(hash:&str)->bool{
+ include_str!("previous.sha256").lines().any(|line|line.split_ascii_whitespace().next()==Some(hash))
+}
+#[test]
+fn rejects_unknown_backups(){
+ assert!(!known_release(""));assert!(!known_release(&"0".repeat(64)));
+ assert!(known_release("dce243b96e8a96bd4ce6fddd8321a7f58d091227853f499620e2eef5d80c11c8"));
+}
+
+/// Keep one backup for a verified manual rollback.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        for ext in ["exe.old", "exe.new"] {
-            let p = exe.with_extension(ext);
+        {
+            let p = exe.with_extension("exe.new");
             if p.exists() {
                 let _ = std::fs::remove_file(p);
             }
@@ -89,7 +115,7 @@ pub fn download_and_stage_update(
         return Err("Скачанный файл повреждён или не является исполняемым PE".to_string());
     }
 
-    // Verify SHA-256 against release SHA256SUMS.txt (fail-closed when checksums URL is present)
+    if info.checksums_url.is_none(){return Err("Missing SHA256SUMS.txt".into())}
     if let Some(ref sums_url) = info.checksums_url {
         let (s_host, s_path) = split_https_url(sums_url)
             .ok_or_else(|| "Некорректный URL контрольных сумм SHA256SUMS.txt".to_string())?;

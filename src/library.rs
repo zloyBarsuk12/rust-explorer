@@ -13,7 +13,7 @@ pub struct Library {
 static DATA: LazyLock<RwLock<Library>> = LazyLock::new(Default::default);
 fn file() -> Option<PathBuf> {
     Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
+        PathBuf::from(crate::lang::base()?)
             .join("rust-explorer")
             .join("library.txt"),
     )

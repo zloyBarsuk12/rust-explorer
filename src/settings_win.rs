@@ -226,7 +226,7 @@ pub fn create_settings_window(
         CreateWindowExW(
             WS_EX_APPWINDOW,
             cls,
-            w!("Настройки Rust Shell"),
+            crate::lang::wide(w!("Настройки Rust Shell"),w!("Rust Shell Settings")),
             WS_POPUP,
             x,
             y,
@@ -610,8 +610,8 @@ impl SettingsWinState {
             target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 8.0, radiusY: 8.0 }, &b_accent, 1.0, None);
         }
         self.draw_str(&target, "R", &center_fmt, badge_r, &b_accent);
-        self.draw_str(&target, "Настройки Rust Shell", &title_fmt, D2D_RECT_F { left: 52.0, top: 8.0, right: w - 60.0, bottom: 28.0 }, &b_text);
-        self.draw_str(&target, concat!("Cosmic Glass · v", env!("CARGO_PKG_VERSION"), " · независимое окно настроек"), &sub_fmt, D2D_RECT_F { left: 52.0, top: 27.0, right: w - 60.0, bottom: 45.0 }, &b_muted);
+        self.draw_str(&target, crate::lang::t("Настройки Rust Shell","Rust Shell Settings"), &title_fmt, D2D_RECT_F { left: 52.0, top: 8.0, right: w - 60.0, bottom: 28.0 }, &b_text);
+        self.draw_str(&target, &format!("Cosmic Glass · v{}{}", env!("CARGO_PKG_VERSION"), crate::lang::t(" · независимое окно настроек"," · settings window")), &sub_fmt, D2D_RECT_F { left: 52.0, top: 27.0, right: w - 60.0, bottom: 45.0 }, &b_muted);
 
         let close_r = D2D_RECT_F { left: w - 42.0, top: 12.0, right: w - 14.0, bottom: 40.0 };
         let close_i = self.hits.len();
@@ -626,12 +626,12 @@ impl SettingsWinState {
 
         // Left Sidebar Navigation (6 Fluent sections)
         let nav_items = [
-            "Внешний вид",
-            "Панель и Трей",
-            "Рабочий стол",
+            crate::lang::t("Внешний вид","Appearance"),
+            crate::lang::t("Панель и Трей","Taskbar & tray"),
+            crate::lang::t("Рабочий стол","Desktop"),
             "Fan Control",
-            "Клавиши и Шот",
-            "Система",
+            crate::lang::t("Клавиши и Шот","Keys & Shot"),
+            crate::lang::t("Система","System"),
         ];
         for (i, lbl) in nav_items.iter().enumerate() {
             let ny = HDR_H + 14.0 + (i as f32) * 42.0;
@@ -674,7 +674,7 @@ impl SettingsWinState {
         match self.active_tab {
             // 0: Внешний вид
             0 => {
-                self.draw_str(&target, "Внешний вид и стекло DWM", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Внешний вид и стекло DWM","Appearance and DWM glass"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 32.0;
 
                 // 5 Theme Swatch Cards
@@ -714,7 +714,7 @@ impl SettingsWinState {
                 cy += 68.0;
 
                 // DWM Backdrop Material
-                self.draw_str(&target, "Материал стекла DWM:", &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + 170.0, bottom: cy + 32.0 }, &b_muted);
+                self.draw_str(&target, crate::lang::t("Материал стекла DWM:","DWM material"), &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + 170.0, bottom: cy + 32.0 }, &b_muted);
                 let bw = (cw - 170.0 - 12.0) / 3.0;
                 for (i, bd) in [BackdropMode::Acrylic, BackdropMode::Mica, BackdropMode::MicaAlt].into_iter().enumerate() {
                     let bx = cx + 170.0 + (i as f32) * (bw + 6.0);
@@ -732,17 +732,17 @@ impl SettingsWinState {
                 // Sliders
                 let op_ratio = 1.0 - self.settings.taskbar_opacity.clamp(0.0, 1.0);
                 let op_str = format!("{:.0}%", op_ratio * 100.0);
-                self.draw_slider_row(&target, cx, cy, cw, "Прозрачность стекла (таскбар, виджеты и окна)", &op_str, op_ratio, SliderKind::Opacity);
+                self.draw_slider_row(&target, cx, cy, cw, crate::lang::t("Прозрачность стекла (таскбар, виджеты и окна)","Glass opacity (taskbar, widgets and windows)"), &op_str, op_ratio, SliderKind::Opacity);
                 cy += 62.0;
 
                 let fs_ratio = (self.settings.font_scale - 0.85) / (1.50 - 0.85);
                 let fs_str = format!("{:.0}%", self.settings.font_scale * 100.0);
-                self.draw_slider_row(&target, cx, cy, cw, "Масштаб шрифта интерфейса", &fs_str, fs_ratio, SliderKind::FontScale);
+                self.draw_slider_row(&target, cx, cy, cw, crate::lang::t("Масштаб шрифта интерфейса","Interface font size"), &fs_str, fs_ratio, SliderKind::FontScale);
                 cy += 62.0;
 
                 let is_ratio = (self.settings.icon_scale - 0.85) / (1.65 - 0.85);
                 let is_str = format!("{:.0}%", self.settings.icon_scale * 100.0);
-                self.draw_slider_row(&target, cx, cy, cw, "Размер иконок панели задач и проводника", &is_str, is_ratio, SliderKind::IconScale);
+                self.draw_slider_row(&target, cx, cy, cw, crate::lang::t("Размер иконок панели задач и проводника","Taskbar and file icon size"), &is_str, is_ratio, SliderKind::IconScale);
                 cy += 62.0;
 
                 self.draw_toggle_row(
@@ -750,8 +750,8 @@ impl SettingsWinState {
                     cx,
                     cy,
                     cw,
-                    "Показывать скрытые и системные файлы",
-                    "Отображать скрытые папки и файлы в окне Rust Explorer",
+                    crate::lang::t("Показывать скрытые и системные файлы","Show hidden and system files"),
+                    crate::lang::t("Отображать скрытые папки и файлы в окне Rust Explorer","Include hidden files and folders in Rust Explorer"),
                     self.settings.show_hidden,
                     SwAction::ToggleShowHidden,
                 );
@@ -759,14 +759,14 @@ impl SettingsWinState {
 
             // 1: Панель и Трей
             1 => {
-                self.draw_str(&target, "Панель задач (Rust Taskbar) и виджеты", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Панель задач (Rust Taskbar) и виджеты","Rust Taskbar and widgets"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 32.0;
 
                 let hw = (cw - 8.0) * 0.5;
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 },
-                    "Во всю ширину (Fluent)",
+                    crate::lang::t("Во всю ширину (Fluent)","Full width (Fluent)"),
                     self.settings.taskbar_style == TaskbarStyle::FullWidth,
                     false,
                     SwAction::SetTaskbarStyle(TaskbarStyle::FullWidth),
@@ -774,36 +774,36 @@ impl SettingsWinState {
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 },
-                    "Плавающий док по центру",
+                    crate::lang::t("Плавающий док по центру","Centered floating dock"),
                     self.settings.taskbar_style == TaskbarStyle::FloatingDock,
                     false,
                     SwAction::SetTaskbarStyle(TaskbarStyle::FloatingDock),
                 );
                 cy += 44.0;
 
-                self.draw_toggle_row(&target, cx, cy, cw, "Включить Rust Taskbar", "Отображать собственную стеклянную панель задач", self.settings.taskbar_enabled, SwAction::ToggleTaskbarEnabled);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Включить Rust Taskbar","Enable Rust Taskbar"), crate::lang::t("Отображать собственную стеклянную панель задач","Show custom glass taskbar"), self.settings.taskbar_enabled, SwAction::ToggleTaskbarEnabled);
                 cy += 58.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Компактные иконки (Win 11)", "Группировка иконок приложений по центру без подписей", self.settings.taskbar_compact, SwAction::ToggleTaskbarCompact);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Компактные иконки (Win 11)","Compact icons (Win 11)"), crate::lang::t("Группировка иконок приложений по центру без подписей","Center app icons without labels"), self.settings.taskbar_compact, SwAction::ToggleTaskbarCompact);
                 cy += 58.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Скрыть штатную панель Windows", "Убирает стандартный таскбар explorer.exe", self.settings.hide_windows_taskbar, SwAction::ToggleHideWinTaskbar);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Скрыть штатную панель Windows","Hide Windows taskbar"), crate::lang::t("Убирает стандартный таскбар explorer.exe","Hide the explorer.exe taskbar"), self.settings.hide_windows_taskbar, SwAction::ToggleHideWinTaskbar);
                 cy += 58.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Виджет температур и Fan Control на панели", "Показывает °C / RPM и открывает пульт охлаждения", self.settings.widget_thermal, SwAction::ToggleWidgetThermal);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет температур и Fan Control на панели","Temperature and Fan Control widget"), crate::lang::t("Показывает °C / RPM и открывает пульт охлаждения","Show °C and RPM and open cooling controls"), self.settings.widget_thermal, SwAction::ToggleWidgetThermal);
                 cy += 60.0;
 
                 // Compact row of 4 additional taskbar widgets
                 let w4 = (cw - 18.0) / 4.0;
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + w4, bottom: cy + 34.0 }, if self.settings.widget_cpu_ram { "✓ CPU + ОЗУ" } else { "CPU + ОЗУ" }, self.settings.widget_cpu_ram, false, SwAction::ToggleWidgetCpuRam);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 + 6.0, top: cy, right: cx + w4 * 2.0 + 6.0, bottom: cy + 34.0 }, if self.settings.widget_media { "✓ Медиа" } else { "Медиа" }, self.settings.widget_media, false, SwAction::ToggleWidgetMedia);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 2.0 + 12.0, top: cy, right: cx + w4 * 3.0 + 12.0, bottom: cy + 34.0 }, if self.settings.widget_weather { "✓ Погода" } else { "Погода" }, self.settings.widget_weather, false, SwAction::ToggleWidgetWeather);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 3.0 + 18.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_periph_battery { "✓ Батареи" } else { "Батареи" }, self.settings.widget_periph_battery, false, SwAction::ToggleWidgetPeriphBattery);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + w4, bottom: cy + 34.0 }, if self.settings.widget_cpu_ram { crate::lang::t("✓ CPU + ОЗУ","✓ CPU + RAM") } else { crate::lang::t("CPU + ОЗУ","CPU + RAM") }, self.settings.widget_cpu_ram, false, SwAction::ToggleWidgetCpuRam);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 + 6.0, top: cy, right: cx + w4 * 2.0 + 6.0, bottom: cy + 34.0 }, if self.settings.widget_media { crate::lang::t("✓ Медиа","✓ Media") } else { crate::lang::t("Медиа","Media") }, self.settings.widget_media, false, SwAction::ToggleWidgetMedia);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 2.0 + 12.0, top: cy, right: cx + w4 * 3.0 + 12.0, bottom: cy + 34.0 }, if self.settings.widget_weather { crate::lang::t("✓ Погода","✓ Weather") } else { crate::lang::t("Погода","Weather") }, self.settings.widget_weather, false, SwAction::ToggleWidgetWeather);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 3.0 + 18.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_periph_battery { crate::lang::t("✓ Батареи","✓ Batteries") } else { crate::lang::t("Батареи","Batteries") }, self.settings.widget_periph_battery, false, SwAction::ToggleWidgetPeriphBattery);
                 cy += 48.0;
 
                 // Taskbar icon block dividers card
-                self.draw_str(&target, "Разделители блоков значков на панели задач", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Разделители блоков значков на панели задач","Taskbar icon separators"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 22.0;
                 self.draw_str(
                     &target,
-                    "ПКМ по значку или панели → «Разделитель», перетаскивайте мышью, СКМ — удалить",
+                    crate::lang::t("ПКМ по значку или панели → «Разделитель», перетаскивайте мышью, СКМ — удалить","Right-click the taskbar to add, drag to move, middle-click to remove"),
                     &sub_fmt,
                     D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 18.0 },
                     &b_muted,
@@ -813,7 +813,7 @@ impl SettingsWinState {
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 },
-                    "➕ Добавить разделитель",
+                    crate::lang::t("➕ Добавить разделитель","➕ Add separator"),
                     true,
                     false,
                     SwAction::AddTaskbarDivider,
@@ -821,7 +821,7 @@ impl SettingsWinState {
                 let clear_lbl = if div_cnt > 0 {
                     format!("🗑 Убрать разделители ({})", div_cnt)
                 } else {
-                    "Разделителей пока нет".to_string()
+                    crate::lang::t("Разделителей пока нет","No separators yet").to_string()
                 };
                 self.draw_pill_btn(
                     &target,
@@ -835,10 +835,10 @@ impl SettingsWinState {
 
             // 2: Рабочий стол (Значки и Виджеты)
             2 => {
-                self.draw_str(&target, "Расположение значков рабочего стола", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Расположение значков рабочего стола","Desktop icon layout"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 22.0;
                 let layout_info = crate::desktop_icons::saved_layout_summary();
-                let has_saved = layout_info.starts_with("Сохранено:");
+                let has_saved = layout_info.starts_with(crate::lang::t("Сохранено:","Saved"));
                 self.draw_str(
                     &target,
                     &layout_info,
@@ -852,7 +852,7 @@ impl SettingsWinState {
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 },
-                    "💾 Сохранить значки",
+                    crate::lang::t("💾 Сохранить значки","💾 Save layout"),
                     true,
                     false,
                     SwAction::SaveDesktopIcons,
@@ -860,7 +860,7 @@ impl SettingsWinState {
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 },
-                    "↺ Восстановить значки",
+                    crate::lang::t("↺ Восстановить значки","↺ Restore layout"),
                     has_saved,
                     false,
                     SwAction::RestoreDesktopIcons,
@@ -872,31 +872,31 @@ impl SettingsWinState {
                     cx,
                     cy,
                     cw,
-                    "Авто-восстановление значков (старт / RDP)",
-                    "Возвращает значки на места при загрузке и возврате к разрешению монитора",
+                    crate::lang::t("Авто-восстановление значков (старт / RDP)","Restore icons at startup and after RDP"),
+                    crate::lang::t("Возвращает значки на места при загрузке и возврате к разрешению монитора","Restore icons on startup and after resolution changes"),
                     self.settings.auto_restore_desktop_icons,
                     SwAction::ToggleAutoRestoreDesktopIcons,
                 );
                 cy += 62.0;
 
-                self.draw_str(&target, "Стеклянные виджеты на рабочем столе", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Стеклянные виджеты на рабочем столе","Glass desktop widgets"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 28.0;
 
-                self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Часы, дата и аптайм»", "Крупные часы, текущая дата и время работы ПК", self.settings.desk_widget_clock, SwAction::ToggleDeskClock);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Часы, дата и аптайм»","Clock, date and uptime"), crate::lang::t("Крупные часы, текущая дата и время работы ПК","Large clock, current date and system uptime"), self.settings.desk_widget_clock, SwAction::ToggleDeskClock);
                 cy += 56.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Монитор железа»", "CPU %, GPU °C/%, ОЗУ, обороты вентиляторов и профиль Fan Control", self.settings.desk_widget_hw, SwAction::ToggleDeskHw);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Монитор железа»","Hardware monitor"), crate::lang::t("CPU %, GPU °C/%, ОЗУ, обороты вентиляторов и профиль Fan Control","CPU %, GPU °C/%, RAM, fan speeds and Fan Control profile"), self.settings.desk_widget_hw, SwAction::ToggleDeskHw);
                 cy += 56.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Виджет «Диски» (C:, D:…)", "Свободное место на накопителях — клик открывает диск в Explorer", self.settings.desk_widget_drives, SwAction::ToggleDeskDrives);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Диски» (C:, D:…)","Drives (C:, D:…)"), crate::lang::t("Свободное место на накопителях — клик открывает диск в Explorer","Show free space and click to open a drive"), self.settings.desk_widget_drives, SwAction::ToggleDeskDrives);
                 cy += 56.0;
-                self.draw_toggle_row(&target, cx, cy, cw, "Закрепить позиции виджетов", "Блокирует перетаскивание, чтобы случайно не сдвинуть карточки", self.settings.desk_widgets_locked, SwAction::ToggleDeskLocked);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Закрепить позиции виджетов","Lock widgets"), crate::lang::t("Блокирует перетаскивание, чтобы случайно не сдвинуть карточки","Prevent dragging widgets by accident"), self.settings.desk_widgets_locked, SwAction::ToggleDeskLocked);
                 cy += 60.0;
 
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + 240.0, bottom: cy + 34.0 }, "Сбросить позиции виджетов", false, false, SwAction::ResetDeskPositions);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + 240.0, bottom: cy + 34.0 }, crate::lang::t("Сбросить позиции виджетов","Reset widget positions"), false, false, SwAction::ResetDeskPositions);
             }
 
             // 3: Fan Control
             3 => {
-                self.draw_str(&target, "Охлаждение и интеграция с Fan Control", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Охлаждение и интеграция с Fan Control","Cooling and Fan Control"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 32.0;
 
                 let snap = get_snapshot();
@@ -906,22 +906,22 @@ impl SettingsWinState {
                     target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: st_r, radiusX: 11.0, radiusY: 11.0 }, if snap.fancontrol_running { &b_success } else { &b_border }, 1.0, None);
                 }
                 let st_title = if snap.dataserver_connected {
-                    "● Fan Control + DataServer активны"
+                    crate::lang::t("● Fan Control + DataServer активны","● Fan Control and DataServer are active")
                 } else if snap.fancontrol_running {
-                    "● FanControl.exe запущен и подключён"
+                    crate::lang::t("● FanControl.exe запущен и подключён","● FanControl.exe is connected")
                 } else if snap.fancontrol_exe.is_some() {
-                    "○ FanControl.exe найден (можно запускать профили)"
+                    crate::lang::t("○ FanControl.exe найден (можно запускать профили)","○ FanControl.exe found, profiles available")
                 } else {
-                    "○ FanControl.exe не найден автоматически"
+                    crate::lang::t("○ FanControl.exe не найден автоматически","○ FanControl.exe not detected")
                 };
                 let st_sub = snap
                     .fancontrol_exe
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Запустите FanControl.exe — Rust Shell подхватит путь автоматически".to_string());
+                    .unwrap_or_else(|| crate::lang::t("Запустите FanControl.exe — Rust Shell подхватит путь автоматически","Launch FanControl.exe for automatic detection").to_string());
                 self.draw_str(&target, st_title, &text_fmt, D2D_RECT_F { left: cx + 14.0, top: cy + 10.0, right: cx + cw - 120.0, bottom: cy + 32.0 }, if snap.fancontrol_running { &b_success } else { &b_text });
                 self.draw_str(&target, &st_sub, &sub_fmt, D2D_RECT_F { left: cx + 14.0, top: cy + 34.0, right: cx + cw - 120.0, bottom: cy + 56.0 }, &b_muted);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + cw - 110.0, top: cy + 18.0, right: cx + cw - 12.0, bottom: cy + 50.0 }, "Сканир.", false, false, SwAction::RescanFanControl);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + cw - 110.0, top: cy + 18.0, right: cx + cw - 12.0, bottom: cy + 50.0 }, crate::lang::t("Сканир.","Scan"), false, false, SwAction::RescanFanControl);
                 cy += 78.0;
 
                 // Live Sensor summary
@@ -937,11 +937,11 @@ impl SettingsWinState {
                 cy += 30.0;
 
                 // Discovered Profiles
-                self.draw_str(&target, "Найденные профили Fan Control (мгновенное переключение -c):", &text_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Найденные профили Fan Control (мгновенное переключение -c):","Fan Control profiles (instant switch via -c)"), &text_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 28.0;
 
                 if snap.profiles.is_empty() {
-                    self.draw_str(&target, "Файлы .json в папке Configurations пока не найдены.", &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_muted);
+                    self.draw_str(&target, crate::lang::t("Файлы .json в папке Configurations пока не найдены.","No JSON files found in Configurations"), &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_muted);
                     cy += 34.0;
                 } else {
                     let pw = (cw - 8.0) * 0.5;
@@ -965,15 +965,15 @@ impl SettingsWinState {
                 }
 
                 let hw = (cw - 8.0) * 0.5;
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 }, "Открыть окно Fan Control", false, false, SwAction::OpenFanControlUi);
-                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, "Установить плагин DataServer", !snap.dataserver_connected, false, SwAction::InstallDataServerPlugin);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + hw, bottom: cy + 34.0 }, crate::lang::t("Открыть окно Fan Control","Open Fan Control"), false, false, SwAction::OpenFanControlUi);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, crate::lang::t("Установить плагин DataServer","Install DataServer plugin"), !snap.dataserver_connected, false, SwAction::InstallDataServerPlugin);
                 cy += 44.0;
                 let tip_str = if !snap.plugin_status.is_empty() {
                     snap.plugin_status.clone()
                 } else if snap.dataserver_connected {
-                    "✓ FanControl.DataServer (порт 8765) подключён — датчики и вентиляторы активны.".to_string()
+                    crate::lang::t("✓ FanControl.DataServer (порт 8765) подключён — датчики и вентиляторы активны.","✓ FanControl.DataServer connected on port 8765. Sensors and fans active.").to_string()
                 } else if snap.hwinfo_connected {
-                    "✓ HWiNFO Shared Memory подключён — температуры CPU и обороты RPM активны.".to_string()
+                    crate::lang::t("✓ HWiNFO Shared Memory подключён — температуры CPU и обороты RPM активны.","✓ HWiNFO Shared Memory connected. CPU temperature and fans active.").to_string()
                 } else {
                     "Для температур CPU и всех корпусных RPM: нажмите «Установить плагин DataServer» или включите Shared Memory в HWiNFO.".to_string()
                 };
@@ -988,25 +988,25 @@ impl SettingsWinState {
 
             // 4: Клавиши и Шот
             4 => {
-                self.draw_str(&target, "Горячие клавиши, Punto Switcher и Rust Shot", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Горячие клавиши, Punto Switcher и Rust Shot","Shortcuts, Punto Switcher and Rust Shot"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 24.0;
-                self.draw_str(&target, "Кликните по клавише, чтобы записать свою комбинацию (Esc — сбросить)", &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 20.0 }, &b_muted);
+                self.draw_str(&target, crate::lang::t("Кликните по клавише, чтобы записать свою комбинацию (Esc — сбросить)","Click a shortcut to record a new one (Esc to reset)"), &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 20.0 }, &b_muted);
                 cy += 28.0;
 
                 let hk_rows = [
                     (
                         1u8,
-                        "Смена раскладки клавиатуры",
+                        crate::lang::t("Смена раскладки клавиатуры","Switch keyboard layout"),
                         format_hotkey_label(self.settings.layout_hotkey_mods, self.settings.layout_hotkey_vk, "Win+Space"),
                     ),
                     (
                         2u8,
-                        "Перевод слова / выделения (Punto)",
+                        crate::lang::t("Перевод слова / выделения (Punto)","Convert word or selection (Punto)"),
                         format_hotkey_label(self.settings.punto_hotkey_mods, self.settings.punto_hotkey_vk, "Pause"),
                     ),
                     (
                         3u8,
-                        "Скриншот области (Rust Shot)",
+                        crate::lang::t("Скриншот области (Rust Shot)","Capture area (Rust Shot)"),
                         format_hotkey_label(self.settings.shot_hotkey_mods, self.settings.shot_hotkey_vk, "PrtSc"),
                     ),
                 ];
@@ -1018,7 +1018,7 @@ impl SettingsWinState {
                         target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &b_border, 1.0, None);
                     }
                     self.draw_str(&target, title, &text_fmt, D2D_RECT_F { left: cx + 14.0, top: cy, right: cx + cw - 150.0, bottom: cy + 48.0 }, &b_text);
-                    let lbl = if self.recording_hotkey == Some(id) { "Нажмите...".to_string() } else { key_lbl };
+                    let lbl = if self.recording_hotkey == Some(id) { crate::lang::t("Нажмите...","Press…").to_string() } else { key_lbl };
                     self.draw_pill_btn(
                         &target,
                         D2D_RECT_F { left: cx + cw - 142.0, top: cy + 9.0, right: cx + cw - 12.0, bottom: cy + 39.0 },
@@ -1035,8 +1035,8 @@ impl SettingsWinState {
                     cx,
                     cy,
                     cw,
-                    "Punto авто-переключение раскладки",
-                    "Автоматически исправляет слова, набранные не в той раскладке (RU ↔ EN)",
+                    crate::lang::t("Punto авто-переключение раскладки","Punto automatic layout"),
+                    crate::lang::t("Автоматически исправляет слова, набранные не в той раскладке (RU ↔ EN)","Fix words typed in the wrong keyboard layout (RU ↔ EN)"),
                     self.settings.punto_auto,
                     SwAction::TogglePuntoAuto,
                 );
@@ -1044,7 +1044,7 @@ impl SettingsWinState {
 
                 self.draw_str(
                     &target,
-                    "Системные:  Win+E (Проводник)  ·  Win+D (Рабочий стол)  ·  Ctrl+Alt+Shift+R (Откат)",
+                    crate::lang::t("Системные:  Win+E (Проводник)  ·  Win+D (Рабочий стол)  ·  Ctrl+Alt+Shift+R (Откат)","Win+E (Explorer)  ·  Win+D (Desktop)  ·  Ctrl+Alt+Shift+R (Restore Windows)"),
                     &sub_fmt,
                     D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 },
                     &b_muted,
@@ -1053,7 +1053,7 @@ impl SettingsWinState {
 
             // 5: Система и Обновления
             _ => {
-                self.draw_str(&target, "Запуск, права Администратора и обновления", &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                self.draw_str(&target, crate::lang::t("Запуск, права Администратора и обновления","Startup, administrator privileges and updates"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 32.0;
 
                 self.draw_toggle_row(
@@ -1061,8 +1061,8 @@ impl SettingsWinState {
                     cx,
                     cy,
                     cw,
-                    "Тихий запуск в режиме Shell (не показывать Explorer)",
-                    "При установке, обновлении и старте Windows открываются только таскбар и виджеты",
+                    crate::lang::t("Тихий запуск в режиме Shell (не показывать Explorer)","Start shell silently"),
+                    crate::lang::t("При установке, обновлении и старте Windows открываются только таскбар и виджеты","Show only the taskbar and widgets after install, update and sign-in"),
                     self.settings.silent_shell_start,
                     SwAction::ToggleSilentShellStart,
                 );
@@ -1075,14 +1075,14 @@ impl SettingsWinState {
                         wd_restarts
                     )
                 } else {
-                    "Скрывает штатный таскбар и мягко перезапускает зависший explorer.exe без потери значков".to_string()
+                    crate::lang::t("Скрывает штатный таскбар и мягко перезапускает зависший explorer.exe без потери значков","Hide Windows taskbar and restart unresponsive Explorer while preserving icons").to_string()
                 };
                 self.draw_toggle_row(
                     &target,
                     cx,
                     cy,
                     cw,
-                    "Автоконтроль explorer.exe",
+                    crate::lang::t("Автоконтроль explorer.exe","Monitor explorer.exe"),
                     &wd_sub,
                     self.settings.explorer_watchdog,
                     SwAction::ToggleExplorerWatchdog,
@@ -1094,8 +1094,8 @@ impl SettingsWinState {
                     cx,
                     cy,
                     cw,
-                    "Автопроверка обновлений GitHub",
-                    "Автоматически ищет новые релизы и проверяет SHA-256 контрольную сумму",
+                    crate::lang::t("Автопроверка обновлений GitHub","Automatically check GitHub for updates"),
+                    crate::lang::t("Автоматически ищет новые релизы и проверяет SHA-256 контрольную сумму","Check new releases and verify SHA-256 checksums"),
                     self.settings.auto_check_updates,
                     SwAction::ToggleAutoUpdates,
                 );
@@ -1114,9 +1114,9 @@ impl SettingsWinState {
 
                 let hw = (cw - 8.0) * 0.5;
                 let admin_lbl = if is_process_elevated() {
-                    "✓ Запущено от Администратора"
+                    crate::lang::t("✓ Запущено от Администратора","✓ Running as administrator")
                 } else {
-                    "Перезапустить от Админа (UAC)"
+                    crate::lang::t("Перезапустить от Админа (UAC)","Restart as admin (UAC)")
                 };
                 self.draw_pill_btn(
                     &target,
@@ -1129,7 +1129,7 @@ impl SettingsWinState {
                 self.draw_pill_btn(
                     &target,
                     D2D_RECT_F { left: cx + hw + 8.0, top: cy, right: cx + cw, bottom: cy + 38.0 },
-                    "Откатить Shell (explorer.exe)",
+                    crate::lang::t("Откатить Shell (explorer.exe)","Restore Windows shell"),
                     false,
                     true,
                     SwAction::RollbackShell,

@@ -8,47 +8,47 @@ use windows::Win32::{
 pub(super) fn tools(q: &str) -> Vec<Row> {
     let mut out = vec![];
     for (title, action) in [
-        ("Аудио · громкость приложений", Action::Query(":audio ")),
+        (crate::lang::t("Аудио · громкость приложений","Audio · app volume"), Action::Query(":audio ")),
         (
-            "Микшер и устройства Windows",
+            crate::lang::t("Микшер и устройства Windows","Windows mixer and devices"),
             Action::Web("ms-settings:apps-volume".into()),
         ),
-        ("Аудиоустройства", Action::Web("ms-settings:sound".into())),
-        ("Сеть · график и скорость", Action::Query(":net")),
+        (crate::lang::t("Аудиоустройства","Audio devices"), Action::Web("ms-settings:sound".into())),
+        (crate::lang::t("Сеть · график и скорость","Network · graph and speed"), Action::Query(":net")),
         (
-            "Сеть · трафик приложений в мониторе ресурсов",
+            crate::lang::t("Сеть · трафик приложений в мониторе ресурсов","Network · app traffic in Resource Monitor"),
             Action::System("resmon.exe", ""),
         ),
-        ("Диспетчер · процессы по памяти", Action::Query(":tasks ")),
+        (crate::lang::t("Диспетчер · процессы по памяти","Tasks · processes by memory"), Action::Query(":tasks ")),
         (
-            "Управление автозагрузкой",
+            crate::lang::t("Управление автозагрузкой","Startup apps"),
             Action::Web("ms-settings:startupapps".into()),
         ),
         (
-            "Параметры мониторов",
+            crate::lang::t("Параметры мониторов","Display settings"),
             Action::Web("ms-settings:display".into()),
         ),
         (
-            "Экраны · расширить",
+            crate::lang::t("Экраны · расширить","Extend displays"),
             Action::System("DisplaySwitch.exe", "/extend"),
         ),
         (
-            "Экраны · дублировать",
+            crate::lang::t("Экраны · дублировать","Duplicate displays"),
             Action::System("DisplaySwitch.exe", "/clone"),
         ),
         (
-            "Экраны · только основной",
+            crate::lang::t("Экраны · только основной","Primary display only"),
             Action::System("DisplaySwitch.exe", "/internal"),
         ),
         (
-            "Экраны · только внешний",
+            crate::lang::t("Экраны · только внешний","External display only"),
             Action::System("DisplaySwitch.exe", "/external"),
         ),
         (
-            "Уведомления и режим «Не беспокоить»",
+            crate::lang::t("Уведомления и режим «Не беспокоить»","Notifications and Do Not Disturb"),
             Action::Web("ms-settings:notifications".into()),
         ),
-        ("Переключатель окон", Action::Query("@")),
+        (crate::lang::t("Переключатель окон","Window switcher"), Action::Query("@")),
     ] {
         if find::fuzzy(title, q) {
             out.push(Row(title.into(), action));

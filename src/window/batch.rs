@@ -7,13 +7,13 @@ struct Change {
 }
 fn plan(base: &Path, items: &[PathBuf], rule: &str, create: bool) -> Outcome<Vec<Change>> {
     if rule.len() > 2048 || !base.is_absolute() {
-        return Err("Проверьте папку и длину правила".into());
+        return Err(crate::lang::t("Проверьте папку и длину правила","Check folder and rule length").into());
     }
     let mut output = vec![];
     let mut unique = HashSet::new();
     let mut add = |src: Option<&Path>, name: &str| -> Outcome<()> {
         if output.len() >= 1000 {
-            return Err("За один раз доступно 1000 изменений".into());
+            return Err(crate::lang::t("За один раз доступно 1000 изменений","Up to 1000 changes at once").into());
         }
         let valid = validate_entry_name_ru(name).map_err(str::to_string)?;
         if valid != name || name.encode_utf16().count() > 255 {
@@ -29,7 +29,7 @@ fn plan(base: &Path, items: &[PathBuf], rule: &str, create: bool) -> Outcome<Vec
         let src = if let Some(path) = src {
             Some((
                 path.to_owned(),
-                crate::history::stamp(path).ok_or("Недоступный объект или ссылка")?,
+                crate::history::stamp(path).ok_or(crate::lang::t("Недоступный объект или ссылка","Item missing or link"))?,
             ))
         } else {
             None
@@ -54,17 +54,17 @@ fn plan(base: &Path, items: &[PathBuf], rule: &str, create: bool) -> Outcome<Vec
                     .build()
                     .map_err(|e| e.to_string())?,
             ),
-            Some(("", _)) => return Err("Укажите строку поиска".into()),
+            Some(("", _)) => return Err(crate::lang::t("Укажите строку поиска","Enter search text").into()),
             _ => None,
         };
         for (i, p) in items.iter().enumerate() {
             if p.parent() != Some(base) {
-                return Err("Выберите объекты в одной папке".into());
+                return Err(crate::lang::t("Выберите объекты в одной папке","Select items in the same folder").into());
             }
             let original = p
                 .file_name()
                 .and_then(|v| v.to_str())
-                .ok_or("Недоступное имя")?;
+                .ok_or(crate::lang::t("Недоступное имя","Name unavailable"))?;
             let (stem, suffix) = if p.is_dir() {
                 (original, String::new())
             } else {
@@ -94,14 +94,14 @@ fn plan(base: &Path, items: &[PathBuf], rule: &str, create: bool) -> Outcome<Vec
         }
     }
     if output.is_empty() {
-        return Err("Нет изменений".into());
+        return Err(crate::lang::t("Нет изменений","No changes").into());
     }
     Ok(output)
 }
 impl AppState {
     pub(super) fn batch(&mut self, hwnd: HWND, rule: &str, create: bool) {
         if self.active_file_op.is_some() {
-            return self.show_toast(hwnd, "Дождитесь окончания операции");
+            return self.show_toast(hwnd, crate::lang::t("Дождитесь окончания операции","Wait for operation to finish"));
         }
         let items = self.selected_paths();
         let dir = self.pane().saved_path.clone();
@@ -110,9 +110,9 @@ impl AppState {
         self.launch_bg_file_op(
             hwnd,
             if create {
-                "Создание папок"
+                crate::lang::t("Создание папок","Creating folders")
             } else {
-                "Пакетное переименование"
+                crate::lang::t("Пакетное переименование","Batch rename")
             },
             true,
             true,
@@ -153,12 +153,12 @@ impl AppState {
                             MessageBoxW(
                                 hwnd,
                                 &windows::core::HSTRING::from(text),
-                                w!("Предпросмотр изменений"),
+                                crate::lang::wide(w!("Предпросмотр изменений"),w!("Preview changes")),
                                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                             )
                         } != IDYES
                     {
-                        return stop("Изменения отменены".into());
+                        return stop(crate::lang::t("Изменения отменены","Changes cancelled").into());
                     }
                 }
                 let mut count = 0;
@@ -188,7 +188,7 @@ impl AppState {
                         count,
                         changes.len(),
                         if count < changes.len() {
-                            " · остановлено"
+                            crate::lang::t(" · остановлено"," · stopped")
                         } else {
                             ""
                         }

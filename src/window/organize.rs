@@ -1,13 +1,13 @@
 use super::*;
 use crate::library;
-const COLORS: [&str; 6] = [
-    "Без метки",
-    "Синий",
-    "Зелёный",
-    "Жёлтый",
-    "Красный",
-    "Фиолетовый",
-];
+fn colors()->[&'static str; 6] { [
+    crate::lang::t("Без метки","No tag"),
+    crate::lang::t("Синий","Blue"),
+    crate::lang::t("Зелёный","Green"),
+    crate::lang::t("Жёлтый","Yellow"),
+    crate::lang::t("Красный","Red"),
+    crate::lang::t("Фиолетовый","Purple"),
+]}
 impl AppState {
     pub(super) unsafe fn organize(&mut self, hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -27,10 +27,10 @@ impl AppState {
                 menu
             }
         };
-        let tags = submenu("Метка выделенных объектов");
-        let filter = submenu("Отбор по метке");
-        let queries = submenu("Умные папки");
-        let commands = submenu("Команды панели");
+        let tags = submenu(crate::lang::t("Метка выделенных объектов","Tag selection"));
+        let filter = submenu(crate::lang::t("Отбор по метке","Filter by tag"));
+        let queries = submenu(crate::lang::t("Умные папки","Smart folders"));
+        let commands = submenu(crate::lang::t("Команды панели","Toolbar commands"));
         let add = |id: usize, label: &str, on: bool| {
             if id == 0 {
                 return;
@@ -57,28 +57,28 @@ impl AppState {
             );
         };
         let lib = library::read();
-        add(0, "Метка выделенных объектов", false);
-        for (i, c) in COLORS.iter().enumerate() {
+        add(0, crate::lang::t("Метка выделенных объектов","Tag selection"), false);
+        for (i, c) in colors().iter().enumerate() {
             add(i + 1, c, false)
         }
-        add(0, "Показать в папке", false);
-        for (i, c) in COLORS.iter().enumerate() {
-            add(10 + i, if i == 0 { "Все объекты" } else { c }, false)
+        add(0, crate::lang::t("Показать в папке","Show in folder"), false);
+        for (i, c) in colors().iter().enumerate() {
+            add(10 + i, if i == 0 { crate::lang::t("Все объекты","All items") } else { c }, false)
         }
-        add(20, "Значок выбранной папки · .ico", false);
-        add(21, "Сохранить текущий поиск", false);
+        add(20, crate::lang::t("Значок выбранной папки · .ico","Folder icon · .ico"), false);
+        add(21, crate::lang::t("Сохранить текущий поиск","Save current search"), false);
         for (i, (path, q)) in lib.queries.iter().enumerate() {
             add(30 + i, &format!("{} · {}", q, path.display()), false);
         }
-        add(22, "Убрать текущий поиск из сохранённых", false);
-        add(0, "Команды панели", false);
+        add(22, crate::lang::t("Убрать текущий поиск из сохранённых","Remove current saved search"), false);
+        add(0, crate::lang::t("Команды панели","Toolbar commands"), false);
         for (i, name) in [
-            "Вырезать",
-            "Копировать",
-            "Вставить",
-            "Имя",
-            "В ZIP",
-            "Удалить",
+            crate::lang::t("Вырезать","Cut"),
+            crate::lang::t("Копировать","Copy"),
+            crate::lang::t("Вставить","Paste"),
+            crate::lang::t("Имя","Name"),
+            crate::lang::t("В ZIP","ZIP"),
+            crate::lang::t("Удалить","Delete"),
         ]
         .iter()
         .enumerate()
@@ -104,7 +104,7 @@ impl AppState {
             1..=6 => {
                 let files = self.selected_paths();
                 if files.is_empty() || files.len() > 2048 {
-                    return self.show_toast(hwnd, "Выберите от 1 до 2048 объектов");
+                    return self.show_toast(hwnd, crate::lang::t("Выберите от 1 до 2048 объектов","Select 1–2048 items"));
                 }
                 let ok = library::update(|data| {
                     for path in files {
@@ -131,19 +131,19 @@ impl AppState {
             }
             20 => {
                 let Some((folder, true)) = self.selected_path_and_dir() else {
-                    return self.show_toast(hwnd, "Выберите папку");
+                    return self.show_toast(hwnd, crate::lang::t("Выберите папку","Select folder"));
                 };
                 self.prompt = Some(PromptState {
                     kind: PromptKind::Icon(folder),
                     input: String::new(),
-                    title: "Полный путь к .ico · пустое для сброса",
+                    title: crate::lang::t("Полный путь к .ico · пустое для сброса","Full path to .ico · leave blank to reset"),
                 });
                 return;
             }
             21 | 22 => {
                 let q = self.search_query.trim().to_owned();
                 if q.is_empty() || q.chars().any(char::is_control) || is_this_pc_path(&dir) {
-                    return self.show_toast(hwnd, "Сначала задайте поиск в папке");
+                    return self.show_toast(hwnd, crate::lang::t("Сначала задайте поиск в папке","Search this folder first"));
                 }
                 library::update(|lib| {
                     lib.queries.retain(|(p, s)| p != &dir || s != &q);
@@ -165,9 +165,9 @@ impl AppState {
             _ => return,
         };
         if !ok {
-            self.show_toast(hwnd, "Проверьте доступ к настройкам и лимит записей")
+            self.show_toast(hwnd, crate::lang::t("Проверьте доступ к настройкам и лимит записей","Check settings access and record limit"))
         } else if id == 21 || id == 22 {
-            self.show_toast(hwnd, "Список поисков обновлён")
+            self.show_toast(hwnd, crate::lang::t("Список поисков обновлён","Saved searches updated"))
         }
     }
     fn refilter_library(&mut self) {
@@ -186,7 +186,7 @@ impl AppState {
                     .is_some_and(|x| x.eq_ignore_ascii_case("ico"))
                 || !icon.is_file())
         {
-            return self.show_toast(hwnd, "Выберите существующий локальный файл .ico");
+            return self.show_toast(hwnd, crate::lang::t("Выберите существующий локальный файл .ico","Select an existing local .ico"));
         }
         if !library::update(|lib| {
             if icon.as_os_str().is_empty() {
@@ -195,7 +195,7 @@ impl AppState {
                 lib.icons.insert(folder, icon);
             }
         }) {
-            self.show_toast(hwnd, "Значок не сохранён")
+            self.show_toast(hwnd, crate::lang::t("Значок не сохранён","Icon not saved"))
         }
     }
 }

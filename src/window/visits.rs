@@ -39,7 +39,7 @@ impl AppState {
     }
     pub(super) fn reopen(&mut self, hwnd: HWND) {
         let Some(([first, second], active)) = self.visits.closed.pop_front() else {
-            self.show_toast(hwnd, "Нет закрытых вкладок");
+            self.show_toast(hwnd, crate::lang::t("Нет закрытых вкладок","No closed tabs"));
             return;
         };
         let mut tab = TabState::new(first, self.settings.show_hidden);
@@ -64,11 +64,11 @@ impl AppState {
         frequent.sort_by_key(|v| std::cmp::Reverse(v.2));
         for (title, items) in [
             (
-                "Частые папки",
+                crate::lang::t("Частые папки","Frequent folders"),
                 frequent.into_iter().take(5).collect::<Vec<_>>(),
             ),
             (
-                "Недавние · для файла открыть папку",
+                crate::lang::t("Недавние · для файла открыть папку","Recent · show containing folder"),
                 self.visits.entries.iter().take(12).collect(),
             ),
         ] {
@@ -101,16 +101,16 @@ impl AppState {
             menu,
             MF_STRING,
             100,
-            w!("Очистить историю и закрытые вкладки"),
+            crate::lang::wide(w!("Очистить историю и закрытые вкладки"),w!("Clear history and closed tabs")),
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             101,
             if self.settings.disable_visits {
-                w!("Включить историю сеанса")
+                crate::lang::wide(w!("Включить историю сеанса"),w!("Enable session history"))
             } else {
-                w!("Отключить и очистить историю сеанса")
+                crate::lang::wide(w!("Отключить и очистить историю сеанса"),w!("Disable and clear session history"))
             },
         );
         let mut pt = POINT::default();

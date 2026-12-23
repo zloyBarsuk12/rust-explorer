@@ -275,9 +275,9 @@ impl ViewMode {
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            Self::List => "Таблица",
-            Self::Tiles => "Плитка",
-            Self::Grid => "Эскизы",
+            Self::List => crate::lang::t("Таблица","List"),
+            Self::Tiles => crate::lang::t("Плитка","Tiles"),
+            Self::Grid => crate::lang::t("Эскизы","Grid"),
         }
     }
 
@@ -444,7 +444,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn config_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA")
+        crate::lang::base()
             .map(|p| PathBuf::from(p).join("rust-explorer").join("config_v2.ini"))
     }
 
