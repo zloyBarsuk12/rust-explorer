@@ -20,6 +20,7 @@ mod shell_menu;
 mod library;
 mod icons;
 mod listing;
+mod disk_analysis;
 mod marquee;
 mod memory;
 mod ops;
@@ -267,6 +268,12 @@ fn perform_uninstall() {
 
 fn main(){
     lang::init();
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--disk-analysis")){
+        if let Some(path)=std::env::args_os().nth(2).map(std::path::PathBuf::from).filter(|p|p.is_absolute()){
+            unsafe{let _=disk_analysis::run(path,std::env::args_os().nth(3).as_deref()==Some(std::ffi::OsStr::new("--smart")));}
+        }
+        return
+    }
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--launcher")){
         unsafe{let _=launcher::run();}return
     }

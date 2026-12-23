@@ -444,6 +444,7 @@ mod shelf;
 mod maintenance;
 pub(crate) mod integrations;
 mod disks;
+mod main_menu;
 pub(crate) mod controls;
 mod batch;
 mod actions;
@@ -1861,6 +1862,20 @@ impl AppState {
         let has_clip = clipboard_has_files();
         let mut items = Vec::with_capacity(14);
 
+        if let Some((ref path, true)) = target {
+            let drive=path.is_absolute() && path.parent().is_none();
+            items.push(ContextMenuItem { label: crate::lang::t("Анализ занятого места","Disk usage"), shortcut: "", danger: false, separator_above: false, action: ContextAction::AnalyzeSpace });
+            if drive {
+                items.push(ContextMenuItem { label: crate::lang::t("S.M.A.R.T. и сведения","S.M.A.R.T. and details"), shortcut: "", danger: false, separator_above: false, action: ContextAction::DriveHealth });
+                items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenDrive });
+                items.push(ContextMenuItem { label: crate::lang::t("Открыть в новой вкладке","Open in new tab"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
+                items.push(ContextMenuItem { label:crate::lang::t("В избранное / убрать","Toggle favorite"), shortcut:"", danger:false, separator_above:false, action:ContextAction::PinFolder });
+                items.push(ContextMenuItem { label: crate::lang::t("Открыть здесь Терминал","Open terminal here"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenTerminal });
+                items.push(ContextMenuItem { label: crate::lang::t("Свойства","Properties"), shortcut: "Alt+Enter", danger: false, separator_above: true, action: ContextAction::Properties });
+                self.context_menu=Some(ContextMenuState{x:lx,y:ly,target_path:Some(path.clone()),target_is_dir:true,items,hover_idx:None});
+                return;
+            }
+        }
         if let Some((ref path, is_dir)) = target {
             items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
             if is_dir {
@@ -1941,6 +1956,30 @@ impl AppState {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
+            ContextAction::Section(i)=>{
+                self.search_focused=false;
+                self.context_menu=Some(main_menu::main_menu(if i==99{0}else{i},&self.settings.shortcuts));
+            }
+            ContextAction::CommandKey(vk,ctrl,shift)=>unsafe{
+                dispatch_command(self,hwnd,vk,ctrl,shift,false,LPARAM(0),true);
+            }
+            ContextAction::FocusFilter=>self.search_focused=true,
+            ContextAction::Dual=>{
+                self.settings.dual_pane=!self.settings.dual_pane;self.settings.save();
+                self.ensure_visible_panes_started();self.sync_active_drive_prefs();self.clamp_scroll();self.refresh_inspector();
+            }
+            ContextAction::Details=>{self.settings.show_inspector=!self.settings.show_inspector;self.settings.save();self.refresh_inspector();}
+            ContextAction::DiskTool(id)=>unsafe{self.disk_tool(hwnd,id)},
+            ContextAction::Shot(i)=>unsafe{
+                let _=InvalidateRect(hwnd,None,false);
+                let _=PostMessageW(hwnd,WM_HOTKEY,WPARAM(match i{0=>HOTKEY_SHOT_REGION,1=>HOTKEY_SHOT_FULL,_=>HOTKEY_SHOT_RECORD} as usize),LPARAM(0));
+            },
+            ContextAction::OpenDrive => if let Some((path,true))=cm_target{self.navigate_active(path,true);},
+            ContextAction::AnalyzeSpace | ContextAction::DriveHealth => if let Some((path,true))=cm_target{
+                if crate::disk_analysis::launch(&path,matches!(act,ContextAction::DriveHealth)).is_err(){
+                    self.show_toast(hwnd,crate::lang::t("Не удалось открыть анализ","Could not open analysis"));
+                }
+            },
             ContextAction::Open => self.activate_selected(hwnd),
             ContextAction::OpenNewTab => {
                 if let Some((p, true)) = cm_target {
@@ -4480,6 +4519,12 @@ unsafe fn wnd_proc_inner(
             let mut hit_entry = false;
             for h in state.hits.iter().rev() {
                 if h.contains(lx, ly) {
+                    if let ClickAction::NavPath(path) | ClickAction::PaneNavPath{path,..} = &h.action {
+                        if path.is_absolute() && path.parent().is_none(){
+                            target_item=Some((path.clone(),true));
+                            break;
+                        }
+                    }
                     if let ClickAction::SelectEntry { pane, visible_idx } = h.action {
                         hit_entry = true;
                         state.focus_pane(pane, false);
@@ -4498,7 +4543,7 @@ unsafe fn wnd_proc_inner(
             if hit_entry && wparam.0&4!=0 {state.system_menu(hwnd);return LRESULT(0);}
             // Right-clicking on empty folder whitespace in Left/Right pane MUST focus that pane
             // so crate::lang::t("Вставить","Paste") / crate::lang::t("Создать папку","New folder") targets the clicked pane instead of the old one!
-            if !hit_entry {
+            if !hit_entry && target_item.is_none() {
                 if let Some(p_idx) = state.dual_pane_at_point(lx, ly) {
                     state.focus_pane(p_idx, true);
                 } else {
@@ -4560,7 +4605,16 @@ unsafe fn wnd_proc_inner(
 
             // If context menu is open and user clicked outside it, simply close the context menu
             if state.context_menu.is_some() {
-                if let Some(ClickAction::ContextItem(act)) = clicked {
+                if matches!(clicked,Some(ClickAction::ContextItem(ContextAction::Section(99)))){
+                    state.context_menu=None;
+                }else if let Some(ClickAction::ContextItem(act)) = clicked {
+                    if let Some(cm)=state.context_menu.as_ref(){
+                        if !cm.items.iter().any(|it|it.action==act){return LRESULT(0);}
+                        if matches!(act,ContextAction::DeletePermanent) && matches!(cm.items.first().map(|i|i.action),Some(ContextAction::Section(_))){
+                            if state.selected_paths().is_empty()||is_this_pc_path(&state.pane().listing.current_path){return LRESULT(0);}
+                            if MessageBoxW(hwnd,crate::lang::wide(w!("Удалить выделенные объекты без возможности восстановления?"),w!("Permanently delete the selected items?")),w!("Rust Explorer"),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return LRESULT(0);}
+                        }
+                    }
                     state.execute_context_action(hwnd, act);
                 } else {
                     state.context_menu = None;
@@ -5191,7 +5245,8 @@ unsafe fn wnd_proc_inner(
                 return LRESULT(0);
             }
 
-            if ctrl && vk == VK_F.0 {
+            if state.context_menu.is_some(){state.context_menu=None;let _=InvalidateRect(hwnd,None,false);}
+            if ctrl && !shift && vk == VK_F.0 {
                 state.search_focused = true;
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -5217,13 +5272,56 @@ unsafe fn wnd_proc_inner(
                 return LRESULT(0);
             }
 
+            dispatch_command(state,hwnd,vk,ctrl,shift,alt,lparam,false)
+        }
+        WM_DESTROY => {
+
+            let _=windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
+            drop(state.drop_registration.take());
+            let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
+            let _ = KillTimer(hwnd, TIMER_SETTLE);
+            let _ = KillTimer(hwnd, TIMER_SUSPEND);
+            let _ = KillTimer(hwnd, TIMER_SHOT_IDLE);
+            let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+            let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
+            let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
+            let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
+            let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
+            let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
+            if let Some(ref op) = state.active_file_op {
+                op.progress.cancel.store(true, Ordering::Relaxed);
+            }
+            state.watch_gen.fetch_add(1, Ordering::SeqCst);
+            set_hotkey_recording(false);
+            uninstall_punto_hook();
+            unregister_all_hotkeys(hwnd, &mut state.hotkeys);
+            if state.settings.hide_windows_taskbar && !state.force_exit {
+                set_windows_taskbar_visible(true);
+            }
+            destroy_desktop_widgets(&state.desktop_widgets);
+            if !state.settings_hwnd.0.is_null() {
+                let _ = DestroyWindow(state.settings_hwnd);
+            }
+            if !state.taskbar_hwnd.0.is_null() {
+                let _ = DestroyWindow(state.taskbar_hwnd);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = Box::from_raw(ptr);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn dispatch_command(state:&mut AppState, hwnd:HWND, vk:u16,ctrl:bool,shift:bool,alt:bool,lparam:LPARAM,from_menu:bool)->LRESULT{
             // Standard File Manager Hotkeys!
             if ctrl&&shift&&vk==0x55{state.maintenance(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x4F{state.integrations(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x49{state.disk_menu(hwnd);return LRESULT(0);}
             if ctrl&&shift&&vk==0x59{state.shelf_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x46{state.control_menu(hwnd);return LRESULT(0);}
-            let vk=if ctrl && shift && !alt{
+            let vk=if !from_menu && ctrl && shift && !alt{
                 state.settings.shortcuts.bytes().position(|k|k as u16==vk).map_or(vk,|i|b"ABCDEGHLPRSTV"[i] as u16)
             }else{vk};
             if ctrl && shift && vk==0x4B {
@@ -5658,44 +5756,7 @@ unsafe fn wnd_proc_inner(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
-        WM_DESTROY => {
-            let _=windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
-            drop(state.drop_registration.take());
-            let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
-            let _ = KillTimer(hwnd, TIMER_SETTLE);
-            let _ = KillTimer(hwnd, TIMER_SUSPEND);
-            let _ = KillTimer(hwnd, TIMER_SHOT_IDLE);
-            let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
-            let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
-            let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
-            let _ = KillTimer(hwnd, TIMER_DESKTOP_ICONS_RESTORE);
-            let _ = KillTimer(hwnd, TIMER_LOADING_ANIM);
-            let _ = KillTimer(hwnd, TIMER_FILE_OP_UI);
-            if let Some(ref op) = state.active_file_op {
-                op.progress.cancel.store(true, Ordering::Relaxed);
-            }
-            state.watch_gen.fetch_add(1, Ordering::SeqCst);
-            set_hotkey_recording(false);
-            uninstall_punto_hook();
-            unregister_all_hotkeys(hwnd, &mut state.hotkeys);
-            if state.settings.hide_windows_taskbar && !state.force_exit {
-                set_windows_taskbar_visible(true);
-            }
-            destroy_desktop_widgets(&state.desktop_widgets);
-            if !state.settings_hwnd.0.is_null() {
-                let _ = DestroyWindow(state.settings_hwnd);
-            }
-            if !state.taskbar_hwnd.0.is_null() {
-                let _ = DestroyWindow(state.taskbar_hwnd);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(ptr);
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
+
 
 fn exited_child_for_target(cur_path: &Path, target_path: &Path) -> Option<String> {
     if is_this_pc_path(cur_path) || is_this_pc_path(target_path) || cur_path == target_path {

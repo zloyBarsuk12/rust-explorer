@@ -382,6 +382,7 @@ impl AppState {
             crate::lang::t("Точные дубликаты","Exact duplicates"),
             crate::lang::t("Похожие фотографии","Similar photos"),
             crate::lang::t("Сравнить обе панели и дополнить папки","Compare panes and add missing files"),
+            crate::lang::t("S.M.A.R.T. и сведения о диске","S.M.A.R.T. and drive details"),
         ]
         .iter()
         .enumerate()
@@ -404,7 +405,18 @@ impl AppState {
         if id == 0 {
             return;
         }
-        let root = self.pane().saved_path.clone();
+        self.disk_tool(hwnd,id);
+    }
+    pub(super) unsafe fn disk_tool(&mut self,hwnd:HWND,id:i32){
+        let mut root=self.pane().saved_path.clone();
+        if !root.is_absolute(){
+            if let Some((p,true))=self.selected_path_and_dir(){root=p;}
+            else{return self.show_toast(hwnd,crate::lang::t("Выберите диск или откройте папку","Select a drive or open a folder"));}
+        }
+        if root.is_absolute() && matches!(id,1|5) {
+            if crate::disk_analysis::launch(&root,id==5).is_ok(){return;}
+            if id==5{return self.show_toast(hwnd,crate::lang::t("Не удалось открыть окно","Could not open window"));}
+        }
         let other = self.tab().panes[1 - self.active_pane_idx()]
             .saved_path
             .clone();

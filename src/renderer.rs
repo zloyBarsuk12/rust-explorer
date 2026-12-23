@@ -147,6 +147,8 @@ pub const TILE_GAP: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
+    AnalyzeSpace, DriveHealth, OpenDrive,
+    Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
     Open,
     OpenNewTab,
@@ -1502,7 +1504,7 @@ impl Renderer {
         let cmd_y1 = HEADER_TOTAL_H - 4.0;
         let cmd_cy = (cmd_y0 + cmd_y1) * 0.5;
         let has_sel = !on_this_pc && (!active_pane.selected_set.is_empty() || active_pane.selected_vis.is_some());
-        let compact_cmd = w < 1050.0;
+        let compact_cmd = w < 1150.0;
 
         // Right-side command controls: [⇅ Сортировка] | [☰ ▤ ⊞ | ◫] | [>_] | [◨ Сведения]
         let det_w = if w < 940.0 { 36.0 } else { 96.0 };
@@ -1517,7 +1519,11 @@ impl Renderer {
         let sort_r = D2D_RECT_F { left: view_r.left - 80.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
 
         // Left-side command controls: [⊕ Создать] | [Вырезать] [Копировать] [Вставить] [Имя] [В ZIP] [Удалить]
-        let mut lx = 12.0;
+        let menu_r=D2D_RECT_F{left:12.,top:cmd_y0,right:104.,bottom:cmd_y1};
+        unsafe{target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:menu_r,radiusX:6.,radiusY:6.},&b_soft);}
+        self.draw_str(&target,crate::lang::t("☰  Меню","☰  Menu"),&f_center,menu_r,&b_accent);
+        hits.push(HitRegion{left:menu_r.left,top:menu_r.top,right:menu_r.right,bottom:menu_r.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::Section(99))});
+        let mut lx = menu_r.right + 8.0;
         let new_w = if compact_cmd { 86.0 } else { 96.0 };
         let new_r = D2D_RECT_F { left: lx, top: cmd_y0, right: lx + new_w, bottom: cmd_y1 };
         if !on_this_pc {
@@ -1556,7 +1562,7 @@ impl Renderer {
             let bw = if compact_cmd {
                 34.0
             } else {
-                (lbl.chars().count() as f32 * 6.8 + 34.0).clamp(58.0, 108.0)
+                (lbl.chars().count() as f32 * 7.6 + 39.0).clamp(58.0, 120.0)
             };
             if lx + bw > sort_r.left - 8.0 {
                 break;
@@ -4031,22 +4037,36 @@ impl Renderer {
         f_right: &IDWriteTextFormat,
         hits: &mut Vec<HitRegion>,
     ) {
-        let mw = 256.0;
-        let item_h = 28.0;
+        let sections=cm.items.iter().take_while(|i|matches!(i.action,ContextAction::Section(_))).count();
+        let main=sections!=0;
+        let mw=if main{580f32.min(w-16.)}else{256.};
+        let item_h=if main{((h-28.)/11.).clamp(18.,30.)}else{28.};
         let sep_count = cm.items.iter().filter(|i| i.separator_above).count() as f32;
-        let mh = 12.0 + (cm.items.len() as f32) * item_h + sep_count * 7.0;
+        let mh = 12.0 + (if main {11.}else{cm.items.len() as f32}) * item_h + sep_count * 7.0;
 
         let mx = cm.x.clamp(8.0, (w - mw - 8.0).max(8.0));
         let my = cm.y.clamp(8.0, (h - mh - 8.0).max(8.0));
 
         let card_r = D2D_RECT_F { left: mx, top: my, right: mx + mw, bottom: my + mh };
         unsafe {
+            let original=b_card.GetColor();
+            let mut opaque=original;
+            opaque.a=1.;
+            b_card.SetColor(&opaque);
             target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_card);
+            b_card.SetColor(&original);
             target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_r, radiusX: 10.0, radiusY: 10.0 }, b_border, 1.0, None);
         }
 
         let mut cy = my + 6.0;
+        let divider=if main{(mw*0.36).min(200.)}else{0.};
+        if main{
+            unsafe{target.DrawLine(D2D_POINT_2F{x:mx+divider,y:my+8.},D2D_POINT_2F{x:mx+divider,y:my+mh-8.},b_border,1.,None);}
+        }
         for (idx, item) in cm.items.iter().enumerate() {
+            if main && idx==sections{cy=my+6.;}
+            let (mx,mw)=if idx<sections{(mx,divider)}else{(mx+divider,mw-divider)};
+            let hint=if idx<sections{30.}else if main{114.}else if item.shortcut.is_empty(){14.}else{72.};
             if item.separator_above {
                 unsafe {
                     target.DrawLine(
@@ -4060,7 +4080,7 @@ impl Renderer {
                 cy += 7.0;
             }
             let r = D2D_RECT_F { left: mx + 6.0, top: cy, right: mx + mw - 6.0, bottom: cy + item_h };
-            if cm.hover_idx == Some(idx) {
+            if cm.hover_idx == Some(idx) || item.shortcut=="●" {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 }, b_soft);
                 }
@@ -4069,7 +4089,7 @@ impl Renderer {
                 target,
                 item.label,
                 f_small,
-                D2D_RECT_F { left: mx + 14.0, top: cy, right: mx + mw - 72.0, bottom: cy + item_h },
+                D2D_RECT_F { left: mx + 14.0, top: cy, right: mx + mw - hint, bottom: cy + item_h },
                 if item.danger { b_danger } else { b_text },
             );
             if !item.shortcut.is_empty() {
@@ -4077,7 +4097,7 @@ impl Renderer {
                     target,
                     item.shortcut,
                     f_right,
-                    D2D_RECT_F { left: mx + mw - 86.0, top: cy, right: mx + mw - 14.0, bottom: cy + item_h },
+                    D2D_RECT_F { left: mx + mw - hint - 8., top: cy, right: mx + mw - 14.0, bottom: cy + item_h },
                     b_muted,
                 );
             }
