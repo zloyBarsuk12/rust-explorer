@@ -78,7 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
-    TabName,Space,Icon(PathBuf),Batch(bool),Except,Clips,
+    TabName,Space,Icon(PathBuf),Batch(bool),Except,Clips,Recipe,
     Path,
     Mask,
     Rename(PathBuf),
@@ -437,6 +437,7 @@ mod drag;
 mod visits;
 mod spaces;
 mod shelf;
+pub(crate) mod integrations;
 mod disks;
 pub(crate) mod controls;
 mod batch;
@@ -2352,6 +2353,7 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if matches!(pr.kind,PromptKind::Recipe){unsafe{self.recipe(hwnd,&pr.input)}return}
         if matches!(pr.kind,PromptKind::Clips){unsafe{self.search_clips(hwnd,&pr.input)}return}
         if matches!(pr.kind,PromptKind::Except){
             self.settings.hide_except=pr.input.chars().filter(|c|!c.is_control()).take(512).collect();
@@ -2382,7 +2384,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except|PromptKind::Clips=>return,
+            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except|PromptKind::Clips|PromptKind::Recipe=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -5141,6 +5143,7 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl&&shift&&vk==0x4F{state.integrations(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x49{state.disk_menu(hwnd);return LRESULT(0);}
             if ctrl&&shift&&vk==0x59{state.shelf_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl&&shift&&vk==0x46{state.control_menu(hwnd);return LRESULT(0);}

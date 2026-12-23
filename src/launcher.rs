@@ -162,6 +162,7 @@ fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
     rows.truncate(80);
     rows
 }
+pub(crate) unsafe fn note()->bool{go(HWND::default(),&Action::Note)}
 unsafe fn go(hwnd: HWND, a: &Action) -> bool {
     let open =
         |s: &HSTRING| ShellExecuteW(hwnd, w!("open"), s, None, None, SW_SHOWNORMAL).0 as usize > 32;
@@ -218,10 +219,7 @@ unsafe fn go(hwnd: HWND, a: &Action) -> bool {
             }
         }
         Action::Prompts => {
-            let Some(base) = std::env::var_os("APPDATA") else {
-                return false;
-            };
-            let p = PathBuf::from(base).join(r"rust-explorer\Prompts");
+            let Some(p)=crate::window::integrations::prompts()else{return false};
             std::fs::create_dir_all(&p).is_ok() && folder(&p)
         }
     }
