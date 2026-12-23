@@ -3989,6 +3989,18 @@ unsafe fn wnd_proc_inner(
             if !state.settings_open && state.prompt.is_none() {
                 state.context_menu = None;
                 let delta = ((wparam.0 >> 16) as i16) as f32;
+                if wparam.0 & 8 != 0 {
+                    let old=state.settings.icon_scale;
+                    state.settings.icon_scale=(old+delta/1200.0).clamp(0.85,1.65);
+                    if old!=state.settings.icon_scale {
+                        state.clamp_scroll_for_pane(0);
+                        if state.settings.dual_pane {state.clamp_scroll_for_pane(1);}
+                        if let Some(i)=state.pane().selected_vis {state.ensure_visible(i);}
+                        state.settings.save();
+                        let _=InvalidateRect(hwnd,None,false);
+                    }
+                    return LRESULT(0);
+                }
                 let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut pt = POINT { x: sx, y: sy };
@@ -4977,6 +4989,51 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && shift && matches!(vk,0x45|0x52){
+                if lparam.0 & (1<<30)==0 {
+                    let msg=if vk==0x45{
+                        state.settings.hide_known_extensions^=true;
+                        if state.settings.hide_known_extensions{"Скрыты расширения документов и медиа"}else{"Показаны все расширения"}
+                    }else{
+                        state.settings.mark_recent^=true;
+                        if state.settings.mark_recent{"Подсвечены изменения за 24 часа"}else{"Подсветка изменений отключена"}
+                    };
+                    state.settings.save();
+                    state.show_toast(hwnd,msg);
+                    let _=InvalidateRect(hwnd,None,false);
+                }
+                return LRESULT(0);
+            }
+            if ctrl && shift && matches!(vk,0x43|0x4C){
+                let items=state.selected_paths();
+                if !items.is_empty() && clipboard_set_text(hwnd,&crate::preview::links(&items,vk==0x4C)){
+                    state.show_toast(hwnd,if vk==0x4C{"Ссылки Markdown скопированы"}else{"Пути в кавычках скопированы"});
+                }
+                return LRESULT(0);
+            }
+            if vk==32 && ctrl {
+                let items=state.selected_paths();
+                if !items.is_empty() && lparam.0 & (1<<30)==0 {
+                    state.launch_bg_file_op(hwnd,"Подсчёт размера",true,true,move |op_id,prog|AsyncFileOpOutcome{
+                        op_id,toast_msg:Some(crate::preview::sizes(&items,&prog)),clipboard_text:None,clear_clipboard_hdrop:None,
+                        reload_active:false,reload_other_pane:None,refresh_drives:false,
+                    });
+                }
+                return LRESULT(0);
+            }
+            if vk==32 && !ctrl {
+                if lparam.0 & (1<<30) == 0 {
+                    let p=state.pane();
+                    if !p.in_benchmark && !is_this_pc_path(&p.listing.current_path) {
+                        if let Some(i)=p.selected_vis.filter(|&i|i<p.visible_indices.len()){
+                            let start=i.saturating_sub(250);
+                            let paths=p.visible_indices.iter().skip(start).take(501).map(|&ei|p.listing.current_path.join(p.listing.name_of(&p.listing.entries[ei]))).collect();
+                            if crate::preview::launch(paths,i-start).is_err(){state.show_toast(hwnd,"Не удалось открыть просмотр")}
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             if ctrl && vk==0x4A {
                 let info=windows::core::HSTRING::from(crate::history::summary());
                 MessageBoxW(hwnd,&info,windows::core::w!("Файловые операции"),MB_OK|MB_ICONINFORMATION);

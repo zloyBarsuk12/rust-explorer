@@ -2576,6 +2576,7 @@ impl Renderer {
         let mut list_top = bounds.top;
         let pw = (bounds.right - bounds.left).max(80.0);
         let pane_is_tpc = is_this_pc_path(&pane.listing.current_path);
+        let now=if settings.mark_recent {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()} else {0};
         let pane_at_root = is_at_drive_root(&pane.listing.current_path);
         let pane_drive_letter = extract_drive_letter(&pane.listing.current_path);
 
@@ -3222,10 +3223,10 @@ impl Renderer {
                 };
                 self.draw_str(
                     target,
-                    ename,
+                    crate::preview::display_name(ename,entry.is_dir,settings.hide_known_extensions),
                     &f_text,
                     D2D_RECT_F { left: bounds.left + text_left_off, top: y, right: name_right.max(bounds.left + 84.0), bottom: y + row_h },
-                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                    if is_dimmed && !is_sel { &b_muted } else if settings.mark_recent && now.checked_sub(entry.modified_secs).is_some_and(|age|age<86400) { &b_accent } else { &b_text },
                 );
 
                 if show_date {
@@ -3423,10 +3424,10 @@ impl Renderer {
                 let h3 = (tile_h - 10.0) / 3.0;
                 self.draw_str(
                     target,
-                    ename,
+                    crate::preview::display_name(ename,entry.is_dir,settings.hide_known_extensions),
                     if is_sel { &f_bold } else { &f_text },
                     D2D_RECT_F { left: tx0, top: cy + 5.0, right: tx1, bottom: cy + 5.0 + h3 + 2.0 },
-                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                    if is_dimmed && !is_sel { &b_muted } else if settings.mark_recent && now.checked_sub(entry.modified_secs).is_some_and(|age|age<86400) { &b_accent } else { &b_text },
                 );
                 self.draw_str(
                     target,
@@ -3636,10 +3637,10 @@ impl Renderer {
 
                 self.draw_str(
                     target,
-                    ename,
+                    crate::preview::display_name(ename,entry.is_dir,settings.hide_known_extensions),
                     &f_bold,
                     D2D_RECT_F { left: cx + 10.0, top: cy + preview_zone_h + 2.0, right: cx + card_w - 10.0, bottom: cy + card_h - 20.0 },
-                    if is_dimmed && !is_sel { &b_muted } else { &b_text },
+                    if is_dimmed && !is_sel { &b_muted } else if settings.mark_recent && now.checked_sub(entry.modified_secs).is_some_and(|age|age<86400) { &b_accent } else { &b_text },
                 );
 
                 if entry.is_dir {

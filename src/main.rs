@@ -7,6 +7,7 @@ mod fan_control;
 mod gpu_sensor;
 mod graphics;
 mod history;
+mod preview;
 mod icons;
 mod listing;
 mod marquee;
@@ -253,6 +254,11 @@ fn perform_uninstall() {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--quick-look")){
+        let index=std::env::args().nth(2).and_then(|s|s.parse().ok()).unwrap_or_default();
+        unsafe{let _=preview::run(index);}
+        return;
+    }
     install_crash_and_panic_guards();
 
     let mut shell_mode = false;
