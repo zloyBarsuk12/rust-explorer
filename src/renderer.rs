@@ -1,3 +1,47 @@
+use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
+
+// BindDC uses the same raster dimensions for every strip, even the last
+// partial one. The client DC clips the excess. Keep the high-water width
+// until idle so dragging back and forth across a boundary never thrashes.
+const BAND_HEIGHT: u32 = 160;
+
+fn band_width(previous: u32, width: u32) -> u32 {
+    previous.max(width.max(1).next_multiple_of(512))
+}
+
+fn bind_band(
+    surface: &ID2D1DCRenderTarget, dc: HDC, width: u32, y: u32, dpi: f32,
+) -> Result<(f32, f32)> {
+    let rect = RECT {
+        left: 0, top: y as i32, right: width as i32,
+        bottom: (y + BAND_HEIGHT) as i32,
+    };
+    let top = y as f32 * 96.0 / dpi;
+    let bottom = rect.bottom as f32 * 96.0 / dpi;
+    unsafe {
+        surface.BindDC(dc, &rect)?;
+        surface.SetTransform(&windows::Foundation::Numerics::Matrix3x2 {
+            M11: 1.0, M22: 1.0, M32: -top, ..Default::default()
+        });
+    }
+    // Allow for stroke thickness and fractional DPI rounding.
+    Ok((top - 2.0, bottom + 2.0))
+}
+
+struct WindowDc(HWND, HDC);
+impl WindowDc {
+    fn new(hwnd: HWND) -> Result<Self> {
+        let dc = unsafe { GetDC(hwnd) };
+        if dc.is_invalid() { return Err(Error::from_win32()); }
+        Ok(Self(hwnd, dc))
+    }
+}
+impl Drop for WindowDc {
+    fn drop(&mut self) {
+        unsafe { ReleaseDC(self.0, self.1); }
+    }
+}
+
 macro_rules! status_label {
  ($buf:expr,$ru:literal,$en:literal $(,$arg:expr)* $(,)?) => {
  if crate::lang::english(){write!($buf,$en $(,$arg)*)}else{write!($buf,$ru $(,$arg)*)}
@@ -321,7 +365,10 @@ pub struct Renderer {
     // and text formats for the first paint after idle.
     stock: [Option<RawPremulBitmap>; 4],
     dwrite: IDWriteFactory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
+    band_width: u32,
+    paint_range: (f32, f32),
+    prefer_hwnd: bool,
     loaded_theme: Option<ThemeId>,
     loaded_font_scale: f32,
     text_format: IDWriteTextFormat,
@@ -363,6 +410,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn release_surface(&mut self) {
         self.target = None;
+        self.band_width = 0;
         self.loaded_theme = None;
         self.shell_ext_cache.clear();
         self.async_bmp_cache.clear();
@@ -443,6 +491,9 @@ impl Renderer {
             section_format: mk_fmt(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             dwrite,
             target: None,
+            band_width: 0,
+            paint_range: (f32::MIN, f32::MAX),
+            prefer_hwnd: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
             loaded_theme: None,
             loaded_font_scale: 1.0,
             brush_text: None,
@@ -555,7 +606,17 @@ impl Renderer {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-            self.target = Some(crate::graphics::hwnd_target(&factory, &rt_props, &hwnd_props)?);
+            if !self.prefer_hwnd {
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    ..rt_props
+                };
+                self.target = unsafe { factory.CreateDCRenderTarget(&props) }
+                    .and_then(|dc| dc.cast()).ok();
+            }
+            if self.target.is_none() {
+                self.target = Some(crate::graphics::hwnd_target(&factory, &rt_props, &hwnd_props)?.cast()?);
+            }
             self.loaded_theme = None;
             self.shell_ext_cache.clear();
             self.async_bmp_cache.clear();
@@ -608,23 +669,25 @@ impl Renderer {
         if let Some(ref target) = self.target {
             unsafe {
                 target.SetDpi(dpi, dpi);
-                let _ = target.Resize(&D2D_SIZE_U {
-                    width: width.max(1),
-                    height: height.max(1),
-                });
+                if let Ok(window) = target.cast::<ID2D1HwndRenderTarget>() {
+                    let old = window.GetPixelSize();
+                    if old.width != width || old.height != height {
+                        let _ = window.Resize(&D2D_SIZE_U { width: width.max(1), height: height.max(1) });
+                    }
+                }
             }
         }
     }
 
     fn draw_str(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         text: &str,
         format: &IDWriteTextFormat,
         rect: D2D_RECT_F,
         brush: &ID2D1SolidColorBrush,
     ) {
-        if rect.right <= rect.left + 2.0 {
+        if self.outside_band(rect) || rect.right <= rect.left + 2.0 {
             return;
         }
         self.utf16_buf.clear();
@@ -641,7 +704,7 @@ impl Renderer {
         }
     }
 
-    fn get_this_pc_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+    fn get_this_pc_bitmap(&mut self, target: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
         if let Some(cached) = self.shell_ext_cache.get("__this_pc__") {
             return cached.clone();
         }
@@ -653,7 +716,7 @@ impl Renderer {
         bmp
     }
 
-    fn get_stock_folder_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+    fn get_stock_folder_bitmap(&mut self, target: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
         if let Some(cached) = self.shell_ext_cache.get("__dir__") {
             return cached.clone();
         }
@@ -665,7 +728,7 @@ impl Renderer {
         bmp
     }
 
-    fn get_stock_drive_bitmap(&mut self, target: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
+    fn get_stock_drive_bitmap(&mut self, target: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
         if let Some(cached) = self.shell_ext_cache.get("__drive__") {
             return cached.clone();
         }
@@ -679,7 +742,7 @@ impl Renderer {
 
     fn get_stock_generic_file_bitmap(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
     ) -> Option<ID2D1Bitmap> {
         if let Some(cached) = self.shell_ext_cache.get("__file__") {
             return cached.clone();
@@ -694,7 +757,7 @@ impl Renderer {
 
     fn get_ext_shell_bitmap(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         ext_low: &str,
         is_dir: bool,
         notify_hwnd: HWND,
@@ -724,7 +787,7 @@ impl Renderer {
 
     fn get_async_path_bitmap(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         path: &Path,
         want_thumb: bool,
         notify_hwnd: HWND,
@@ -744,7 +807,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_entry_shell_icon(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         full_path: Option<&Path>,
         name: &str,
         is_dir: bool,
@@ -837,7 +900,48 @@ impl Renderer {
             frame.settings.font_scale,
         )?;
         let target = self.target.as_ref().unwrap().clone();
+        if let Ok(surface) = target.cast::<ID2D1DCRenderTarget>() {
+            let result = (|| -> Result<()> {
+                let dc = WindowDc::new(hwnd)?;
+                self.band_width = band_width(self.band_width, phys_w);
+                for y in (0..phys_h).step_by(BAND_HEIGHT as usize) {
+                    self.paint_range = bind_band(&surface, dc.1, self.band_width, y, dpi)?;
+                    self.paint(&target, phys_w, phys_h, dpi, frame, hits)?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                return result;
+            }
+            // Some remote displays cannot bind a DC. Retry the whole frame
+            // with the original HWND renderer, without mixing brush domains.
+            self.release_surface();
+            self.prefer_hwnd = true;
+            self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme, frame.settings.font_scale)?;
+        }
+        self.paint_range = (f32::MIN, f32::MAX);
+        let target = self.target.as_ref().unwrap().clone();
+        self.paint(&target, phys_w, phys_h, dpi, frame, hits)
+    }
 
+    fn outside_band(&self, rect: D2D_RECT_F) -> bool {
+        rect.bottom < self.paint_range.0 || rect.top > self.paint_range.1
+    }
+
+    fn paint(
+        &mut self,
+        surface: &ID2D1RenderTarget,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+        frame: &RenderFrame,
+        hits: &mut Vec<HitRegion>,
+    ) -> Result<()> {
+        // Each pass rebuilds the same complete hit map in z-order, including
+        // controls outside this strip. Only the raster work is culled.
+        hits.clear();
+        self.selection_layouts = [None; 2];
+        let target = surface.clone();
         let scale = dpi / 96.0;
         let w = (phys_w as f32 / scale).max(320.0);
         let h = (phys_h as f32 / scale).max(240.0);
@@ -2296,13 +2400,13 @@ impl Renderer {
         if hr.is_err() {
             self.release_surface();
         }
-        Ok(())
+        hr
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_this_pc_dashboard(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         pane_id: usize,
         pane: &PaneRenderData,
         settings: &AppSettings,
@@ -2582,7 +2686,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_pane(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         pane_id: usize,
         pane: &PaneRenderData,
         settings: &AppSettings,
@@ -3242,6 +3346,17 @@ impl Renderer {
 
                 let y = list_top + (vi as f32) * row_h - pane.scroll_y;
                 let row_r = D2D_RECT_F { left: bounds.left + 8.0, top: y + 1.0, right: bounds.right - 12.0, bottom: y + row_h - 1.0 };
+                if y + row_h > list_top && y < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: row_r.left,
+                        top: row_r.top.max(list_top),
+                        right: row_r.right,
+                        bottom: row_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+                if self.outside_band(row_r) { continue; }
                 let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
 
                 unsafe {
@@ -3333,16 +3448,7 @@ impl Renderer {
                 }
 
                 tag(ename,row_r);
-                if y + row_h > list_top && y < bounds.bottom {
-                    hits.push(HitRegion {
-                        left: row_r.left,
-                        top: row_r.top.max(list_top),
-                        right: row_r.right,
-                        bottom: row_r.bottom.min(bounds.bottom),
-                        is_titlebar_control: false,
-                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
-                    });
-                }
+
             }
 
             // Thin Windows 11 Scrollbar Thumb (safe even when pane height is collapsed/minimized)
@@ -3430,6 +3536,17 @@ impl Renderer {
                 let cx = bounds.left + 14.0 + (col as f32) * (tile_w + TILE_GAP);
                 let cy = list_top + (row as f32) * step_y - pane.scroll_y;
                 let tile_r = D2D_RECT_F { left: cx, top: cy, right: cx + tile_w, bottom: cy + tile_h };
+                if cy + tile_h > clip_top && cy < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: tile_r.left,
+                        top: tile_r.top.max(clip_top),
+                        right: tile_r.right,
+                        bottom: tile_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+                if self.outside_band(tile_r) { continue; }
                 let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
 
                 let ei = pane.visible_indices[vi];
@@ -3552,16 +3669,7 @@ impl Renderer {
                 }
                 self.date_buf = dbuf;
 
-                if cy + tile_h > clip_top && cy < bounds.bottom {
-                    hits.push(HitRegion {
-                        left: tile_r.left,
-                        top: tile_r.top.max(clip_top),
-                        right: tile_r.right,
-                        bottom: tile_r.bottom.min(bounds.bottom),
-                        is_titlebar_control: false,
-                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
-                    });
-                }
+
             }
 
             let total_rows = (total + cols - 1) / cols;
@@ -3647,6 +3755,17 @@ impl Renderer {
                 let cx = bounds.left + 14.0 + (col as f32) * (card_w + GRID_GAP);
                 let cy = list_top + (row as f32) * step_y - pane.scroll_y;
                 let card_r = D2D_RECT_F { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
+                if cy + card_h > clip_top && cy < bounds.bottom {
+                    hits.push(HitRegion {
+                        left: card_r.left,
+                        top: card_r.top.max(clip_top),
+                        right: card_r.right,
+                        bottom: card_r.bottom.min(bounds.bottom),
+                        is_titlebar_control: false,
+                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
+                    });
+                }
+                if self.outside_band(card_r) { continue; }
                 let is_sel = pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi);
 
                 let ei = pane.visible_indices[vi];
@@ -3758,16 +3877,7 @@ impl Renderer {
                     self.size_buf = sbuf;
                 }
 
-                if cy + card_h > clip_top && cy < bounds.bottom {
-                    hits.push(HitRegion {
-                        left: card_r.left,
-                        top: card_r.top.max(clip_top),
-                        right: card_r.right,
-                        bottom: card_r.bottom.min(bounds.bottom),
-                        is_titlebar_control: false,
-                        action: ClickAction::SelectEntry { pane: pane_id, visible_idx: vi },
-                    });
-                }
+
             }
 
             unsafe {
@@ -3779,7 +3889,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_sticky_parent_up_row(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         pane_id: usize,
         cur_path: &Path,
         at_drive_root: bool,
@@ -3880,7 +3990,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_context_menu(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         w: f32,
         h: f32,
         cm: &ContextMenuView,
@@ -3959,7 +4069,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_prompt_modal(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         w: f32,
         h: f32,
         pr: &PromptView,
@@ -4010,7 +4120,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_settings_modal(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         w: f32,
         h: f32,
         settings: &AppSettings,
@@ -4205,7 +4315,7 @@ impl Renderer {
 }
 
 fn draw_bitmap_aspect_fit(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     bmp: &ID2D1Bitmap,
     box_r: D2D_RECT_F,
     opacity: f32,
@@ -4232,7 +4342,7 @@ fn draw_bitmap_aspect_fit(
 }
 
 fn draw_cmd_plus_circle(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     cx: f32,
     cy: f32,
     brush: &ID2D1SolidColorBrush,
@@ -4251,7 +4361,7 @@ fn draw_cmd_plus_circle(
 
 /// Crisp vector Windows 11 Command Bar icons (`0=Cut`, `1=Copy`, `2=Paste`, `3=Rename`, `4=Zip`, `5=Delete`).
 fn draw_win11_cmd_glyph(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     kind: u8,
     cx: f32,
     cy: f32,
@@ -4404,6 +4514,63 @@ mod surface_tests {
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
+    #[test]
+    fn resize_reuses_band_across_width_boundaries() {
+        let mut width = 0;
+        for w in [2494, 1655, 2047, 2049, 2494, 2560] {
+            width = band_width(width, w);
+            assert_eq!(width, 2560);
+        }
+        assert_eq!(band_width(width, 2561), 3072);
+    }
+
+    #[test]
+    fn software_bands_preserve_alpha_and_cross_boundary_at_fractional_dpi() -> Result<()> {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = 64;
+            bi.bmiHeader.biHeight = -(BAND_HEIGHT as i32 + 11);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let dc = CreateCompatibleDC(None);
+            let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(dc, bitmap);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let surface = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 120., dpiY: 120., ..Default::default()
+            })?;
+            let red = surface.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1., g: 0., b: 0., a: 1. }, None)?;
+            for y in [0, BAND_HEIGHT] {
+                bind_band(&surface, dc, 512, y, 120.)?;
+                surface.BeginDraw();
+                surface.Clear(Some(&D2D1_COLOR_F { r: 0., g: 0., b: 0., a: 0.5 }));
+                let mid = BAND_HEIGHT as f32 / 1.25;
+                surface.FillRectangle(&D2D_RECT_F {
+                    left: 0., top: mid - 4., right: 40., bottom: mid + 4.,
+                }, &red);
+                surface.EndDraw(None, None)?;
+            }
+            let _ = GdiFlush();
+            let pixel = |y: u32| *bits.cast::<u32>().add(y as usize * 64 + 10);
+            let samples = [pixel(BAND_HEIGHT - 1), pixel(BAND_HEIGHT), pixel(BAND_HEIGHT + 10)];
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            assert_eq!(samples[0], 0xffff0000);
+            assert_eq!(samples[1], samples[0]);
+            assert!((127..=128).contains(&(samples[2] >> 24)), "{samples:x?}");
+        }
+        Ok(())
+    }
+
     // Do not register any shell hooks or use the user's file manager.
     unsafe fn cycle(visible: bool) -> Result<()> {
         let hwnd = CreateWindowExW(
@@ -4427,6 +4594,10 @@ mod surface_tests {
             for i in 0..25 {
                 r.ensure_target(hwnd, 128, 80, 96.0, theme, 1.0)?;
                 let target = r.target.as_ref().unwrap();
+                let dc = WindowDc::new(hwnd)?;
+                if let Ok(surface) = target.cast::<ID2D1DCRenderTarget>() {
+                    surface.BindDC(dc.1, &RECT{left:0,top:0,right:128,bottom:80})?;
+                }
                 target.BeginDraw();
                 target.Clear(Some(&D2D1_COLOR_F { r:0.04, g:0.13, b:0.25, a:1.0 }));
                 target.FillRectangle(

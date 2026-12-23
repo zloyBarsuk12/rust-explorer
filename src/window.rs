@@ -640,7 +640,11 @@ impl AppState {
     // release only the surface so hit testing survives the idle interval.
     fn release_frame(&mut self) {
         self.renderer = None;
-        self.last_paint = None;
+        if self.last_paint.take().is_some() {
+            // A hide/minimize cancels the normal idle cleanup. Return freed
+            // render allocations before the next rapid reopen.
+            unsafe { release_idle_heap(); }
+        }
     }
 
     fn scale(&self) -> f32 {

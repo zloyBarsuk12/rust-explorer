@@ -38,7 +38,7 @@ pub const WM_APP_THUMB_READY: u32 = WM_APP + 19;
 /// (typically 16×16, 20×20, 24×24, or 32×32) so small rendered numbers ("1", "3", "15", "99+")
 /// never suffer blurry GDI double-resampling before Direct2D draws them!
 pub unsafe fn hicon_overlay_to_d2d_bitmap(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     hicon_val: isize,
 ) -> Option<ID2D1Bitmap> {
     if hicon_val == 0 {
@@ -81,7 +81,7 @@ pub unsafe fn hicon_overlay_to_d2d_bitmap(
 }
 /// Converts any Win32 HICON cleanly to a premultiplied Direct2D bitmap using DrawIconEx.
 pub unsafe fn hicon_to_d2d_bitmap(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     hicon_val: isize,
 ) -> Option<ID2D1Bitmap> {
     hicon_to_d2d_bitmap_sized(target, hicon_val, 48)
@@ -89,7 +89,7 @@ pub unsafe fn hicon_to_d2d_bitmap(
 
 /// Converts any Win32 HICON cleanly to a `size x size` premultiplied Direct2D bitmap for crisp Hi-DPI rendering.
 pub unsafe fn hicon_to_d2d_bitmap_sized(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     hicon_val: isize,
     size: i32,
 ) -> Option<ID2D1Bitmap> {
@@ -346,7 +346,7 @@ pub fn detect_bgra32_badge_vs_bases(live: &IconBgra32, bases: &[&IconBgra32]) ->
 
 /// Crisp two-tone Fluent-style vector folder icon.
 pub fn draw_folder_icon(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     x: f32,
     y: f32,
     scale: f32,
@@ -403,7 +403,7 @@ pub fn draw_folder_icon(
 
 /// Crisp styled file icon with accent stripe and inner document lines.
 pub fn draw_file_icon(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     x: f32,
     y: f32,
     scale: f32,
@@ -438,7 +438,7 @@ pub fn draw_file_icon(
     }
 }
 
-pub fn draw_gear_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_gear_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawEllipse(
             &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 4.5, radiusY: 4.5 },
@@ -464,7 +464,7 @@ pub fn draw_gear_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &
     }
 }
 
-pub fn draw_search_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_search_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawEllipse(
             &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 1.2, y: cy - 1.2 }, radiusX: 4.4, radiusY: 4.4 },
@@ -482,7 +482,7 @@ pub fn draw_search_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush:
     }
 }
 
-pub fn draw_view_list_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_view_list_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         for dy in [-4.0_f32, 0.0, 4.0] {
             target.FillEllipse(
@@ -500,7 +500,7 @@ pub fn draw_view_list_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, bru
     }
 }
 
-pub fn draw_view_tiles_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_view_tiles_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         for dy in [-3.4_f32, 3.0] {
             target.DrawRoundedRectangle(
@@ -519,7 +519,7 @@ pub fn draw_view_tiles_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, br
     }
 }
 
-pub fn draw_view_grid_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_view_grid_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
             target.DrawRoundedRectangle(
@@ -536,7 +536,7 @@ pub fn draw_view_grid_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, bru
     }
 }
 
-pub fn draw_view_dual_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_view_dual_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -558,7 +558,7 @@ pub fn draw_view_dual_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, bru
     }
 }
 
-pub fn draw_wifi_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_wifi_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.FillEllipse(
             &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + 4.0 }, radiusX: 1.4, radiusY: 1.4 },
@@ -571,7 +571,7 @@ pub fn draw_wifi_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &
     }
 }
 
-pub fn draw_speaker_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_speaker_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -590,7 +590,7 @@ pub fn draw_speaker_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush
 }
 
 /// Compact 12×12 vector mouse icon for peripheral battery badge.
-pub fn draw_mouse_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_mouse_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -613,7 +613,7 @@ pub fn draw_mouse_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: 
 }
 
 /// Compact 14×10 vector keyboard icon for peripheral battery badge.
-pub fn draw_keyboard_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_keyboard_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -644,7 +644,7 @@ pub fn draw_keyboard_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brus
 }
 
 /// Compact 14×10 vector gamepad icon for peripheral battery badge.
-pub fn draw_gamepad_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_gamepad_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         target.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -672,7 +672,7 @@ pub fn draw_gamepad_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush
 }
 
 /// Compact 13×12 vector headset icon for peripheral battery badge.
-pub fn draw_headset_icon(target: &ID2D1HwndRenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+pub fn draw_headset_icon(target: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
     unsafe {
         // Headband arch
         target.DrawLine(D2D_POINT_2F { x: cx - 5.2, y: cy + 0.5 }, D2D_POINT_2F { x: cx - 4.5, y: cy - 3.6 }, brush, 1.3, None);
@@ -784,7 +784,7 @@ pub unsafe fn hicon_to_raw_premul(hicon_val: isize, size: i32) -> Option<RawPrem
 }
 
 pub fn raw_premul_to_d2d(
-    target: &ID2D1HwndRenderTarget,
+    target: &ID2D1RenderTarget,
     raw: &RawPremulBitmap,
 ) -> Option<ID2D1Bitmap> {
     if raw.width == 0 || raw.height == 0 {
