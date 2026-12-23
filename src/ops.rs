@@ -553,6 +553,7 @@ pub fn duplicate_paths_with_progress(paths: &[PathBuf], prog: Option<&FileOpProg
             &mut first_error,
         ) {
             Ok(()) => {
+                if tree_errs==0 {crate::history::transfer(&src,&dst,false);}
                 completed += 1;
                 partial_errors += tree_errs;
             }
@@ -1702,6 +1703,7 @@ pub fn copy_or_move_paths_with_progress(
             };
         }
         if is_move && transfer::rename_exclusive(&src, &dst) {
+            crate::history::transfer(&src,&dst,true);
             completed += 1;
         } else {
             need_stream.push((src, dst, is_dir));
@@ -1769,6 +1771,7 @@ pub fn copy_or_move_paths_with_progress(
                     }
                 }
                 if tree_errs == 0 {
+                    crate::history::transfer(&src,&dst,is_move);
                     completed += 1;
                 }
             }

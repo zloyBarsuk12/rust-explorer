@@ -6,6 +6,7 @@ mod selection;
 mod fan_control;
 mod gpu_sensor;
 mod graphics;
+mod history;
 mod icons;
 mod listing;
 mod marquee;

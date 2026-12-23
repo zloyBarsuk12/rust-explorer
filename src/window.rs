@@ -1550,7 +1550,9 @@ impl AppState {
         }
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
+            crate::history::begin(title);
             let outcome = worker(op_id, prog_bg);
+            crate::history::finish();
             if hwnd_raw != 0 {
                 let boxed = Box::into_raw(Box::new(outcome));
                 let h = HWND(hwnd_raw as *mut c_void);
@@ -2191,7 +2193,10 @@ impl AppState {
                             {
                                 prog.set_current(first);
                             }
-                            let (ok_n, msg) = match trash_or_delete_with_progress(&list, false, Some(&prog)) {
+                            crate::history::trash(&list);
+                            let result=trash_or_delete_with_progress(&list, false, Some(&prog));
+                            if !matches!(&result, Ok((n,false)) if *n==list.len()){crate::history::discard();}
+                            let (ok_n, msg) = match result {
                                 Ok((n, _)) if n > 1 => (n, Some(format!("В Корзину перемещено: {}", n))),
                                 Ok((1, _)) => (1, Some("Перемещено в Корзину".to_string())),
                                 Ok(_) => (0, Some("Объект не найден".to_string())),
@@ -2295,8 +2300,9 @@ impl AppState {
                         self.show_toast(hwnd, "Объект с таким именем уже существует");
                         return;
                     }
-                    match std::fs::rename(old_path, &dst) {
+                    match crate::history::exclusive(old_path, &dst).map_err(|e|std::io::Error::from_raw_os_error(e.code().0 & 65535)) {
                         Ok(()) => {
+                            crate::history::renamed(old_path,&dst);
                             self.reload_current();
                             self.show_toast(hwnd, "Переименовано");
                         }
@@ -4971,6 +4977,19 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && vk==0x4A {
+                let info=windows::core::HSTRING::from(crate::history::summary());
+                MessageBoxW(hwnd,&info,windows::core::w!("Файловые операции"),MB_OK|MB_ICONINFORMATION);
+                return LRESULT(0);
+            }
+            if ctrl && matches!(vk,0x5A|0x59){
+                let redo=vk==0x59;
+                state.launch_bg_file_op(hwnd,if redo{"Повтор"}else{"Отмена"},true,false,move |op_id,_|AsyncFileOpOutcome{
+                    op_id,toast_msg:Some(crate::history::replay(redo)),clipboard_text:None,clear_clipboard_hdrop:None,
+                    reload_active:true,reload_other_pane:None,refresh_drives:false,
+                });
+                return LRESULT(0);
+            }
             if ctrl && matches!(vk,0x4D|0x49) {
                 state.execute_context_action(hwnd,if vk==0x4D{ContextAction::Mask}else{ContextAction::Invert});
                 let _=InvalidateRect(hwnd,None,false);
