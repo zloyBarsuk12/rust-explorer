@@ -47,7 +47,10 @@ fn shell_data(paths: &[PathBuf]) -> Result<IDataObject> {
 thread_local! {static LOCAL:RefCell<Vec<PathBuf>>=const{RefCell::new(Vec::new())};}
 pub fn start(hwnd: HWND, paths: &[PathBuf]) -> Result<()> {
     let data = shell_data(paths)?;
-    LOCAL.with(|s| s.replace(paths.to_vec()));
+    // The shell expands short (8.3) names. Compare the same OLE representation
+    // on both sides, including multi-select and non-ASCII names.
+    let offered = read_paths(&data)?;
+    LOCAL.with(|s| s.replace(offered));
     let result = unsafe { SHDoDragDrop(hwnd, &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE) };
     LOCAL.take();
     result?;
@@ -300,7 +303,8 @@ mod tests {
             assert!(files(&data));
             let _ = keys;
             let got = read_paths(&data).unwrap();
-            assert_eq!(got, vec![path.clone()]);
+            assert_eq!(got.len(), 1);
+            assert_eq!(fs::canonicalize(&got[0]).unwrap(), fs::canonicalize(&path).unwrap());
             let result = crate::ops::copy_or_move_paths_with_progress(
                 &got,
                 &dest,
