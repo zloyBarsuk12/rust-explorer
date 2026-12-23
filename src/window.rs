@@ -78,6 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
+    Path,
     Mask,
     Rename(PathBuf),
     NewFolder,
@@ -375,6 +376,7 @@ struct AppState {
     favorites: Vec<FavoriteItem>,
     drives: Vec<DriveInfo>,
     tabs: Vec<TabState>,
+    visits: visits::Visits,
     active_tab: usize,
     search_query: String,
     search_focused: bool,
@@ -418,6 +420,8 @@ struct AppState {
     dpi: f32,
 }
 mod drag;
+mod visits;
+mod address;
 pub(crate) use drag::{drop_site,spring_open,pin_folders,after_drop,receive_files};
 const TIMER_DROP_REFRESH:usize=87;
 
@@ -1349,6 +1353,7 @@ impl AppState {
         let req_id = {
             let pane = &mut self.tabs[tab_idx].panes[p_idx];
             if !is_reload && push_history && !pane.in_benchmark && pane.listing.current_path != path {
+                if !self.settings.disable_visits { self.visits.record(&path,true); }
                 pane.back_stack.push(pane.listing.current_path.clone());
                 pane.forward_stack.clear();
             }
@@ -1612,6 +1617,7 @@ impl AppState {
         if is_dir {
             self.navigate_active(target, true);
         } else {
+            if !self.settings.disable_visits { self.visits.record(&target,false); }
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
                 let wide: Vec<u16> = target
@@ -2269,6 +2275,13 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if matches!(pr.kind,PromptKind::Path){
+            let path=address::expand(&self.pane().saved_path,&pr.input);
+            if path.is_absolute(){self.navigate_active(path,true)}else{
+                self.prompt=Some(pr);self.show_toast(hwnd,"Введите полный путь к папке");
+            }
+            return;
+        }
         if matches!(pr.kind,PromptKind::Mask){
             self.apply_selection(Some(&pr.input));
             return;
@@ -2283,7 +2296,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Mask=>return,
+            PromptKind::Path|PromptKind::Mask=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2516,6 +2529,7 @@ pub fn run(
         favorites: crate::selection::favorites(),
         drag_group:false,drag_file:false,drop_registration:None,
         drives: scan_drives_fast(),
+        visits: visits::Visits::default(),
         tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
         active_tab: 0,
         search_query: String::new(),
@@ -3560,6 +3574,15 @@ unsafe fn wnd_proc_inner(
             }
             LRESULT(0)
         }
+        address::READY=>{
+            if let Some((raw,answer))=address::REPLY.lock().unwrap().take(){
+                if let Some(pr)=state.prompt.as_mut().filter(|p|matches!(p.kind,PromptKind::Path)&&p.input==raw){
+                    if let Some(value)=answer {pr.input=value;}else{state.show_toast(hwnd,"Папка не найдена");}
+                    let _=InvalidateRect(hwnd,None,false);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_APP_PREVIEW_READY => {
             if lparam.0 != 0 {
                 let (req_id, text) = *Box::from_raw(lparam.0 as *mut (u64, String));
@@ -4145,7 +4168,7 @@ unsafe fn wnd_proc_inner(
                         match h.action.clone() {
                             ClickAction::SelectTab(i) | ClickAction::CloseTab(i) => {
                                 if state.tabs.len() > 1 && i < state.tabs.len() {
-                                    state.tabs.remove(i);
+                                    state.close_at(i);
                                     if state.active_tab >= state.tabs.len() {
                                         state.active_tab = state.tabs.len() - 1;
                                     }
@@ -4424,7 +4447,7 @@ unsafe fn wnd_proc_inner(
                     }
                     ClickAction::CloseTab(i) => {
                         if state.tabs.len() > 1 && i < state.tabs.len() {
-                            state.tabs.remove(i);
+                            state.close_at(i);
                             if state.active_tab >= state.tabs.len() {
                                 state.active_tab = state.tabs.len() - 1;
                             }
@@ -4918,7 +4941,11 @@ unsafe fn wnd_proc_inner(
             }
 
             if state.prompt.is_some() {
-                if vk == VK_ESCAPE.0 {
+                if vk==VK_TAB.0 {
+                    if let Some(p)=state.prompt.as_ref().filter(|p|matches!(p.kind,PromptKind::Path)){
+                        address::complete(hwnd,state.pane().saved_path.clone(),p.input.clone());
+                    }
+                } else if vk == VK_ESCAPE.0 {
                     state.prompt = None;
                     let _ = InvalidateRect(hwnd, None, false);
                 } else if vk == VK_RETURN.0 {
@@ -4927,6 +4954,7 @@ unsafe fn wnd_proc_inner(
                 } else if ctrl && vk == VK_V.0 {
                     if let Some(clip) = clipboard_get_text(hwnd) {
                         if let Some(ref mut pr) = state.prompt {
+                            if matches!(pr.kind,PromptKind::Path) && std::path::Path::new(clip.trim().trim_matches('"')).is_absolute(){pr.input.clear();}
                             pr.input.push_str(&clip);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -4989,6 +5017,26 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && !shift && vk==0x4C{
+                let path=&state.pane().saved_path;
+                let input=if is_this_pc_path(path){String::new()}else{format!("{}\\",path.display().to_string().trim_end_matches('\\'))};
+                state.prompt=Some(PromptState{kind:PromptKind::Path,title:"Путь · Tab дополнить · Del очистить",input});
+                let _=InvalidateRect(hwnd,None,false);
+                return LRESULT(0);
+            }
+            if ctrl && shift && vk==0x50 {
+                if lparam.0 & (1<<30)==0 && !address::terminal(&state.pane().saved_path){
+                    state.show_toast(hwnd,"Не удалось открыть PowerShell в этой папке");
+                }
+                return LRESULT(0);
+            }
+            if ctrl && shift && (vk==VK_T.0 || vk==VK_H.0) {
+                if lparam.0 & (1<<30)==0 {
+                    if vk==VK_T.0 {state.reopen(hwnd)} else {state.show_visits(hwnd)}
+                    let _=InvalidateRect(hwnd,None,false);
+                }
+                return LRESULT(0);
+            }
             if ctrl && shift && matches!(vk,0x45|0x52){
                 if lparam.0 & (1<<30)==0 {
                     let msg=if vk==0x45{
@@ -5283,7 +5331,7 @@ unsafe fn wnd_proc_inner(
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
                 if state.tabs.len() > 1 {
-                    state.tabs.remove(state.active_tab);
+                    state.close_at(state.active_tab);
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;
                     }

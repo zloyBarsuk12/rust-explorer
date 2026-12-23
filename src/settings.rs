@@ -309,6 +309,7 @@ pub struct AppSettings {
     pub show_hidden: bool,
     pub hide_known_extensions: bool,
     pub mark_recent: bool,
+    pub disable_visits: bool,
     pub punto_auto: bool,
     pub taskbar_opacity: f32,
     pub widget_cpu_ram: bool,
@@ -396,6 +397,7 @@ impl Default for AppSettings {
             show_hidden: false,
             hide_known_extensions: false,
             mark_recent: false,
+            disable_visits: false,
             punto_auto: true,
             taskbar_opacity: 0.40,
             widget_cpu_ram: true,
@@ -615,6 +617,7 @@ impl AppSettings {
                     "show_hidden" => s.show_hidden = v == "true",
                     "hide_known_extensions" => s.hide_known_extensions = v == "true",
                     "mark_recent" => s.mark_recent = v == "true",
+                    "disable_visits" => s.disable_visits = v == "true",
                     "punto_auto" => s.punto_auto = v != "false",
                     "taskbar_opacity" => {
                         if let Ok(val) = v.parse::<f32>() {
@@ -716,7 +719,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -731,6 +734,7 @@ impl AppSettings {
             self.show_hidden,
             self.hide_known_extensions,
             self.mark_recent,
+            self.disable_visits,
             self.punto_auto,
             self.taskbar_opacity,
             self.widget_cpu_ram,
