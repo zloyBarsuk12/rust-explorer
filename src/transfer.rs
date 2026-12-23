@@ -124,7 +124,8 @@ pub(super) fn copy(
     prog: Option<&FileOpProgress>,
     journal: &mut Journal,
 ) -> io::Result<()> {
-    let guard = if journal.moving {
+    let verify = prog.is_some_and(|p| p.verify);
+    let guard = if journal.moving || verify {
         Some(locked(src, false)?)
     } else {
         None
@@ -150,11 +151,59 @@ pub(super) fn copy(
     }
     result?;
     if let Some(before) = before {
-        let after = stamp(&locked(dst, false)?)?;
+        let mut destination = locked(dst, false)?;
+        let after = stamp(&destination)?;
+        if verify {
+            use std::io::Read;
+            let mut input = guard.as_ref().unwrap();
+            let mut buf = vec![0u8; 128 * 1024];
+            let (left, right) = buf.split_at_mut(64 * 1024);
+            loop {
+                if prog.is_some_and(FileOpProgress::is_cancelled) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = input.read(left)?;
+                if n == 0 {
+                    break;
+                }
+                destination.read_exact(&mut right[..n])?;
+                if left[..n] != right[..n] {
+                    return Err(io::Error::other("Содержимое копии отличается"));
+                }
+            }
+        }
         if (before.3, before.4) != (after.3, after.4) {
             return Err(io::Error::other("Неверная длина копии"));
         }
-        journal.files.push((src.into(), before, dst.into(), after));
+        if journal.moving {
+            journal.files.push((src.into(), before, dst.into(), after));
+        }
     }
     Ok(())
+}
+#[test]
+fn verified_copy_with_pause_and_cancel() {
+    let dir = std::env::temp_dir().join(format!("verified-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b");
+    let mut p = FileOpProgress::new("test", false);
+    p.verify = true;
+    std::fs::write(&a, vec![77; 150001]).unwrap();
+    p.paused.store(true, Ordering::Relaxed);
+    std::thread::scope(|s| {
+        let t = s.spawn(|| copy(&a, &b, Some(&p), &mut Journal::default()));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let paused = !t.is_finished();
+        p.paused.store(false, Ordering::Relaxed);
+        t.join().unwrap().unwrap();
+        assert!(paused);
+    });
+    assert_eq!(std::fs::read(&b).unwrap(), std::fs::read(&a).unwrap());
+    p.paused.store(true, Ordering::Relaxed);
+    p.cancel.store(true, Ordering::Relaxed);
+    assert!(p.is_cancelled());
+    std::fs::remove_file(a).unwrap();
+    std::fs::remove_file(b).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

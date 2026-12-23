@@ -171,6 +171,8 @@ pub struct FileOpProgress {
     pub files_total: AtomicU32,
     pub indeterminate: AtomicBool,
     pub cancel: AtomicBool,
+    pub paused:AtomicBool,
+    pub verify:bool,
     pub started_tick_ms: u64,
 }
 
@@ -185,6 +187,7 @@ impl FileOpProgress {
             files_total: AtomicU32::new(0),
             indeterminate: AtomicBool::new(indeterminate),
             cancel: AtomicBool::new(false),
+            paused:AtomicBool::new(false),verify:false,
             started_tick_ms: unsafe { GetTickCount64() },
         }
     }
@@ -198,6 +201,9 @@ impl FileOpProgress {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed)&&!self.cancel.load(Ordering::Relaxed){
+            std::thread::sleep(std::time::Duration::from_millis(75));
+        }
         self.cancel.load(Ordering::Relaxed)
     }
 

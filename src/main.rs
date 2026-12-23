@@ -9,6 +9,7 @@ mod graphics;
 mod history;
 mod preview;
 mod views;
+mod shell_menu;
 mod library;
 mod icons;
 mod listing;
@@ -256,6 +257,9 @@ fn perform_uninstall() {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--system-menu")){
+        unsafe{shell_menu::run();}return
+    }
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--quick-look")){
         let index=std::env::args().nth(2).and_then(|s|s.parse().ok()).unwrap_or_default();
         unsafe{let _=preview::run(index);}

@@ -78,7 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
-    TabName,Space,Icon(PathBuf),
+    TabName,Space,Icon(PathBuf),Batch(bool),
     Path,
     Mask,
     Rename(PathBuf),
@@ -423,6 +423,7 @@ struct AppState {
     hover_paste_armed: bool,
     loading_anim_tick: u32,
     preview_req_id: u64,
+    jobs:queue::Queue,
     active_file_op: Option<ActiveFileOp>,
     file_op_seq: u64,
     file_op_anim_tick: u32,
@@ -433,6 +434,9 @@ struct AppState {
 mod drag;
 mod visits;
 mod spaces;
+mod batch;
+mod actions;
+mod queue;
 mod organize;
 mod folder_menu;
 mod address;
@@ -1556,7 +1560,9 @@ impl AppState {
         }
         self.file_op_seq = self.file_op_seq.wrapping_add(1);
         let op_id = self.file_op_seq;
-        let progress = Arc::new(FileOpProgress::new(title, indeterminate));
+        let mut progress=FileOpProgress::new(title,indeterminate);
+        progress.verify=self.jobs.verify;
+        let progress=Arc::new(progress);
         let prog_bg = Arc::clone(&progress);
         self.active_file_op = Some(ActiveFileOp {
             id: op_id,
@@ -1927,6 +1933,7 @@ impl AppState {
                         } else {
                             None
                         };
+                        if !is_move&&self.active_file_op.is_some(){self.enqueue(hwnd,clip_paths,dst_dir);return}
                         let op_title = if is_move { "Перемещение" } else { "Копирование" };
                         self.launch_bg_file_op(hwnd, op_title, false, true, move |op_id, prog| {
                             let rep = copy_or_move_paths_with_progress(
@@ -2291,6 +2298,7 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if let PromptKind::Batch(create)=pr.kind{self.batch(hwnd,&pr.input,create);return}
         if let PromptKind::Icon(folder)=pr.kind{self.set_icon(hwnd,folder,&pr.input);return}
         if matches!(pr.kind,PromptKind::Space){self.named_space(hwnd,&pr.input);return}
         if matches!(pr.kind,PromptKind::TabName){self.tab_mut().label=pr.input.trim().chars().filter(|c|!c.is_control()).take(48).collect();return}
@@ -2315,7 +2323,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)=>return,
+            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2584,6 +2592,7 @@ pub fn run(
         hover_paste_armed: false,
         loading_anim_tick: 0,
         preview_req_id: 0,
+        jobs:queue::Queue::default(),
         active_file_op: None,
         file_op_seq: 0,
         file_op_anim_tick: 0,
@@ -3591,8 +3600,10 @@ unsafe fn wnd_proc_inner(
                     spawn_async_drives_refresh(hwnd);
                 }
                 if let Some(msg) = outcome.toast_msg {
+                    state.jobs.record(&msg);
                     state.show_toast(hwnd, msg);
                 }
+                state.next_copy(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -3976,7 +3987,9 @@ unsafe fn wnd_proc_inner(
             });
 
             let fob_snap = state.active_file_op.as_ref().map(|op| {
-                let (h, d, r, ind) = op.progress.snapshot_display();
+                let (mut h, d, r, ind) = op.progress.snapshot_display();
+                if state.jobs.len()>0{h=format!("+{} · {}",state.jobs.len(),h)}
+                if op.progress.paused.load(Ordering::Relaxed){h=format!("Пауза · Ctrl+Q · {h}")}
                 (h, d, r, ind, op.cancellable)
             });
             let fob_view = fob_snap.as_ref().map(|(h, d, r, ind, canc)| FileOpBannerView {
@@ -4338,6 +4351,7 @@ unsafe fn wnd_proc_inner(
                     }
                 }
             }
+            if hit_entry && wparam.0&4!=0 {state.system_menu(hwnd);return LRESULT(0);}
             // Right-clicking on empty folder whitespace in Left/Right pane MUST focus that pane
             // so "Вставить" / "Создать папку" targets the clicked pane instead of the old one!
             if !hit_entry {
@@ -5060,6 +5074,13 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && shift && vk==0x41{state.actions(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
+            if ctrl && vk==0x51 {state.queue_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
+            if ctrl && shift && matches!(vk,0x42|0x44) {
+                let create=vk==0x44;
+                state.prompt=Some(PromptState{kind:PromptKind::Batch(create),title:if create{"Папки · разделяйте точкой с запятой"}else{"{name}-{n}  ·  старое=>новое  ·  re:шаблон=>замена"},input:String::new()});
+                let _=InvalidateRect(hwnd,None,false);return LRESULT(0);
+            }
             if ctrl && shift && vk==0x47 {state.organize(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && shift && vk==0x53 {state.space_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && shift && vk==0x56 {
@@ -5235,6 +5256,7 @@ unsafe fn wnd_proc_inner(
                     let other_idx = 1 - state.tab().active_pane;
                     let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
                     if !src_paths.is_empty() && !is_this_pc_path(&dst_dir) {
+                        if state.active_file_op.is_some(){state.enqueue(hwnd,src_paths,dst_dir);return LRESULT(0)}
                         let tab_idx = state.active_tab;
                         let dst_reload = dst_dir.clone();
                         state.launch_bg_file_op(
