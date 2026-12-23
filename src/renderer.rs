@@ -3073,15 +3073,20 @@ impl Renderer {
 
         if mode == ViewMode::List {
             let col_bot = list_top + COL_HEADER_H;
-            let show_date = pw >= 420.0;
-            let show_type = pw >= 600.0;
+            let options=settings.folder(&pane.listing.current_path).unwrap_or_else(||crate::views::View::new(mode,sort_col,sort_asc));
+            let show_date = options.date && pw >= 420.0;
+            let show_type = (options.kind||options.groups) && pw >= if show_date{600.0}else{440.0};
+            let checkbox=if options.checks{22.0}else{0.0};
+            let tint=if options.colors{unsafe{target.CreateSolidColorBrush(&D2D1_COLOR_F::default(),None).ok()}}else{None};
+            let sort_col=options.sort;
+            let sort_asc=options.asc;
             let arrow = if sort_asc { "  ˄" } else { "  ˅" };
             let name_hdr = if sort_col == SortColumn::Name { format!("Имя{}", arrow) } else { "Имя".to_string() };
             let date_hdr = if sort_col == SortColumn::Date { format!("Дата изменения{}", arrow) } else { "Дата изменения".to_string() };
             let size_hdr = if sort_col == SortColumn::Size { format!("Размер{}", arrow) } else { "Размер".to_string() };
 
             // Authentic Windows 11 Details column layout: Имя | Дата изменения | Тип | Размер
-            let size_l = bounds.right - 106.0;
+            let size_l = bounds.right - if !options.size{12.0}else if options.bytes{135.0}else{106.0};
             let type_l = if show_type { size_l - 156.0 } else { size_l };
             let date_l = if show_date { type_l - 144.0 } else { type_l };
 
@@ -3095,11 +3100,13 @@ impl Renderer {
                 hits.push(HitRegion { left: date_r.left, top: list_top, right: date_r.right, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Date) });
             }
             if show_type {
-                self.draw_str(target, "Тип", &f_small, D2D_RECT_F { left: type_l, top: list_top, right: size_l - 8.0, bottom: col_bot }, &b_muted);
+                self.draw_str(target, if options.groups{"Группа"}else if options.extension{"Расширение"}else{"Тип"}, &f_small, D2D_RECT_F { left: type_l, top: list_top, right: size_l - 8.0, bottom: col_bot }, &b_muted);
             }
+            if options.size {
             let size_r = D2D_RECT_F { left: size_l, top: list_top, right: bounds.right - 18.0, bottom: col_bot };
             self.draw_str(target, &size_hdr, &f_right, size_r, if sort_col == SortColumn::Size { &b_text } else { &b_muted });
             hits.push(HitRegion { left: size_r.left, top: list_top, right: bounds.right - 8.0, bottom: col_bot, is_titlebar_control: false, action: ClickAction::SortBy(SortColumn::Size) });
+            }
 
             unsafe {
                 // Subtle Windows 11 column header dividers
@@ -3168,7 +3175,7 @@ impl Renderer {
             let vis_rows = (((bounds.bottom - list_top).max(0.0) / row_h).ceil() as usize) + 2;
             let end_vis = (first_vis + vis_rows).min(total);
             let icon_px = (20.0 * icon_scale.clamp(0.85, 1.40)).round();
-            let text_left_off = 22.0 + icon_px + 10.0;
+            let text_left_off = 22.0 + icon_px + 10.0+checkbox;
 
             for vi in first_vis..end_vis {
                 let ei = pane.visible_indices[vi];
@@ -3207,13 +3214,34 @@ impl Renderer {
                     full_p_opt.as_deref(),
                     ename,
                     entry.is_dir,
-                    bounds.left + 16.0,
+                    bounds.left + 16.0+checkbox,
                     y + (row_h - icon_px) * 0.5,
                     icon_px,
                     if is_dimmed && !is_sel { 0.58 } else { 1.0 },
                     notify_hwnd,
                 );
 
+                let group=if options.groups||options.colors{crate::views::group(entry,ename)}else{0};
+                if options.groups && vi>0{
+                    let prev=&pane.listing.entries[pane.visible_indices[vi-1]];
+                    if crate::views::group(prev,pane.listing.name_of(prev))!=group{
+                        unsafe{target.DrawLine(D2D_POINT_2F{x:row_r.left,y},D2D_POINT_2F{x:row_r.right,y},&b_border_strong,1.,None);}
+                    }
+                }
+                if options.checks{
+                    let rect=D2D_RECT_F{left:row_r.left+5.,top:y+row_h/2.-7.,right:row_r.left+19.,bottom:y+row_h/2.+7.};
+                    unsafe{
+                        target.DrawRectangle(&rect,if is_sel{&b_accent}else{&b_muted},1.,None);
+                        if is_sel{target.FillRectangle(&D2D_RECT_F{left:rect.left+3.,right:rect.right-3.,top:rect.top+3.,bottom:rect.bottom-3.},&b_accent);}
+                    }
+                }
+                let mut ink=&b_text;
+                if let Some(t)=tint.as_ref().filter(|_|(1..=6).contains(&group)){
+                    let (r,g,b)=[(0.36,0.84,0.67),(0.80,0.64,1.),(0.49,0.79,1.),(1.,0.75,0.43),(0.98,0.60,0.75),(0.97,0.55,0.49)][group as usize-1];
+                    let k=if settings.theme.is_light(){0.47}else{1.};
+                    unsafe{t.SetColor(&D2D1_COLOR_F{r:r*k,g:g*k,b:b*k,a:1.})}
+                    ink=t;
+                }
                 let name_right = if show_date {
                     date_l - 10.0
                 } else if show_type {
@@ -3226,7 +3254,7 @@ impl Renderer {
                     crate::preview::display_name(ename,entry.is_dir,settings.hide_known_extensions),
                     &f_text,
                     D2D_RECT_F { left: bounds.left + text_left_off, top: y, right: name_right.max(bounds.left + 84.0), bottom: y + row_h },
-                    if is_dimmed && !is_sel { &b_muted } else if settings.mark_recent && now.checked_sub(entry.modified_secs).is_some_and(|age|age<86400) { &b_accent } else { &b_text },
+                    if is_dimmed && !is_sel { &b_muted } else if settings.mark_recent && now.checked_sub(entry.modified_secs).is_some_and(|age|age<86400) { &b_accent } else { ink },
                 );
 
                 if show_date {
@@ -3237,12 +3265,13 @@ impl Renderer {
                 }
 
                 if show_type {
-                    self.draw_str(target, kind_s, &f_small, D2D_RECT_F { left: type_l, top: y, right: size_l - 8.0, bottom: y + row_h }, &b_muted);
+                    let label=if options.groups{crate::views::GROUPS[group as usize]}else if options.extension&&!entry.is_dir{crate::views::extension(ename)}else{kind_s};
+                    self.draw_str(target, label, &f_small, D2D_RECT_F { left: type_l, top: y, right: size_l - 8.0, bottom: y + row_h }, &b_muted);
                 }
 
-                if !entry.is_dir {
+                if !entry.is_dir && options.size {
                     let mut sbuf = std::mem::take(&mut self.size_buf);
-                    format_size(entry.size, false, &mut sbuf);
+                    if options.bytes{sbuf.clear();let _=std::fmt::Write::write_fmt(&mut sbuf,format_args!("{}",entry.size));}else{format_size(entry.size, false, &mut sbuf);}
                     self.draw_str(target, &sbuf, &f_right, D2D_RECT_F { left: size_l, top: y, right: bounds.right - 18.0, bottom: y + row_h }, &b_muted);
                     self.size_buf = sbuf;
                 }

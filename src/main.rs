@@ -8,6 +8,7 @@ mod gpu_sensor;
 mod graphics;
 mod history;
 mod preview;
+mod views;
 mod icons;
 mod listing;
 mod marquee;

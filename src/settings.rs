@@ -296,6 +296,7 @@ pub struct AppSettings {
     pub backdrop: BackdropMode,
     pub view_mode: ViewMode,
     pub dual_pane: bool,
+    pub folders: Vec<(PathBuf,crate::views::View)>,
     pub drive_views: Vec<(char, ViewMode)>,
     pub drive_sorts: Vec<(char, SortColumn, bool)>,
     pub show_inspector: bool,
@@ -384,6 +385,7 @@ impl Default for AppSettings {
             backdrop: BackdropMode::Acrylic,
             view_mode: ViewMode::List,
             dual_pane: false,
+            folders:Vec::new(),
             drive_views: Vec::new(),
             drive_sorts: Vec::new(),
             show_inspector: false,
@@ -588,6 +590,11 @@ impl AppSettings {
                         }
                     }
                     "dual_pane" => s.dual_pane = v == "true",
+                    "folder" if s.folders.len()<128=>{
+                        if let Some((code,path))=v.split_once('|'){
+                            if let Some(view)=crate::views::View::decode(code){s.folders.push((path.into(),view));}
+                        }
+                    }
                     "drive_views" => s.drive_views = parse_drive_views(v),
                     "drive_sorts" => s.drive_sorts = parse_drive_sorts(v),
                     "show_inspector" => s.show_inspector = v == "true",
@@ -778,6 +785,10 @@ impl AppSettings {
             data.push('\n');
         }
         let _ = std::fmt::Write::write_fmt(&mut data, format_args!("dual_pane={}\n", self.dual_pane));
+        for (path,v) in &self.folders{
+            let path=path.to_string_lossy();
+            if !path.contains(['\n','\r']){data.push_str(&format!("folder={}|{}\n",v.encode(),path));}
+        }
         if !self.drive_views.is_empty() {
             let encoded: Vec<String> = self
                 .drive_views
@@ -838,7 +849,11 @@ impl AppSettings {
         }
     }
 
+    pub fn folder(&self,path:&Path)->Option<crate::views::View>{
+        self.folders.iter().find(|(p,_)|p==path).map(|v|v.1)
+    }
     pub fn view_for_path(&self, path: &Path) -> ViewMode {
+        if let Some(v)=self.folder(path){return v.mode}
         if let Some(ch) = Self::drive_letter_of(path) {
             if let Some(&(_, vm)) = self.drive_views.iter().find(|(c, _)| *c == ch) {
                 return vm;
@@ -848,6 +863,7 @@ impl AppSettings {
     }
 
     pub fn set_view_for_path(&mut self, path: &Path, vm: ViewMode) {
+        if let Some((_,v))=self.folders.iter_mut().find(|(p,_)|p==path){v.mode=vm;return}
         self.view_mode = vm;
         if let Some(ch) = Self::drive_letter_of(path) {
             if let Some(entry) = self.drive_views.iter_mut().find(|(c, _)| *c == ch) {
@@ -859,6 +875,7 @@ impl AppSettings {
     }
 
     pub fn sort_for_path(&self, path: &Path, default_col: SortColumn, default_asc: bool) -> (SortColumn, bool) {
+        if let Some(v)=self.folder(path){return (v.sort,v.asc)}
         if let Some(ch) = Self::drive_letter_of(path) {
             if let Some(&(_, col, asc)) = self.drive_sorts.iter().find(|(c, _, _)| *c == ch) {
                 return (col, asc);
@@ -868,6 +885,7 @@ impl AppSettings {
     }
 
     pub fn set_sort_for_path(&mut self, path: &Path, col: SortColumn, asc: bool) {
+        if let Some((_,v))=self.folders.iter_mut().find(|(p,_)|p==path){v.sort=col;v.asc=asc;return}
         if let Some(ch) = Self::drive_letter_of(path) {
             if let Some(entry) = self.drive_sorts.iter_mut().find(|(c, _, _)| *c == ch) {
                 entry.1 = col;

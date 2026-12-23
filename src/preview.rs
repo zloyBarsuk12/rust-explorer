@@ -122,8 +122,11 @@ unsafe fn handler(
     h.DoPreview()?;
     Ok(h)
 }
+mod media;
 #[derive(Default)]
 struct View {
+    animation: Option<media::Animation>,
+    player: Option<media::Player>,
     handler: Option<IPreviewHandler>,
     child: HWND,
     bitmap: HBITMAP,
@@ -158,6 +161,34 @@ unsafe fn render(hwnd: HWND, p: &Path) -> Result<View> {
         ext.as_str(),
         "pdf" | "mp4" | "mkv" | "avi" | "mov" | "mp3" | "wav" | "flac" | "m4a" | "webm" | "gif"
     );
+    if ext == "gif" {
+        view.animation = media::Animation::open(hwnd, &path, r);
+        if view.animation.is_some() {
+            return Ok(view);
+        }
+    }
+    if media && ext != "gif" && ext != "pdf" {
+        view.player = media::Player::open(hwnd, p, &ext, r);
+        if view.player.is_some() {
+            if matches!(ext.as_str(), "wav" | "mp3" | "flac" | "m4a") {
+                view.child = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("♪   Воспроизведение     ·     P   пауза / продолжить"),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x201),
+                    0,
+                    0,
+                    r.right,
+                    r.bottom,
+                    hwnd,
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+            return Ok(view);
+        }
+    }
     if media {
         if let Ok(h) = handler(hwnd, &item, &path, &ext, &r) {
             view.handler = Some(h);
@@ -291,13 +322,32 @@ pub unsafe fn run(mut index: usize) -> Result<()> {
             list.len()
         );
         SetWindowTextW(hwnd, &HSTRING::from(label))?;
-        let _view = render(hwnd, p);
+        let _ = InvalidateRect(hwnd, None, true);
+        let mut _view = render(hwnd, p);
         if _view.is_err() {
             SetWindowTextW(hwnd, w!("Объект недоступен · ← → листать · Esc закрыть"))?;
         }
         loop {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 break 'show;
+            }
+            if let Ok(ref mut view) = _view {
+                if let Some(a) = view.animation.as_mut() {
+                    if msg.hwnd == hwnd && msg.message == WM_PAINT {
+                        a.paint();
+                        continue;
+                    }
+                    if msg.message == WM_TIMER && msg.wParam.0 == media::TICK {
+                        a.advance();
+                        continue;
+                    }
+                }
+                if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x50 {
+                    if let Some(player) = view.player.as_mut() {
+                        player.toggle();
+                        continue;
+                    }
+                }
             }
             if msg.message == WM_KEYDOWN {
                 match msg.wParam.0 {

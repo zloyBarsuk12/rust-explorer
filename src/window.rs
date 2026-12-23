@@ -421,6 +421,7 @@ struct AppState {
 }
 mod drag;
 mod visits;
+mod folder_menu;
 mod address;
 pub(crate) use drag::{drop_site,spring_open,pin_folders,after_drop,receive_files};
 const TIMER_DROP_REFRESH:usize=87;
@@ -1323,6 +1324,7 @@ impl AppState {
         if is_reload && self.tabs[tab_idx].panes[p_idx].in_benchmark {
             return;
         }
+        let view=self.settings.folder(&path);
         let (sc, sa) = self.settings.sort_for_path(&path, self.sort_col, self.sort_asc);
         let is_active_target = tab_idx == self.active_tab && p_idx == self.active_pane_idx();
         if is_active_target {
@@ -1419,7 +1421,7 @@ impl AppState {
         };
         pool.submit((tab_id << 1) | p_idx as u64, move || {
             let mut listing = DirListing::load_dir(&path_bg);
-            listing.sort_by(sc, sa);
+            listing.sort_view(sc, sa,view);
 
             let (lock, cvar) = &*handoff_bg;
             let mut guard = match lock.lock() {
@@ -1583,7 +1585,8 @@ impl AppState {
                 self.sort_asc = sa;
                 let q = self.search_query.clone();
                 let sh = self.settings.show_hidden;
-                self.pane_mut().listing.sort_by(sc, sa);
+                let view=self.settings.folder(&cur);
+                self.pane_mut().listing.sort_view(sc, sa,view);
                 self.pane_mut().apply_filter(&q, sh);
             }
         }
@@ -4401,10 +4404,19 @@ unsafe fn wnd_proc_inner(
             state.drag_file=false;
             if let Some(ClickAction::SelectEntry{pane,visible_idx})=&clicked {
                 let p=&state.tab().panes[*pane];
+                let check=state.settings.folder(&p.listing.current_path).is_some_and(|v|v.mode==ViewMode::List&&v.checks);
+                if check && state.hits.iter().rev().find(|h|h.contains(lx,ly)).is_some_and(|h|lx<h.left+24.0){
+                    state.focus_pane(*pane,false);
+                    let p=state.pane_mut();
+                    if !p.selected_set.remove(visible_idx){p.selected_set.insert(*visible_idx);p.selected_vis=Some(*visible_idx);}
+                    else if p.selected_vis==Some(*visible_idx){p.selected_vis=p.selected_set.iter().next().copied();}
+                    state.refresh_inspector();
+                    let _=InvalidateRect(hwnd,None,false);return LRESULT(0);
+                }
                 let icon=state.hits.iter().rev().find(|h|h.contains(lx,ly)).is_some_and(|h|{
                     match state.pane_view_mode(*pane){
                         ViewMode::Grid=>ly<h.top+(h.bottom-h.top)*0.58,
-                        _=>lx<h.left+42.0,
+                        _=>lx<h.left+if check{64.0}else{42.0},
                     }
                 });
                 let enabled=state.drop_registration.is_some() && state.active_file_op.is_none() && !p.in_benchmark;
@@ -4520,7 +4532,8 @@ unsafe fn wnd_proc_inner(
                         state.settings.save();
                         let q = state.search_query.clone();
                         let sh = state.settings.show_hidden;
-                        state.pane_mut().listing.sort_by(sc, sa);
+                        let view=state.settings.folder(&cur_p);
+                        state.pane_mut().listing.sort_view(sc, sa,view);
                         state.pane_mut().apply_filter(&q, sh);
                         state.refresh_inspector();
                         let lbl = match sc {
@@ -4555,7 +4568,8 @@ unsafe fn wnd_proc_inner(
                         state.settings.save();
                         state.clamp_scroll();
                         state.refresh_inspector();
-                        if let Some(ch) = AppSettings::drive_letter_of(&target_p) {
+                        if state.settings.folder(&target_p).is_some(){state.show_toast(hwnd,"Вид папки сохранён");}
+                        else if let Some(ch) = AppSettings::drive_letter_of(&target_p) {
                             state.show_toast(
                                 hwnd,
                                 format!("Диск {}: — сохранён вид «{}»", ch, vm.label_ru()),
@@ -4758,7 +4772,8 @@ unsafe fn wnd_proc_inner(
                         state.settings.save();
                         let q = state.search_query.clone();
                         let sh = state.settings.show_hidden;
-                        state.pane_mut().listing.sort_by(sc, sa);
+                        let view=state.settings.folder(&cur_p);
+                        state.pane_mut().listing.sort_view(sc, sa,view);
                         state.pane_mut().apply_filter(&q, sh);
                         state.refresh_inspector();
                     }
@@ -5017,6 +5032,9 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && shift && vk==0x56 {
+                state.folder_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);
+            }
             if ctrl && !shift && vk==0x4C{
                 let path=&state.pane().saved_path;
                 let input=if is_this_pc_path(path){String::new()}else{format!("{}\\",path.display().to_string().trim_end_matches('\\'))};

@@ -215,10 +215,18 @@ impl DirListing {
     }
 
     pub fn sort_by(&mut self, col: SortColumn, asc: bool) {
+        self.sort_view(col,asc,None)
+    }
+    pub fn sort_view(&mut self,col:SortColumn,asc:bool,view:Option<crate::views::View>){
         let arena = &self.names_arena;
+        let name=|a:&FileEntry| &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
         self.entries.sort_unstable_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
-                let ord = match col {
+                if view.is_some_and(|v|v.groups){
+                    let order=crate::views::group(a,name(a)).cmp(&crate::views::group(b,name(b)));
+                    if !order.is_eq(){return order}
+                }
+                let compare=|col| match col {
                     SortColumn::Name => {
                         let na = &arena[a.name_offset as usize..(a.name_offset + a.name_len) as usize];
                         let nb = &arena[b.name_offset as usize..(b.name_offset + b.name_len) as usize];
@@ -227,7 +235,17 @@ impl DirListing {
                     SortColumn::Date => a.modified_secs.cmp(&b.modified_secs),
                     SortColumn::Size => a.size.cmp(&b.size),
                 };
-                if asc { ord } else { ord.reverse() }
+                let ord=compare(col);
+                let mut ord=if asc { ord } else { ord.reverse() };
+                if ord.is_eq(){
+                    if let Some(v)=view{
+                        if let Some(secondary)=v.secondary{
+                            ord=compare(secondary);
+                            if v.descending{ord=ord.reverse();}
+                        }
+                    }
+                }
+                ord.then_with(||cmp_name_case_insensitive(name(a),name(b)))
             })
         });
     }
@@ -1244,4 +1262,17 @@ mod tests {
         let c_root = DirListing::load_dir(Path::new("C:\\"));
         assert!(!c_root.entries.is_empty(), "FindFirstFileExW on C:\\ must return entries");
     }
+}
+
+#[test]
+fn secondary_and_group_sort(){
+    let mut list=DirListing::new_empty(PathBuf::from("C:\\test"));
+    for (name,size,date) in [("a.txt",3,1),("b.txt",5,1),("c.png",1,2),("d.txt",8,3)]{
+        list.push_entry(name,size,false,false,date);
+    }
+    let mut opts=crate::views::View::new(crate::settings::ViewMode::List,SortColumn::Date,true);
+    opts.secondary=Some(SortColumn::Size);opts.descending=true;opts.groups=true;
+    list.sort_view(opts.sort,opts.asc,Some(opts));
+    let names=list.entries.iter().map(|e|list.name_of(e)).collect::<Vec<_>>();
+    assert_eq!(names,["c.png","b.txt","a.txt","d.txt"]);
 }
