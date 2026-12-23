@@ -78,6 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
+    TabName,Space,Icon(PathBuf),
     Path,
     Mask,
     Rename(PathBuf),
@@ -269,11 +270,18 @@ impl PaneState {
             self.visible_indices.shrink_to(self.listing.entries.len());
         }
         let q = query.to_lowercase();
+        let masks=q.contains(['*','?']).then(||crate::selection::patterns(&q));
+        let color=q.strip_prefix("tag:").and_then(|s|s.parse::<u8>().ok()).filter(|n|(1..=5).contains(n));
+        let lib=color.map(|_|crate::library::read());
         for (i, e) in self.listing.entries.iter().enumerate() {
             if !show_hidden && e.is_hidden {
                 continue;
             }
-            if q.is_empty()
+            if let (Some(n),Some(lib))=(color,lib.as_ref()){
+                if lib.tag(&self.listing.current_path,self.listing.name_of(e))==n{self.visible_indices.push(i);}
+            }else if let Some(masks)=&masks{
+                if crate::selection::matches(masks,self.listing.name_of(e)){self.visible_indices.push(i);}
+            }else if q.is_empty()
                 || self.listing.name_of(e).contains(&q)
                 || self.listing.name_of(e).to_lowercase().contains(&q)
             {
@@ -312,6 +320,7 @@ impl PaneState {
 }
 
 struct TabState {
+    pinned:bool,label:String,color:u8,
     id: u64,
     panes: [PaneState; 2],
     active_pane: usize,
@@ -329,6 +338,7 @@ impl TabState {
                 .unwrap_or_else(|| primary_path.clone())
         };
         Self {
+            pinned:false,label:String::new(),color:0,
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             panes: [
                 PaneState::new_placeholder(primary_path, show_hidden),
@@ -339,6 +349,7 @@ impl TabState {
     }
 
     fn title(&self) -> String {
+        if !self.label.is_empty(){return self.label.clone()}
         let p = &self.panes[0];
         if p.in_benchmark {
             return "50k Bench".to_string();
@@ -421,6 +432,8 @@ struct AppState {
 }
 mod drag;
 mod visits;
+mod spaces;
+mod organize;
 mod folder_menu;
 mod address;
 pub(crate) use drag::{drop_site,spring_open,pin_folders,after_drop,receive_files};
@@ -2278,6 +2291,9 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if let PromptKind::Icon(folder)=pr.kind{self.set_icon(hwnd,folder,&pr.input);return}
+        if matches!(pr.kind,PromptKind::Space){self.named_space(hwnd,&pr.input);return}
+        if matches!(pr.kind,PromptKind::TabName){self.tab_mut().label=pr.input.trim().chars().filter(|c|!c.is_control()).take(48).collect();return}
         if matches!(pr.kind,PromptKind::Path){
             let path=address::expand(&self.pane().saved_path,&pr.input);
             if path.is_absolute(){self.navigate_active(path,true)}else{
@@ -2299,7 +2315,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask=>return,
+            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2497,6 +2513,7 @@ pub fn run(
         );
     }
 
+    crate::library::init();
     let mut settings = AppSettings::load();
     if shell_mode {
         let dirty = !settings.taskbar_enabled || !settings.hide_windows_taskbar;
@@ -2523,6 +2540,7 @@ pub fn run(
         RegisterClassExW(&wc);
     }
 
+    let restore_on_start=initial_dir.is_none()&&settings.restore_workspace;
     let start_dir = initial_dir.unwrap_or_else(|| PathBuf::from(THIS_PC_SENTINEL));
 
     let mut state = Box::new(AppState {
@@ -2617,6 +2635,7 @@ pub fn run(
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        if restore_on_start{st.restore_space(0);}
         st.drop_registration=crate::dropfiles::Registration::install(hwnd).ok();
         if st.drop_registration.is_none(){DragAcceptFiles(hwnd,true);}
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
@@ -2820,6 +2839,7 @@ pub fn trigger_relaunch_admin_from_taskbar(main_hwnd: HWND) {
                 }
             };
             if should_destroy {
+                (*ptr).save_session();
                 let _ = DestroyWindow(main_hwnd);
             }
         }
@@ -3713,6 +3733,7 @@ unsafe fn wnd_proc_inner(
                 }
             }
             if should_destroy {
+                state.save_session();
                 let _ = (state,);
                 let _ = DestroyWindow(hwnd);
             }
@@ -3750,7 +3771,9 @@ unsafe fn wnd_proc_inner(
             }
             LRESULT(0)
         }
+        WM_QUERYENDSESSION=>{state.save_session();LRESULT(1)}
         WM_CLOSE => {
+            state.save_session();
             if state.recording_hotkey.take().is_some() {
                 set_hotkey_recording(false);
             }
@@ -3884,7 +3907,7 @@ unsafe fn wnd_proc_inner(
                 .iter()
                 .enumerate()
                 .map(|(i, t)| TabViewInfo {
-                    title: t.title(),
+                    title: t.title(),pinned:t.pinned,color:t.color,
                     path: t.panes[0].listing.current_path.clone(),
                     active: i == state.active_tab,
                 })
@@ -4171,7 +4194,8 @@ unsafe fn wnd_proc_inner(
                         match h.action.clone() {
                             ClickAction::SelectTab(i) | ClickAction::CloseTab(i) => {
                                 if state.tabs.len() > 1 && i < state.tabs.len() {
-                                    state.close_at(i);
+                                    if state.tabs[i].pinned{return LRESULT(0)}
+                            state.close_at(i);
                                     if state.active_tab >= state.tabs.len() {
                                         state.active_tab = state.tabs.len() - 1;
                                     }
@@ -4445,10 +4469,13 @@ unsafe fn wnd_proc_inner(
                     ClickAction::SelectTab(i) => {
                         if i < state.tabs.len() {
                             state.active_tab = i;
+                            let lazy=state.pane().needs_initial_load;
                             state.ensure_visible_panes_started();
-                            let q = state.search_query.clone();
-                            let sh = state.settings.show_hidden;
-                            state.pane_mut().apply_filter(&q, sh);
+                            if !lazy && !state.search_query.is_empty(){
+                                let q=state.search_query.clone();
+                                let sh=state.settings.show_hidden;
+                                state.pane_mut().apply_filter(&q,sh);
+                            }
                             state.sync_active_drive_prefs();
                             if !state.pane().loading {
                                 let p = state.pane().saved_path.clone();
@@ -4459,6 +4486,7 @@ unsafe fn wnd_proc_inner(
                     }
                     ClickAction::CloseTab(i) => {
                         if state.tabs.len() > 1 && i < state.tabs.len() {
+                            if state.tabs[i].pinned{return LRESULT(0)}
                             state.close_at(i);
                             if state.active_tab >= state.tabs.len() {
                                 state.active_tab = state.tabs.len() - 1;
@@ -5032,6 +5060,8 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && shift && vk==0x47 {state.organize(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
+            if ctrl && shift && vk==0x53 {state.space_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && shift && vk==0x56 {
                 state.folder_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);
             }
@@ -5349,6 +5379,7 @@ unsafe fn wnd_proc_inner(
                 state.refresh_inspector();
             } else if ctrl && vk == VK_W.0 {
                 if state.tabs.len() > 1 {
+                    if state.tab().pinned{state.show_toast(hwnd,"Вкладка закреплена");return LRESULT(0)}
                     state.close_at(state.active_tab);
                     if state.active_tab >= state.tabs.len() {
                         state.active_tab = state.tabs.len() - 1;

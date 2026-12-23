@@ -248,6 +248,7 @@ impl HitRegion {
 }
 
 pub struct TabViewInfo {
+    pub pinned:bool,pub color:u8,
     pub title: String,
     pub path: PathBuf,
     pub active: bool,
@@ -723,7 +724,10 @@ impl Renderer {
             } else if is_drive_root {
                 self.get_stock_drive_bitmap(target)
             } else if is_dir {
-                if is_special_shell_folder_path(p) {
+                let icon=crate::library::read().icons.get(p).cloned();
+                if let Some(icon)=icon{
+                    self.get_async_path_bitmap(target,&icon,false,notify_hwnd).or_else(||self.get_stock_folder_bitmap(target))
+                }else if is_special_shell_folder_path(p) {
                     self.get_async_path_bitmap(target, p, false, notify_hwnd)
                         .or_else(|| self.get_stock_folder_bitmap(target))
                 } else {
@@ -958,7 +962,14 @@ impl Renderer {
                 if t.active { &b_text } else { &b_muted },
             );
 
-            if frame.tabs.len() > 1 {
+            if t.color!=0 {
+                let (r,g,b)=[(0.3,0.65,1.),(0.3,0.8,0.55),(1.,0.69,0.24),(0.96,0.39,0.42),(0.7,0.48,1.)][t.color as usize-1];
+                unsafe{if let Ok(brush)=target.CreateSolidColorBrush(&D2D1_COLOR_F{r,g,b,a:1.},None){
+                    target.FillRectangle(&D2D_RECT_F{left:tx+7.,top:5.,right:tx+tab_w-7.,bottom:8.},&brush);
+                }}
+            }
+            if t.pinned {self.draw_str(&target,"◆",&f_csmall,D2D_RECT_F{left:tx+tab_w-25.,top:6.,right:tx+tab_w-5.,bottom:TITLEBAR_H},&b_text);}
+            if frame.tabs.len() > 1 && !t.pinned {
                 let close_l = tx + tab_w - 25.0;
                 self.draw_str(
                     &target,
@@ -1362,7 +1373,9 @@ impl Renderer {
             (4, "В ZIP", has_sel, ContextAction::ZipArchive),
             (5, "Удалить", has_sel, ContextAction::Trash),
         ];
+        let hidden_commands=crate::library::read().commands;
         for (glyph_id, lbl, enabled, c_act) in cmd_actions {
+            if hidden_commands & (1<<glyph_id)!=0{continue}
             let bw = if compact_cmd {
                 34.0
             } else {
@@ -2576,6 +2589,14 @@ impl Renderer {
         let mut list_top = bounds.top;
         let pw = (bounds.right - bounds.left).max(80.0);
         let pane_is_tpc = is_this_pc_path(&pane.listing.current_path);
+        let tag=|name:&str,r:D2D_RECT_F|{
+            let n=crate::library::read().tag(&pane.listing.current_path,name);
+            if n==0{return}
+            let (red,g,b)=[(0.3,0.65,1.),(0.3,0.8,0.55),(1.,0.69,0.24),(0.96,0.39,0.42),(0.7,0.48,1.)][n as usize-1];
+            unsafe{if let Ok(brush)=target.CreateSolidColorBrush(&D2D1_COLOR_F{r:red,g,b,a:1.},None){
+                target.FillRectangle(&D2D_RECT_F{left:r.right-7.,top:r.top+4.,right:r.right-3.,bottom:r.bottom-4.},&brush);
+            }}
+        };
         let now=if settings.mark_recent {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()} else {0};
         let pane_at_root = is_at_drive_root(&pane.listing.current_path);
         let pane_drive_letter = extract_drive_letter(&pane.listing.current_path);
@@ -3276,6 +3297,7 @@ impl Renderer {
                     self.size_buf = sbuf;
                 }
 
+                tag(ename,row_r);
                 if y + row_h > list_top && y < bounds.bottom {
                     hits.push(HitRegion {
                         left: row_r.left,
@@ -3413,6 +3435,10 @@ impl Renderer {
                     None
                 };
 
+                tag(ename,if mode==ViewMode::Grid{D2D_RECT_F{left:cx,top:cy,right:cx+grid_card_dims(icon_scale).0,bottom:cy+grid_card_dims(icon_scale).1}}else{
+                    let (_,h)=tile_card_dims(self.loaded_font_scale,icon_scale);
+                    D2D_RECT_F{left:cx,top:cy,right:cx+9.,bottom:cy+h}
+                });
                 let live_thumb = if !entry.is_dir && is_thumbnail_image_ext(&ext_low) {
                     full_path_opt
                         .as_deref()
@@ -3621,6 +3647,10 @@ impl Renderer {
                     None
                 };
 
+                tag(ename,if mode==ViewMode::Grid{D2D_RECT_F{left:cx,top:cy,right:cx+grid_card_dims(icon_scale).0,bottom:cy+grid_card_dims(icon_scale).1}}else{
+                    let (_,h)=tile_card_dims(self.loaded_font_scale,icon_scale);
+                    D2D_RECT_F{left:cx,top:cy,right:cx+9.,bottom:cy+h}
+                });
                 let live_thumb = if !entry.is_dir && is_thumbnail_image_ext(&ext_low) {
                     full_path_opt
                         .as_deref()

@@ -9,6 +9,7 @@ mod graphics;
 mod history;
 mod preview;
 mod views;
+mod library;
 mod icons;
 mod listing;
 mod marquee;
