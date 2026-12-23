@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::fan_control::{configure_fan_control, start_telemetry_poller};
 use crate::icons::{clear_async_media_cache, WM_APP_THUMB_READY};
 use crate::listing::{
-    default_favorites, extract_drive_letter, format_date, format_size, is_drive_known_sleeping,
+    extract_drive_letter, format_date, format_size, is_drive_known_sleeping,
     is_this_pc_path, load_quick_preview, scan_drives, scan_drives_fast, scan_local_drives,
     DirListing, DriveInfo, FavoriteItem, SortColumn, THIS_PC_SENTINEL,
 };
@@ -78,6 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
+    Mask,
     Rename(PathBuf),
     NewFolder,
     NewTextFile,
@@ -402,6 +403,9 @@ struct AppState {
     sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
+    drag_group: bool,
+    drag_file: bool,
+    drop_registration: Option<crate::dropfiles::Registration>,
     marquee: Option<crate::marquee::Drag>,
     hover_paste_armed: bool,
     loading_anim_tick: u32,
@@ -413,6 +417,9 @@ struct AppState {
     height: u32,
     dpi: f32,
 }
+mod drag;
+pub(crate) use drag::{drop_site,spring_open,pin_folders,after_drop,receive_files};
+const TIMER_DROP_REFRESH:usize=87;
 
 const TIMER_MARQUEE: usize = 86;
 const TIMER_SUSPEND: usize = 84;
@@ -968,7 +975,7 @@ impl AppState {
 
     fn clamp_sidebar_scroll(&mut self) {
         let body_h = (self.logical_height() - HEADER_TOTAL_H - STATUS_H).max(120.0);
-        let top_static_h = 10.0 + 34.0 + (self.favorites.len() as f32) * 30.0 + 14.0;
+        let top_static_h = 10.0 + 34.0 + 26.0 + (self.favorites.len() as f32) * 30.0 + 14.0;
         let drv_avail_h = (body_h - top_static_h - 6.0).max(32.0);
         let drv_content_h = (self.drives.len() as f32) * 33.0;
         let max_sb = (drv_content_h - drv_avail_h).max(0.0);
@@ -1726,6 +1733,7 @@ impl AppState {
             items.push(ContextMenuItem { label: "Открыть", shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
             if is_dir {
                 items.push(ContextMenuItem { label: "Открыть в новой вкладке", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
+                items.push(ContextMenuItem { label:"В избранное / убрать", shortcut:"", danger:false, separator_above:false, action:ContextAction::PinFolder });
             } else {
                 items.push(ContextMenuItem { label: "Открыть в Блокноте", shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNotepad });
             }
@@ -1771,6 +1779,8 @@ impl AppState {
             items.push(ContextMenuItem { label: "Создать папку…", shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
             items.push(ContextMenuItem { label: "Создать текстовый файл…", shortcut: "", danger: false, separator_above: false, action: ContextAction::NewTextFile });
             items.push(ContextMenuItem { label: "Открыть здесь Терминал", shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenTerminal });
+            items.push(ContextMenuItem { label:"Выделить по маске…", shortcut:"Ctrl+M", danger:false, separator_above:false, action:ContextAction::Mask });
+            items.push(ContextMenuItem { label:"Инверсия выделения", shortcut:"Ctrl+I", danger:false, separator_above:false, action:ContextAction::Invert });
             items.push(ContextMenuItem { label: "Обновить папку", shortcut: "F5", danger: false, separator_above: false, action: ContextAction::Refresh });
             items.push(ContextMenuItem { label: "Свойства папки", shortcut: "", danger: false, separator_above: true, action: ContextAction::Properties });
         }
@@ -1796,6 +1806,9 @@ impl AppState {
         let cur_dir = self.pane().listing.current_path.clone();
 
         match act {
+            ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
+            ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:"Выделить по маске  •  *.jpg; *.png; файл-?.txt",input:String::new()}),
+            ContextAction::Invert=>self.apply_selection(None),
             ContextAction::Open => self.activate_selected(hwnd),
             ContextAction::OpenNewTab => {
                 if let Some((p, true)) = cm_target {
@@ -2251,6 +2264,10 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if matches!(pr.kind,PromptKind::Mask){
+            self.apply_selection(Some(&pr.input));
+            return;
+        }
         let valid_name = match validate_entry_name_ru(&pr.input) {
             Ok(v) => v,
             Err(msg) => {
@@ -2261,6 +2278,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
+            PromptKind::Mask=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2489,7 +2507,8 @@ pub fn run(
         renderer: None,
         settings: settings.clone(),
         hotkeys: HotkeyRegState::default(),
-        favorites: default_favorites(),
+        favorites: crate::selection::favorites(),
+        drag_group:false,drag_file:false,drop_registration:None,
         drives: scan_drives_fast(),
         tabs: vec![TabState::new(start_dir.clone(), settings.show_hidden)],
         active_tab: 0,
@@ -2575,7 +2594,8 @@ pub fn run(
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
-        DragAcceptFiles(hwnd, true);
+        st.drop_registration=crate::dropfiles::Registration::install(hwnd).ok();
+        if st.drop_registration.is_none(){DragAcceptFiles(hwnd,true);}
         st.taskbar_hwnd = create_taskbar(hwnd, &st.settings).unwrap_or_default();
         let fallback = st.taskbar_hwnd.0.is_null();
         if fallback {
@@ -3262,7 +3282,21 @@ unsafe fn wnd_proc_inner(
                         lparam.0 as i16 as f32 / state.scale(),
                         (lparam.0 >> 16) as i16 as f32 / state.scale(),
                     );
-                    state.move_marquee(Some(point), 0.0);
+                    if state.drag_file && msg==WM_MOUSEMOVE && wparam.0&1!=0 {
+                        if let Some(d)=state.marquee.as_mut(){
+                            d.pointer=point;
+                            if d.moved(){
+                                let paths=state.start_drag();
+                                if !paths.is_empty() && crate::dropfiles::start(hwnd,&paths).is_err(){
+                                    after_drop(hwnd,true);
+                                } else {after_drop(hwnd,false);}
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    if !state.drag_file {
+                        state.move_marquee(Some(point), 0.0);
+                    }
                     if msg == WM_LBUTTONUP {
                         state.end_marquee(false);
                     }
@@ -3288,6 +3322,16 @@ unsafe fn wnd_proc_inner(
         }
     }
     match msg {
+        WM_TIMER if wparam.0==TIMER_DROP_REFRESH=>{
+            let _=KillTimer(hwnd,TIMER_DROP_REFRESH);
+            for i in 0..=usize::from(state.settings.dual_pane){
+                let pane=&state.tab().panes[i];
+                if !pane.loading && !pane.in_benchmark && !is_this_pc_path(&pane.saved_path){
+                    state.request_pane_load_ex(state.active_tab,i,pane.saved_path.clone(),false,true,true);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CREATE => {
             let dpi = GetDpiForWindow(hwnd);
             if dpi > 0 {
@@ -3487,9 +3531,18 @@ unsafe fn wnd_proc_inner(
                 }
                 if outcome.reload_active {
                     state.reload_current_silent();
+                    if state.settings.dual_pane && outcome.reload_other_pane.is_none() {
+                        let idx = 1 - state.active_pane_idx();
+                        let other = &state.tab().panes[idx];
+                        if !other.in_benchmark && !other.loading && other.saved_path.is_absolute() {
+                            state.request_pane_load_ex(state.active_tab, idx, other.saved_path.clone(), false, true, true);
+                        }
+                    }
                 }
                 if let Some((ti, pi, p)) = outcome.reload_other_pane {
-                    state.request_pane_load_ex(ti, pi, p, false, true, true);
+                    if state.tabs.get(ti).and_then(|t|t.panes.get(pi)).is_some_and(|pane|pane.saved_path==p) {
+                        state.request_pane_load_ex(ti, pi, p, false, true, true);
+                    }
                 }
                 if outcome.refresh_drives {
                     spawn_async_drives_refresh(hwnd);
@@ -4096,19 +4149,19 @@ unsafe fn wnd_proc_inner(
                                 state.refresh_inspector();
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
-                            ClickAction::SelectEntry { pane, visible_idx } => {
-                                let p_idx = pane.min(1);
-                                state.tab_mut().active_pane = p_idx;
-                                state.pane_mut().select_single(visible_idx);
-                                if let Some((target_p, true)) = state.selected_path_and_dir() {
-                                    let sh = state.settings.show_hidden;
-                                    state.tabs.push(TabState::new(target_p, sh));
-                                    state.active_tab = state.tabs.len() - 1;
-                                    state.ensure_visible_panes_started();
-                                    state.refresh_inspector();
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
+                        ClickAction::SelectEntry { pane, visible_idx } => {
+                            let p=&state.tab().panes[pane];
+                            let path=if is_this_pc_path(&p.listing.current_path){
+                                state.this_pc_path_at(visible_idx)
+                            }else{
+                                p.visible_indices.get(visible_idx).and_then(|&i|p.listing.entries.get(i))
+                                    .filter(|e|e.is_dir).map(|e|p.listing.current_path.join(p.listing.name_of(e)))
+                            };
+                            if let Some(path)=path{
+                                state.tabs.push(TabState::new(path,state.settings.show_hidden));
+                                let _=InvalidateRect(hwnd,None,false);
                             }
+                        }
                             _ => {}
                         }
                         break;
@@ -4303,6 +4356,21 @@ unsafe fn wnd_proc_inner(
 
             state.search_focused = false;
 
+            state.drag_group=false;
+            state.drag_file=false;
+            if let Some(ClickAction::SelectEntry{pane,visible_idx})=&clicked {
+                let p=&state.tab().panes[*pane];
+                let icon=state.hits.iter().rev().find(|h|h.contains(lx,ly)).is_some_and(|h|{
+                    match state.pane_view_mode(*pane){
+                        ViewMode::Grid=>ly<h.top+(h.bottom-h.top)*0.58,
+                        _=>lx<h.left+42.0,
+                    }
+                });
+                let enabled=state.drop_registration.is_some() && state.active_file_op.is_none() && !p.in_benchmark;
+                state.drag_group=p.selected_set.len()>1 && p.selected_set.contains(visible_idx);
+                state.drag_file=enabled &&
+                    (icon || (state.drag_group && wparam.0 & 12==0));
+            }
             match &clicked {
                 Some(ClickAction::SelectEntry { pane, .. }) | Some(ClickAction::FocusPaneBody(pane)) => {
                     state.begin_marquee(*pane, (lx, ly), wparam.0);
@@ -4317,6 +4385,10 @@ unsafe fn wnd_proc_inner(
                     }
                 }
                 match action {
+                    ClickAction::PinHere=> {
+                        let path=state.pane().saved_path.clone();
+                        state.toggle_pin(path);
+                    }
                     ClickAction::SelectTab(i) => {
                         if i < state.tabs.len() {
                             state.active_tab = i;
@@ -4899,6 +4971,11 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl && matches!(vk,0x4D|0x49) {
+                state.execute_context_action(hwnd,if vk==0x4D{ContextAction::Mask}else{ContextAction::Invert});
+                let _=InvalidateRect(hwnd,None,false);
+                return LRESULT(0);
+            }
             if ctrl && vk == VK_A.0 {
                 let p = state.pane_mut();
                 p.selected_set.clear();
@@ -5227,6 +5304,7 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_DESTROY => {
+            drop(state.drop_registration.take());
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
             let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
             let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);

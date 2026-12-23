@@ -111,6 +111,7 @@ pub const TILE_GAP: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
+    Mask, Invert, PinFolder,
     Open,
     OpenNewTab,
     OpenNotepad,
@@ -167,6 +168,7 @@ pub struct FileOpBannerView<'a> {
 
 #[derive(Clone)]
 pub enum ClickAction {
+    PinHere,
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
@@ -1568,6 +1570,10 @@ impl Renderer {
             });
             sy += 34.0;
 
+            let pin=D2D_RECT_F{left:8.0,top:sy,right:SIDEBAR_W-8.0,bottom:sy+24.0};
+            self.draw_str(&target,"  ＋  Избранное",&f_small,pin,&b_muted);
+            hits.push(HitRegion{left:pin.left,top:pin.top,right:pin.right,bottom:pin.bottom,is_titlebar_control:false,action:ClickAction::PinHere});
+            sy+=26.0;
             // Pinned Favorites with real Windows 11 colorful folder icons
             for fav in frame.favorites {
                 if sy + 30.0 > body_bot - 140.0 {
@@ -1591,7 +1597,7 @@ impl Renderer {
                 self.draw_entry_shell_icon(
                     &target,
                     Some(&fav.path),
-                    fav.label,
+                    &fav.label,
                     true,
                     18.0,
                     sy + 5.5,
@@ -1601,7 +1607,7 @@ impl Renderer {
                 );
                 self.draw_str(
                     &target,
-                    fav.label,
+                    &fav.label,
                     if is_cur { &f_bold } else { &f_small },
                     D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 29.0 },
                     &b_text,
@@ -2481,7 +2487,7 @@ impl Renderer {
                 self.draw_entry_shell_icon(
                     target,
                     Some(&fav.path),
-                    fav.label,
+                    &fav.label,
                     true,
                     fx + 12.0,
                     fy + 13.0,
@@ -2491,7 +2497,7 @@ impl Renderer {
                 );
                 self.draw_str(
                     target,
-                    fav.label,
+                    &fav.label,
                     &f_bold,
                     D2D_RECT_F { left: fx + 54.0, top: fy + 9.0, right: fr.right - 10.0, bottom: fy + 30.0 },
                     &b_text,

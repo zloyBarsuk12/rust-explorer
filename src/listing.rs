@@ -60,7 +60,7 @@ pub struct DriveInfo {
 
 #[derive(Clone)]
 pub struct FavoriteItem {
-    pub label: &'static str,
+    pub label: String,
     pub path: PathBuf,
 }
 
@@ -943,7 +943,7 @@ pub fn default_favorites() -> Vec<FavoriteItem> {
     let mut favs = Vec::new();
     if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
         let on_c_drive = extract_drive_letter(&home) == Some('C');
-        favs.push(FavoriteItem { label: "Профиль", path: home.clone() });
+        favs.push(FavoriteItem { label: "Профиль".into(), path: home.clone() });
         let candidates = [
             ("Рабочий стол", "Desktop"),
             ("Документы", "Documents"),
@@ -956,7 +956,7 @@ pub fn default_favorites() -> Vec<FavoriteItem> {
             // `symlink_metadata` reads the entry in `C:\Users\<user>` WITHOUT following NTFS junctions
             // or symlinks onto sleeping HDDs or offline SMB shares!
             if !on_c_drive || std::fs::symlink_metadata(&p).is_ok() {
-                favs.push(FavoriteItem { label: lbl, path: p });
+                favs.push(FavoriteItem { label: lbl.into(), path: p });
             }
         }
     }

@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod desktop_icons;
+mod dropfiles;
+mod selection;
 mod fan_control;
 mod gpu_sensor;
 mod graphics;

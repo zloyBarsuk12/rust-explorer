@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -21,7 +21,10 @@ name = "rust-explorer-setup"
 path = "src/bin/installer.rs"
 
 [dependencies]
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "implement",
+    "Win32_System_SystemServices",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Media_Control",
