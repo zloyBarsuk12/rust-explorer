@@ -83,8 +83,7 @@ pub fn create_tray_popup(tb_hwnd: HWND, tm_hwnd: HWND, settings: &AppSettings) -
         RegisterClassExW(&wc);
     }
 
-    let factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let factory = crate::graphics::shell_factory()?;
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
     let mk_fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
@@ -853,7 +852,7 @@ pub fn show_tray_toast(toast: TrayToast, tb_hwnd: HWND, settings: &AppSettings) 
             };
             RegisterClassExW(&wc);
 
-            let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+            let Ok(factory) = crate::graphics::shell_factory() else {
                 return;
             };
             let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
@@ -1033,8 +1032,23 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            let _ = KillTimer(hwnd, TOAST_TIMER);
+            st.target = None;
+            st.loaded_theme = None;
+            st.b_card = None;
+            st.b_border = None;
+            st.b_text = None;
+            st.b_muted = None;
+            st.b_accent = None;
+            st.icon_bmp = None;
+            st.icon_pid = 0;
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = st.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
@@ -1398,7 +1412,7 @@ pub fn toggle_media_card(
             };
             RegisterClassExW(&wc);
 
-            let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+            let Ok(factory) = crate::graphics::shell_factory() else {
                 return;
             };
             let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {

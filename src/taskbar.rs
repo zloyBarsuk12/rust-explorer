@@ -2442,6 +2442,8 @@ fn refresh_windows(state: &mut TaskbarState) {
         }
     });
     state.groups = local_groups;
+    state.pid_bitmap_cache.retain(|pid, _| state.pid_order.contains(pid));
+    state.icon_cache.retain(|icon, _| state.groups.iter().any(|g| g.hicon == *icon));
     reconcile_live_slots_with_groups(state);
     let mut live_hwnds: HashSet<isize> = HashSet::with_capacity(32);
     for g in &state.groups {
@@ -2497,9 +2499,13 @@ fn ensure_exe_base_icons<'a>(
 }
 
 fn sync_group_tray_alerts(state: &mut TaskbarState) {
-    if state.tray_badge_gen_cache.len() > 256 {
-        state.tray_badge_gen_cache.clear();
-    }
+    // Drop obsolete icon generations on refresh instead of waiting for a full cache.
+    let tray = &state.tray_icons;
+    state.tray_badge_gen_cache.retain(|&(h, gen), _| {
+        tray.iter().any(|e| e.hicon == h && e.icon_gen == gen)
+    });
+    let inline: Vec<_> = tray.iter().take(5).map(|e| e.icon_cache_key()).collect();
+    state.tray_icon_cache.retain(|k, _| inline.contains(k));
 
     // Channel A: Poll Windows 10/11 WPN Notification & Badge DB (0.002ms stat check when idle!)
     let wpn_snap = poll_wpn_notifications();
@@ -2651,9 +2657,40 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
             }
         }
     }
+    state.dynamic_icon_bitmap_cache.retain(|hash, _| {
+        state.groups.iter().any(|g| g.dynamic_icon_hash == *hash)
+    });
 }
 
 impl TaskbarState {
+    fn release_surface(&mut self) {
+        self.target = None;
+        self.loaded_theme = None;
+        self.icon_cache.clear();
+        self.dynamic_icon_bitmap_cache.clear();
+        self.pid_bitmap_cache.clear();
+        self.pinned_icon_cache.clear();
+        self.tray_icon_cache.clear();
+        self.overlay_icon_cache.clear();
+        self.b_dock = None;
+        self.b_pill = None;
+        self.b_border = None;
+        self.b_divider = None;
+        self.b_text = None;
+        self.b_muted = None;
+        self.b_soft = None;
+        self.b_hover = None;
+        self.b_accent = None;
+        self.b_ffront = None;
+        self.b_fback = None;
+        self.b_danger = None;
+        self.b_badge_white = None;
+        self.b_badge_on_accent = None;
+        self.b_badge_ring = None;
+        self.b_media_prog = None;
+        self.b_media_rail = None;
+    }
+
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -4171,13 +4208,7 @@ impl TaskbarState {
 
         let hr = unsafe { target.EndDraw(None, None) };
         if hr.is_err() {
-            self.target = None;
-            self.loaded_theme = None;
-            self.icon_cache.clear();
-            self.dynamic_icon_bitmap_cache.clear();
-            self.pid_bitmap_cache.clear();
-            self.pinned_icon_cache.clear();
-            self.overlay_icon_cache.clear();
+            self.release_surface();
         }
         Ok(())
     }
@@ -4901,13 +4932,7 @@ unsafe fn reposition_taskbar_to_display(hwnd: HWND, state: &mut TaskbarState) {
     state.height = h.max(1) as u32;
 
     // Reset Direct2D render target & caches so RDP / display-adapter resets never leave a blank or ghost bar!
-    state.target = None;
-    state.loaded_theme = None;
-    state.icon_cache.clear();
-    state.dynamic_icon_bitmap_cache.clear();
-    state.pid_bitmap_cache.clear();
-    state.pinned_icon_cache.clear();
-    state.overlay_icon_cache.clear();
+    state.release_surface();
 
     let should_show = state.settings.taskbar_enabled && !state.hidden_for_fullscreen;
     let flags = if should_show {
@@ -5961,8 +5986,14 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             show_task_menu(state.tm_hwnd, screen_x, tb_rect.top, items);
             LRESULT(0)
         }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            state.release_surface();
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let _ = state.render();
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = state.render();
+            }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }

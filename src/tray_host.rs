@@ -156,19 +156,19 @@ static PENDING_TOAST: Mutex<VecDeque<TrayToast>> = Mutex::new(VecDeque::new());
 static OVERLAY_RECORDS: Mutex<Option<HashMap<isize, OverlayRecord>>> = Mutex::new(None);
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
 static TRAY_HOST_CREATE_LOCK: Mutex<()> = Mutex::new(());
-static SUPPLEMENTAL_TRAY_CACHE: Mutex<Option<(Instant, Vec<TrayIconEntry>)>> = Mutex::new(None);
+static SUPPLEMENTAL_TRAY_CACHE: Mutex<Option<(Instant, Arc<[TrayIconEntry]>)>> = Mutex::new(None);
 static SUPPLEMENTAL_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SUPPLEMENTAL_WORKER: OnceLock<Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
 
 #[derive(Clone)]
 struct CachedNotifyRegRule {
-    raw_exe: String,
+    suffix: Option<Box<str>>,
     res_low: String,
     raw_tip: String,
     promoted: bool,
 }
 
-static NOTIFY_REG_CACHE: Mutex<Option<((u32, u32, u32), Vec<CachedNotifyRegRule>)>> =
+static NOTIFY_REG_CACHE: Mutex<Option<((u32, u32, u32), Arc<[CachedNotifyRegRule]>)>> =
     Mutex::new(None);
 static HOST_NATIVE_TRAY_WHEN_HIDDEN: AtomicBool = AtomicBool::new(true);
 static EXPLORER_DESKTOP_BOOTING: AtomicBool = AtomicBool::new(false);
@@ -1066,7 +1066,7 @@ pub fn rebroadcast_taskbar_created() {
 /// 3. Windows 11 `HKCU\Control Panel\NotifyIconSettings` intersected with live running processes
 ///    (exact registered tray apps with real tooltips & `IsPromoted` ordering — zero helper junk!).
 /// 4. Strict hidden-window fallback only if tiers 1–3 return nothing.
-fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
+fn get_cached_supplemental_tray_icons() -> Arc<[TrayIconEntry]> {
     const TTL: Duration = Duration::from_secs(12);
     let mut need_refresh = true;
     let cached = if let Ok(guard) = SUPPLEMENTAL_TRAY_CACHE.lock() {
@@ -1074,12 +1074,12 @@ fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
             if ts.elapsed() < TTL {
                 need_refresh = false;
             }
-            items.clone()
+            Arc::clone(items)
         } else {
-            Vec::new()
+            Arc::default()
         }
     } else {
-        Vec::new()
+        Arc::default()
     };
 
     if need_refresh
@@ -1130,7 +1130,7 @@ fn get_cached_supplemental_tray_icons() -> Vec<TrayIconEntry> {
                                 let prev_len =
                                     guard.as_ref().map(|(_, v)| v.len()).unwrap_or(usize::MAX);
                                 changed = prev_len != merged.len();
-                                *guard = Some((Instant::now(), merged));
+                                *guard = Some((Instant::now(), merged.into()));
                             }
                             SUPPLEMENTAL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
                             if changed {
@@ -1188,7 +1188,7 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
 
     // Tiers 2 & 3: Cached background snapshot of Explorer ToolbarWindow32 + Win11 NotifyIconSettings
     // (never blocks the UI thread on cross-process memory or 2000+ registry/process syscalls!)
-    for it in get_cached_supplemental_tray_icons() {
+    for it in get_cached_supplemental_tray_icons().iter() {
         if it.hwnd_raw != 0 && unsafe { !IsWindow(it.hwnd()).as_bool() } {
             continue;
         }
@@ -1205,7 +1205,7 @@ pub fn get_tray_icons(visible_taskbar_pids: &[u32]) -> Vec<TrayIconEntry> {
             if let Some(ref p) = it.exe_path {
                 seen_exes.insert(p.to_string_lossy().to_lowercase());
             }
-            result.push(it);
+            result.push(it.clone());
         }
     }
 
@@ -1661,7 +1661,7 @@ fn enumerate_running_exes() -> HashMap<String, (u32, PathBuf, isize)> {
     running
 }
 
-fn load_or_get_cached_notify_reg_rules(root: HKEY) -> Vec<CachedNotifyRegRule> {
+fn load_or_get_cached_notify_reg_rules(root: HKEY) -> Arc<[CachedNotifyRegRule]> {
     let mut subkeys: u32 = 0;
     let mut ft = FILETIME::default();
     let info_ok = unsafe {
@@ -1735,8 +1735,10 @@ fn load_or_get_cached_notify_reg_rules(root: HKEY) -> Vec<CachedNotifyRegRule> {
         }
         if let Some(raw_exe) = raw_exe {
             let res_low = resolve_known_folder_path(&raw_exe).to_lowercase();
+            let suffix = raw_exe.strip_prefix('{').and_then(|s| s.split_once('}'))
+                .map(|(_, tail)| tail.to_lowercase().into_boxed_str()).filter(|s| s.len() > 6);
             rules.push(CachedNotifyRegRule {
-                raw_exe,
+                suffix,
                 res_low,
                 raw_tip,
                 promoted,
@@ -1744,6 +1746,7 @@ fn load_or_get_cached_notify_reg_rules(root: HKEY) -> Vec<CachedNotifyRegRule> {
         }
     }
 
+    let rules: Arc<[CachedNotifyRegRule]> = rules.into();
     if info_ok {
         if let Ok(mut guard) = NOTIFY_REG_CACHE.lock() {
             *guard = Some((stamp, rules.clone()));
@@ -1795,24 +1798,15 @@ fn collect_win11_notify_icon_settings(
 
     let mut matched: HashMap<String, RegCand> = HashMap::new();
 
-    for rule in rules {
-        let raw_exe = rule.raw_exe;
-        let res_low = rule.res_low;
-        let raw_tip = rule.raw_tip;
+    for rule in rules.iter() {
+        let raw_tip = &rule.raw_tip;
         let promoted = rule.promoted;
 
         // Match exact resolved path against live running processes (or suffix match if an
         // unrecognized KnownFolder GUID was used).
-        let live_match = running.get(&res_low).or_else(|| {
-            if raw_exe.starts_with('{') {
-                if let Some(end_b) = raw_exe.find('}') {
-                    let suffix_low = raw_exe[end_b + 1..].to_lowercase();
-                    if suffix_low.len() > 6 {
-                        return running.iter().find(|(k, _)| k.ends_with(&suffix_low)).map(|(_, v)| v);
-                    }
-                }
-            }
-            None
+        let live_match = running.get(&rule.res_low).or_else(|| {
+            let suffix = rule.suffix.as_deref()?;
+            running.iter().find(|(k, _)| k.ends_with(suffix)).map(|(_, v)| v)
         });
 
         let Some(&(pid, ref exe_path, hwnd_raw)) = live_match else {
@@ -1833,7 +1827,7 @@ fn collect_win11_notify_icon_settings(
             continue;
         }
 
-        let clean_tip = clean_tooltip_label(&raw_tip);
+        let clean_tip = clean_tooltip_label(raw_tip);
         let label = if !clean_tip.is_empty() && !is_technical_window_title(&clean_tip) {
             clean_tip
         } else {
@@ -1858,7 +1852,7 @@ fn collect_win11_notify_icon_settings(
                     pid,
                     hwnd_raw,
                     exe_path: exe_path.clone(),
-                    raw_tooltip: if raw_tip.is_empty() { label.clone() } else { raw_tip },
+                    raw_tooltip: if raw_tip.is_empty() { label.clone() } else { raw_tip.clone() },
                     tooltip: label,
                     promoted,
                 },

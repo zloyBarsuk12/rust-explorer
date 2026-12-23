@@ -34,17 +34,18 @@ unsafe fn confirm(h: HWND, msg: &str) -> bool {
 }
 unsafe fn diagnostics() -> String {
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::{
-        ProcessStatus::*,
-        Threading::{GetCurrentProcess, GetProcessTimes},
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetGuiResources, GetProcessTimes, GR_GDIOBJECTS, GR_USEROBJECTS,
     };
     let p = GetCurrentProcess();
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-    let _ = GetProcessMemoryInfo(
-        p,
-        (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-        std::mem::size_of_val(&m) as u32,
-    );
+    let m = crate::renderer::process_memory();
+    let private = if m.PrivateWorkingSetSize > 0 {
+        format!("{:.1} MiB", m.PrivateWorkingSetSize as f64 / 1048576.)
+    } else {
+        "n/a".to_string()
+    };
+    let gdi = GetGuiResources(p, GR_GDIOBJECTS);
+    let user = GetGuiResources(p, GR_USEROBJECTS);
     let mut times = [FILETIME::default(); 4];
     let [a, b, c, d] = &mut times;
     let _ = GetProcessTimes(p, a, b, c, d);
@@ -53,7 +54,7 @@ unsafe fn diagnostics() -> String {
     let mib = |n: usize| n as f64 / 1048576.;
     let log = crate::fault_log_path();
     let size = log.metadata().map_or(0, |m| m.len());
-    format!("Rust Explorer {} · PID {}\nPrivate commit   {:.1} MiB\nWorking set   {:.1} MiB\nPeak working set   {:.1} MiB\nCPU time   {:.2} s\nMedia cache   {:.2} MiB\nExplorer restarts   {}\nPortable   {}\n\n{} ({} B)",env!("CARGO_PKG_VERSION"),std::process::id(),mib(m.PrivateUsage),mib(m.WorkingSetSize),mib(m.PeakWorkingSetSize),secs,mib(crate::icons::media_usage()),crate::sys_controls::explorer_watchdog_restarts(),crate::lang::portable_base().is_some(),log.display(),size)
+    format!("Rust Explorer {} · PID {}\nPrivate working set   {private}\nGDI / USER   {gdi} / {user}\nPrivate commit   {:.1} MiB\nWorking set   {:.1} MiB\nPeak working set   {:.1} MiB\nCPU time   {:.2} s\nMedia cache   {:.2} MiB\nExplorer restarts   {}\nPortable   {}\n\n{} ({} B)",env!("CARGO_PKG_VERSION"),std::process::id(),mib(m.PrivateUsage),mib(m.WorkingSetSize),mib(m.PeakWorkingSetSize),secs,mib(crate::icons::media_usage()),crate::sys_controls::explorer_watchdog_restarts(),crate::lang::portable_base().is_some(),log.display(),size)
 }
 impl AppState {
     pub(super) unsafe fn maintenance(&mut self, h: HWND) {
@@ -285,5 +286,6 @@ fn import_preserves_shell_and_programs() {
 #[test]
 fn process_report() {
     let s = unsafe { diagnostics() };
+    assert!(s.contains("Private working set") && s.contains("GDI / USER"));
     assert!(s.contains("Working set") && !s.contains("Working set   0.0 MiB"));
 }

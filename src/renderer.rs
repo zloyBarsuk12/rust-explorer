@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::icons::*;
@@ -317,7 +317,9 @@ pub struct RenderFrame<'a> {
 }
 
 pub struct Renderer {
-    factory: ID2D1Factory,
+    // The target owns its factory. Keep only DPI-independent source pixels
+    // and text formats for the first paint after idle.
+    stock: [Option<RawPremulBitmap>; 4],
     dwrite: IDWriteFactory,
     target: Option<ID2D1HwndRenderTarget>,
     loaded_theme: Option<ThemeId>,
@@ -359,12 +361,38 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn release_surface(&mut self) {
+        self.target = None;
+        self.loaded_theme = None;
+        self.shell_ext_cache.clear();
+        self.async_bmp_cache.clear();
+        self.brush_text = None;
+        self.brush_muted = None;
+        self.brush_accent = None;
+        self.brush_accent_soft = None;
+        self.brush_folder_front = None;
+        self.brush_folder_back = None;
+        self.brush_hover = None;
+        self.brush_bar = None;
+        self.brush_sidebar = None;
+        self.brush_surface = None;
+        self.brush_surface_alt = None;
+        self.brush_card = None;
+        self.brush_pill = None;
+        self.brush_border = None;
+        self.brush_border_strong = None;
+        self.brush_on_accent = None;
+        self.brush_danger = None;
+        self.brush_success = None;
+    }
+
     pub fn invalidate_media(&mut self) {
+        self.stock = Default::default();
+        self.shell_ext_cache.clear();
         self.async_bmp_cache.clear();
     }
 
     pub fn new() -> Result<Self> {
-        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
         let mk_fmt = |size: f32,
@@ -403,7 +431,7 @@ impl Renderer {
         };
 
         Ok(Self {
-            factory,
+            stock: Default::default(),
             text_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             bold_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             small_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
@@ -526,7 +554,8 @@ impl Renderer {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
+            let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+            self.target = Some(crate::graphics::hwnd_target(&factory, &rt_props, &hwnd_props)?);
             self.loaded_theme = None;
             self.shell_ext_cache.clear();
             self.async_bmp_cache.clear();
@@ -616,7 +645,10 @@ impl Renderer {
         if let Some(cached) = self.shell_ext_cache.get("__this_pc__") {
             return cached.clone();
         }
-        let bmp = load_this_pc_shell_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        if self.stock[0].is_none() {
+            self.stock[0] = load_this_pc_shell_icon();
+        }
+        let bmp = self.stock[0].as_ref().and_then(|raw| raw_premul_to_d2d(target, raw));
         self.shell_ext_cache.insert("__this_pc__".to_string(), bmp.clone());
         bmp
     }
@@ -625,7 +657,10 @@ impl Renderer {
         if let Some(cached) = self.shell_ext_cache.get("__dir__") {
             return cached.clone();
         }
-        let bmp = load_stock_folder_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        if self.stock[1].is_none() {
+            self.stock[1] = load_stock_folder_icon();
+        }
+        let bmp = self.stock[1].as_ref().and_then(|raw| raw_premul_to_d2d(target, raw));
         self.shell_ext_cache.insert("__dir__".to_string(), bmp.clone());
         bmp
     }
@@ -634,7 +669,10 @@ impl Renderer {
         if let Some(cached) = self.shell_ext_cache.get("__drive__") {
             return cached.clone();
         }
-        let bmp = load_stock_fixed_drive_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        if self.stock[2].is_none() {
+            self.stock[2] = load_stock_fixed_drive_icon();
+        }
+        let bmp = self.stock[2].as_ref().and_then(|raw| raw_premul_to_d2d(target, raw));
         self.shell_ext_cache.insert("__drive__".to_string(), bmp.clone());
         bmp
     }
@@ -646,7 +684,10 @@ impl Renderer {
         if let Some(cached) = self.shell_ext_cache.get("__file__") {
             return cached.clone();
         }
-        let bmp = load_stock_generic_file_icon().and_then(|raw| raw_premul_to_d2d(target, &raw));
+        if self.stock[3].is_none() {
+            self.stock[3] = load_stock_generic_file_icon();
+        }
+        let bmp = self.stock[3].as_ref().and_then(|raw| raw_premul_to_d2d(target, raw));
         self.shell_ext_cache.insert("__file__".to_string(), bmp.clone());
         bmp
     }
@@ -2253,10 +2294,7 @@ impl Renderer {
 
         let hr = unsafe { target.EndDraw(None, None) };
         if hr.is_err() {
-            self.target = None;
-            self.loaded_theme = None;
-            self.shell_ext_cache.clear();
-            self.async_bmp_cache.clear();
+            self.release_surface();
         }
         Ok(())
     }
@@ -4321,24 +4359,109 @@ fn draw_win11_cmd_glyph(
     }
 }
 
+/// Windows versions without EX2 can still report the full resident working set.
+/// Keep commit separate: PagefileUsage includes nonresident pages.
+pub(crate) fn process_memory() -> PROCESS_MEMORY_COUNTERS_EX2 {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+    let ptr = (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX2).cast();
+    unsafe {
+        let p = GetCurrentProcess();
+        if GetProcessMemoryInfo(p, ptr, std::mem::size_of_val(&m) as u32).is_err() {
+            m = PROCESS_MEMORY_COUNTERS_EX2::default();
+            let _ = GetProcessMemoryInfo(
+                p,
+                (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            );
+        }
+    }
+    m
+}
+
+fn resident_bytes(m: &PROCESS_MEMORY_COUNTERS_EX2) -> usize {
+    if m.PrivateWorkingSetSize != 0 { m.PrivateWorkingSetSize } else { m.WorkingSetSize }
+}
+
 pub fn current_private_or_ws_mb() -> f64 {
-    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut pmc,
-            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        )
+    resident_bytes(&process_memory()) as f64 / 1048576.
+}
+
+#[test]
+fn ram_indicator_uses_resident_pages() {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2 {
+        WorkingSetSize: 64, PrivateWorkingSetSize: 23, PrivateUsage: 91, PagefileUsage: 91,
+        ..Default::default()
     };
-    if ok.is_ok() {
-        let priv_bytes = if pmc.PagefileUsage > 0 {
-            pmc.PagefileUsage
-        } else {
-            pmc.WorkingSetSize
-        };
-        priv_bytes as f64 / (1024.0 * 1024.0)
-    } else {
-        0.0
+    assert_eq!(resident_bytes(&m), 23);
+    m.PrivateWorkingSetSize = 0;
+    assert_eq!(resident_bytes(&m), 64);
+    assert!(current_private_or_ws_mb() > 0.);
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    // Do not register any shell hooks or use the user's file manager.
+    unsafe fn cycle(visible: bool) -> Result<()> {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"), None, WS_POPUP, 60, 60, 128, 80,
+            None, None, None, None,
+        )?;
+        let result = (|| -> Result<()> {
+            let mut r = Renderer::new()?;
+            let theme = AppSettings::default().theme;
+            let sample = || {
+                let dc = GetDC(hwnd);
+                let px = [GetPixel(dc, 24, 28), GetPixel(dc, 90, 28)];
+                ReleaseDC(hwnd, dc);
+                px
+            };
+            if visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+            }
+            for i in 0..25 {
+                r.ensure_target(hwnd, 128, 80, 96.0, theme, 1.0)?;
+                let target = r.target.as_ref().unwrap();
+                target.BeginDraw();
+                target.Clear(Some(&D2D1_COLOR_F { r:0.04, g:0.13, b:0.25, a:1.0 }));
+                target.FillRectangle(
+                    &D2D_RECT_F { left:0., top:0., right:64., bottom:80. },
+                    r.brush_text.as_ref().unwrap(),
+                );
+                target.EndDraw(None,None)?;
+                let before = if visible && i == 0 {
+                    windows::Win32::Graphics::Dwm::DwmFlush()?;
+                    let px = sample();
+                    assert_ne!(px[0], px[1]);
+                    Some(px)
+                } else { None };
+                r.release_surface();
+                assert!(r.target.is_none() && r.brush_text.is_none() && r.loaded_theme.is_none());
+                if let Some(px) = before {
+                    windows::Win32::Graphics::Dwm::DwmFlush()?;
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                    assert_eq!(sample(), px);
+                }
+            }
+            Ok(())
+        })();
+        let _ = DestroyWindow(hwnd);
+        result
+    }
+
+    #[test]
+    fn recreate_software_target() {
+        unsafe { cycle(false).unwrap() }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive desktop"]
+    fn presented_frame_survives_idle() {
+        unsafe { cycle(true).unwrap() }
     }
 }

@@ -110,8 +110,7 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
         RegisterClassExW(&wc);
     }
 
-    let factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let factory = crate::graphics::shell_factory()?;
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
     let small_fmt = unsafe {
         let f = dwrite.CreateTextFormat(

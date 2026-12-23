@@ -383,6 +383,7 @@ struct HotkeyRegState {
 
 struct AppState {
     renderer: Option<Renderer>,
+    last_paint: Option<std::time::Instant>,
     settings: AppSettings,
     hotkeys: HotkeyRegState,
     favorites: Vec<FavoriteItem>,
@@ -453,6 +454,7 @@ const TIMER_DROP_REFRESH:usize=87;
 const TIMER_MARQUEE: usize = 86;
 const TIMER_SUSPEND: usize = 84;
 const TIMER_SETTLE: usize = 85;
+const FRAME_IDLE_MS: u32 = 1500;
 
 // Ask the LFH to decommit unused caches once after a window transition.
 unsafe fn release_idle_heap() {
@@ -634,6 +636,13 @@ const WM_APP_PREVIEW_READY: u32 = WM_APP + 26;
 const WM_APP_FILE_OP_DONE: u32 = WM_APP + 27;
 
 impl AppState {
+    // A hidden or minimized window can forget the entire frame. While visible,
+    // release only the surface so hit testing survives the idle interval.
+    fn release_frame(&mut self) {
+        self.renderer = None;
+        self.last_paint = None;
+    }
+
     fn scale(&self) -> f32 {
         self.dpi / 96.0
     }
@@ -2620,6 +2629,7 @@ pub fn run(
 
     let mut state = Box::new(AppState {
         renderer: None,
+        last_paint: None,
         settings: settings.clone(),
         hotkeys: HotkeyRegState::default(),
         favorites: crate::selection::favorites(),
@@ -3467,8 +3477,18 @@ unsafe fn wnd_proc_inner(
         WM_TIMER => {
             if wparam.0 == TIMER_SETTLE {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
-                if IsWindowVisible(hwnd).as_bool() && state.active_file_op.is_none() && !state.any_pane_loading() {
-                    release_idle_heap();
+                if let Some(last) = state.last_paint {
+                    // A queued WM_TIMER may belong to a frame drawn before the latest one.
+                    let elapsed = last.elapsed().as_millis();
+                    if elapsed < FRAME_IDLE_MS as u128 {
+                        let _ = SetTimer(hwnd, TIMER_SETTLE, FRAME_IDLE_MS - elapsed as u32, None);
+                    } else {
+                        if let Some(renderer) = &mut state.renderer {
+                            renderer.release_surface();
+                        }
+                        state.last_paint = None;
+                        release_idle_heap();
+                    }
                 }
             } else if wparam.0 == TIMER_SUSPEND {
                 if !IsWindowVisible(hwnd).as_bool()
@@ -3838,7 +3858,7 @@ unsafe fn wnd_proc_inner(
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
                 let _ = KillTimer(hwnd, TIMER_SUSPEND);
-                let _ = SetTimer(hwnd, TIMER_SETTLE, 3000, None);
+                let _ = InvalidateRect(hwnd, None, false);
                 let initial = state.pane().needs_initial_load;
                 state.ensure_visible_panes_started();
                 let cur_dir = state.pane().saved_path.clone();
@@ -3852,7 +3872,8 @@ unsafe fn wnd_proc_inner(
             } else {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
                 let _ = SetTimer(hwnd, TIMER_SUSPEND, 8000, None);
-                state.renderer = None;
+                state.release_frame();
+                state.hits = Vec::new();
                 state.invalidate_media();
                 state.watch_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);
@@ -3939,6 +3960,9 @@ unsafe fn wnd_proc_inner(
         WM_SIZE => {
             // SIZE_MINIMIZED == 1: keep valid pre-minimize dimensions and skip minimized 0x0 resize/paint
             if wparam.0 == 1 {
+                let _ = KillTimer(hwnd, TIMER_SETTLE);
+                state.release_frame();
+                state.invalidate_media();
                 return LRESULT(0);
             }
             let nw = (lparam.0 & 0xFFFF) as u32;
@@ -4124,6 +4148,8 @@ unsafe fn wnd_proc_inner(
                     &frame,
                     &mut state.hits,
                 );
+                state.last_paint = Some(std::time::Instant::now());
+                let _ = SetTimer(hwnd, TIMER_SETTLE, FRAME_IDLE_MS, None);
             }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
@@ -5599,6 +5625,8 @@ unsafe fn wnd_proc_inner(
             let _=windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
             drop(state.drop_registration.take());
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
+            let _ = KillTimer(hwnd, TIMER_SETTLE);
+            let _ = KillTimer(hwnd, TIMER_SUSPEND);
             let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
             let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
             let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);

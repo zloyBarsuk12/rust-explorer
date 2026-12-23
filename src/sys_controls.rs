@@ -62,11 +62,27 @@ pub struct StartAppEntry {
     pub path: PathBuf,
 }
 
+// Even S_FALSE increments the calling thread's COM reference count.
+// RPC_E_CHANGED_MODE leaves the existing apartment entirely untouched.
+struct AudioApartment(bool, std::marker::PhantomData<*mut ()>);
+impl AudioApartment {
+    fn enter(mode: windows::Win32::System::Com::COINIT) -> Self {
+        Self(unsafe { CoInitializeEx(None, mode) }.is_ok(), std::marker::PhantomData)
+    }
+}
+impl Drop for AudioApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 unsafe fn with_audio_endpoint<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&IAudioEndpointVolume) -> Result<R>,
 {
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _com = AudioApartment::enter(COINIT_APARTMENTTHREADED);
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
     let device = enumerator
@@ -81,7 +97,7 @@ where
 /// Used to detect whether music/video is actively playing across ANY player (Spotify, YouTube, Патефонъ, etc.).
 pub fn get_audio_peak_level() -> f32 {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = AudioApartment::enter(COINIT_APARTMENTTHREADED);
         let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
             return 0.0;
         };
@@ -132,7 +148,7 @@ pub fn set_master_volume(level: f32) {
         CACHED_MASTER_MUTED.store(false, Ordering::Relaxed);
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = AudioApartment::enter(COINIT_APARTMENTTHREADED);
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             for role in [eMultimedia, eConsole] {
                 if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
@@ -160,7 +176,7 @@ pub fn toggle_master_mute() -> bool {
         let (_, cur_muted) = get_master_audio();
         let next = !cur_muted;
         CACHED_MASTER_MUTED.store(next, Ordering::Relaxed);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = AudioApartment::enter(COINIT_APARTMENTTHREADED);
         if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             for role in [eMultimedia, eConsole] {
                 if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
@@ -1537,9 +1553,7 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
     let raw_tb = tb_hwnd.0 as isize;
     // Lightweight background audio peak & master volume sampler (0 COM calls during fullscreen games!)
     std::thread::spawn(|| {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = AudioApartment::enter(COINIT_MULTITHREADED);
         let mut last_vol_poll: Option<Instant> = None;
         loop {
             if is_fullscreen_game_active() {
@@ -1571,9 +1585,7 @@ pub fn start_media_info_poller(tb_hwnd: HWND) {
         }
     });
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = AudioApartment::enter(COINIT_MULTITHREADED);
         let _ = MEDIA_POLLER_THREAD.set(std::thread::current());
         let mut cached_smtc_mgr: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
         loop {
@@ -1676,9 +1688,7 @@ fn is_non_player_audio_exe(exe_path: &str) -> bool {
 }
 
 fn try_smtc_media_key(kind: u8, only_if_playing: bool) -> bool {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = AudioApartment::enter(COINIT_MULTITHREADED);
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return false;
     };
@@ -1702,7 +1712,7 @@ fn try_smtc_media_key(kind: u8, only_if_playing: bool) -> bool {
 
 fn find_active_wasapi_player_pid_ex() -> (u32, bool) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = AudioApartment::enter(COINIT_MULTITHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {

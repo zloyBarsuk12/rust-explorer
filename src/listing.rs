@@ -166,6 +166,9 @@ impl DirListing {
             let _ = FindClose(h);
         }
 
+        // The listing is immutable in size after enumeration. Reclaim growth
+        // slack on the loader, before it becomes a long-lived tab.
+        listing.trim_slack();
         listing.sort_by(SortColumn::Name, true);
         listing
     }
@@ -208,6 +211,15 @@ impl DirListing {
         let start = entry.name_offset as usize;
         let end = start + entry.name_len as usize;
         &self.names_arena[start..end]
+    }
+
+    fn trim_slack(&mut self) {
+        if (self.entries.capacity() - self.entries.len()) * std::mem::size_of::<FileEntry>() >= 32768 {
+            self.entries.shrink_to_fit();
+        }
+        if self.names_arena.capacity() - self.names_arena.len() >= 32768 {
+            self.names_arena.shrink_to_fit();
+        }
     }
 
     pub fn arena_bytes(&self) -> usize {
@@ -1275,4 +1287,18 @@ fn secondary_and_group_sort(){
     list.sort_view(opts.sort,opts.asc,Some(opts));
     let names=list.entries.iter().map(|e|list.name_of(e)).collect::<Vec<_>>();
     assert_eq!(names,["c.png","b.txt","a.txt","d.txt"]);
+}
+
+#[test]
+fn compact_listing_keeps_name_offsets() {
+    let mut listing = DirListing::new_empty(PathBuf::from("sample"));
+    listing.entries.reserve(8192);
+    listing.names_arena.reserve(65536);
+    listing.push_entry("One.txt", 1, false, false, 0);
+    listing.push_entry("Два.md", 2, false, false, 0);
+    let initial = listing.arena_bytes();
+    listing.trim_slack();
+    assert!(listing.arena_bytes() < initial);
+    assert_eq!(listing.name_of(&listing.entries[0]), "One.txt");
+    assert_eq!(listing.name_of(&listing.entries[1]), "Два.md");
 }
