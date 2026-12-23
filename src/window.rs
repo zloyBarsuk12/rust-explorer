@@ -157,12 +157,15 @@ struct PaneState {
 
 impl PaneState {
     fn suspend_large(&mut self) {
-        if self.needs_initial_load
-            || self.in_benchmark
-            || self.loading
-            || self.listing.entries.len() < 1024
-            || self.selected_set.len() > 512
-        {
+        if self.needs_initial_load || self.in_benchmark || self.loading {
+            return;
+        }
+        // Keep small folders and large selections immediately usable, but
+        // discard spare capacity left by filtering and Select All.
+        if self.listing.entries.len() < 1024 || self.selected_set.len() > 512 {
+            self.listing.compact_idle();
+            self.selected_set.shrink_to_fit();
+            self.visible_indices.shrink_to_fit();
             return;
         }
         let name = |vi: usize| {
@@ -5770,6 +5773,27 @@ mod tests {
             Some("buhlo".to_string())
         );
         assert_eq!(exited_child_for_target(Path::new(r"F:\buhlo"), &deep), None);
+    }
+
+    #[test]
+    fn idle_compaction_preserves_small_folder_and_focus() {
+        let mut p = PaneState::new_placeholder(PathBuf::from("sample"), true);
+        p.needs_initial_load = false;
+        p.listing = DirListing::load_benchmark(128);
+        p.apply_filter("", true);
+        p.select_single(7);
+        p.selected_set.reserve(16384);
+        p.visible_indices.reserve(16384);
+        p.listing.entries.reserve(16384);
+        let before = p.listing.arena_bytes();
+        p.suspend_large();
+        assert!(!p.needs_initial_load);
+        assert!(p.listing.arena_bytes() < before);
+        assert_eq!(p.visible_indices.len(), 128);
+        assert!(p.visible_indices.capacity() < 16384);
+        assert!(p.selected_set.capacity() < 16384);
+        assert_eq!(p.selected_set, HashSet::from([7]));
+        assert_eq!(p.selected_vis, Some(7));
     }
 
     #[test]

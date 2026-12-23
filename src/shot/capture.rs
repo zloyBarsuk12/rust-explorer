@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    SelectObject, HBITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -532,6 +532,14 @@ impl CapturedImage {
 }
 
 pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
+    capture_with(x, y, w, h, |width, height, bytes| CapturedImage {
+        width, height, bgra: bytes.to_vec().into(),
+    })
+}
+
+fn capture_with<T>(x: i32, y: i32, w: i32, h: i32, convert: impl FnOnce(u32,u32,&[u8])->T) -> Option<T> {
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if len > isize::MAX as usize { return None; }
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -568,31 +576,24 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
             return None;
         }
         let old = SelectObject(hdc_mem, hbmp);
-        if BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT).is_err() {
-            // Fallback without CAPTUREBLT if DWM / RDP / mixed-DPI rejects layered BitBlt
-            let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
-        }
-        // Synchronize GDI writes before reading the DIB on the CPU.
+        let copied = !old.is_invalid() && (BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT).is_ok()
+            || BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok());
         let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-        SelectObject(hdc_mem, old);
-
-        let len = (w as usize) * (h as usize) * 4;
-        let mut bgra = vec![0u8; len];
-        std::ptr::copy_nonoverlapping(bits_ptr as *const u8, bgra.as_mut_ptr(), len);
-        // Ensure opaque alpha = 255
-        for px in bgra.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-
-        let _ = DeleteObject(hbmp);
+        if !old.is_invalid() { SelectObject(hdc_mem, old); }
         let _ = DeleteDC(hdc_mem);
         ReleaseDC(None, hdc_screen);
 
-        Some(CapturedImage {
-            width: w as u32,
-            height: h as u32,
-            bgra: bgra.into(),
-        })
+        struct Dib(HBITMAP);
+        impl Drop for Dib {
+            fn drop(&mut self) { unsafe { let _ = DeleteObject(self.0); } }
+        }
+        let _dib = Dib(hbmp);
+        if !copied { return None; }
+        // The DIB is deselected and GDI has flushed its pending writes.
+        // Consume its pixels directly, before dropping the bitmap.
+        let bgra = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len);
+        for px in bgra.chunks_exact_mut(4) { px[3] = 255; }
+        Some(convert(w as u32,h as u32,bgra))
     }
 }
 
@@ -669,6 +670,14 @@ pub fn collect_visible_window_rects() -> Vec<RECT> {
 
 /// Captures the entire virtual desktop across all monitors. Returns `(virt_x, virt_y, image)`.
 pub fn capture_virtual_screen() -> Option<(i32, i32, CapturedImage)> {
+    virtual_with(capture_rect)
+}
+
+pub(super) fn capture_overlay() -> Option<(i32,i32,super::screen::Screen)> {
+    virtual_with(|x,y,w,h| capture_with(x,y,w,h,super::screen::Screen::new))
+}
+
+fn virtual_with<T>(capture: impl Fn(i32,i32,i32,i32)->Option<T>) -> Option<(i32,i32,T)> {
     unsafe {
         let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -680,13 +689,13 @@ pub fn capture_virtual_screen() -> Option<(i32, i32, CapturedImage)> {
             vw = GetSystemMetrics(SM_CXSCREEN).max(800);
             vh = GetSystemMetrics(SM_CYSCREEN).max(600);
         }
-        if let Some(img) = capture_rect(vx, vy, vw, vh) {
+        if let Some(img) = capture(vx, vy, vw, vh) {
             return Some((vx, vy, img));
         }
         // Fallback to primary monitor if multi-monitor virtual canvas failed mid-display-switch
         let pw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let ph = GetSystemMetrics(SM_CYSCREEN).max(600);
-        let img = capture_rect(0, 0, pw, ph)?;
+        let img = capture(0, 0, pw, ph)?;
         Some((0, 0, img))
     }
 }

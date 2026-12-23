@@ -97,6 +97,17 @@ impl Strip {
         }
     }
 
+    pub fn fill_band(&self, rows: u32, fill: impl FnOnce(&mut [u8])) -> Result<()> {
+        let used = self.width as usize * 4 * rows.min(self.height) as usize;
+        self.with_pixels(WICBitmapLockWrite, |ptr, len| {
+            // The lock owns this packed bitmap for the duration of the callback.
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            fill(&mut dst[..used]);
+            dst[used..].fill(0);
+            Ok(())
+        })
+    }
+
     pub fn background(&self, bgra: &[u8], y: u32, rows: u32) -> Result<()> {
         let stride = self.width as usize * 4;
         let start = (y as usize)

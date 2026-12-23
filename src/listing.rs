@@ -213,6 +213,11 @@ impl DirListing {
         &self.names_arena[start..end]
     }
 
+    pub(crate) fn compact_idle(&mut self) {
+        self.entries.shrink_to_fit();
+        self.names_arena.shrink_to_fit();
+    }
+
     fn trim_slack(&mut self) {
         if (self.entries.capacity() - self.entries.len()) * std::mem::size_of::<FileEntry>() >= 32768 {
             self.entries.shrink_to_fit();

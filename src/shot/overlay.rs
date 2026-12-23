@@ -8,7 +8,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    GetMonitorInfoW, GetUpdateRect, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::punto::copy_text_to_clipboard;
 use crate::shot::capture::{
-    capture_scrolling_region, capture_virtual_screen, collect_visible_window_rects, format_css_rgb,
+    capture_scrolling_region, capture_overlay, collect_visible_window_rects, format_css_rgb,
     format_hex_rgb, next_shot_path, CapturedImage, FramePreset,
 };
 use crate::shot::editor::{
@@ -66,7 +66,7 @@ struct OvHit {
 
 #[derive(Clone)]
 struct OvUndo {
-    pixels: super::capture::PixelChange,
+    pixels: Option<super::screen::Screen>,
     layers: Vec<ShotLayer>,
     next_step: u32,
 }
@@ -77,8 +77,8 @@ struct OverlayState {
     mode: OverlayMode,
     vx: i32,
     vy: i32,
-    img: CapturedImage,
-    factory: ID2D1Factory,
+    img: super::screen::Screen,
+    factory: std::rc::Rc<ID2D1Factory>,
     target: Option<ID2D1RenderTarget>,
     strip: Option<crate::strip::Strip>,
     legacy: bool,
@@ -97,6 +97,7 @@ struct OverlayState {
     b_border: Option<ID2D1SolidColorBrush>,
     window_rects: Vec<RECT>,
     cursor_pos: (f32, f32),
+    loupe: Option<CapturedImage>,
     hover_win: Option<(f32, f32, f32, f32)>,
     dragging_sel: bool,
     has_sel: bool,
@@ -251,7 +252,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
     let _opening_guard = OverlayOpeningGuard;
     LAST_OVERLAY_OPEN_MS.store(now_ms, Ordering::Relaxed);
 
-    let Some((vx, vy, img)) = capture_virtual_screen() else {
+    let Some((vx, vy, img)) = capture_overlay() else {
         return;
     };
     let window_rects = collect_visible_window_rects();
@@ -281,7 +282,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         RegisterClassExW(&wc);
     }
 
-    let Ok(factory) = (unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }) else {
+    let Ok(factory) = crate::graphics::frame_factory() else {
         return;
     };
     let Ok(dwrite) = (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }) else {
@@ -343,6 +344,7 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         b_border: None,
         window_rects,
         cursor_pos: init_cursor,
+        loupe: None,
         hover_win: None,
         dragging_sel: false,
         has_sel: false,
@@ -399,6 +401,16 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         unsafe {
             let _ = Box::from_raw(ptr);
         }
+    }
+}
+
+const LOUPE_HEIGHT: f32 = 186.0;
+
+fn loupe_top(cursor: f32, height: f32) -> f32 {
+    if cursor + 24.0 + LOUPE_HEIGHT + 12.0 > height {
+        (cursor - LOUPE_HEIGHT - 24.0).max(8.0)
+    } else {
+        cursor + 24.0
     }
 }
 
@@ -460,7 +472,7 @@ impl OverlayState {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(OvUndo {
-            pixels: super::capture::PixelChange::Layers,
+            pixels: None,
             layers: self.layers.clone(),
             next_step: self.next_step,
         });
@@ -470,8 +482,8 @@ impl OverlayState {
     }
 
     fn undo(&mut self) {
-        if let Some(mut prev) = self.undo_stack.pop() {
-            prev.pixels.swap(&mut self.img);
+        if let Some(prev) = self.undo_stack.pop() {
+            if let Some(old) = prev.pixels { self.img = old; }
             self.layers = prev.layers;
             self.next_step = prev.next_step;
             self.selected_layer = None;
@@ -499,7 +511,7 @@ impl OverlayState {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let band = if self.legacy { None } else {
-                crate::strip::Strip::new(&self.factory, &rt_props, self.img.width, self.img.height.min(128)).ok()
+                crate::strip::Strip::new(&self.factory, &rt_props, self.img.width, self.img.height.min(super::screen::BAND)).ok()
             };
             let rt: ID2D1RenderTarget = if let Some((strip, target)) = band {
                 self.strip = Some(strip);
@@ -533,10 +545,11 @@ impl OverlayState {
                     dpiX: 96.0,
                     dpiY: 96.0,
                 };
+                let full = self.img.full();
                 self.bitmap = unsafe {
                     base.CreateBitmap(
                         D2D_SIZE_U { width: self.img.width, height: self.img.height },
-                        Some(self.img.bgra.as_ptr() as *const c_void),
+                        Some(full.bgra.as_ptr() as *const c_void),
                         self.img.width * 4,
                         &bmp_props,
                     )
@@ -585,15 +598,12 @@ impl OverlayState {
 
         let card_w = 146.0f32;
         let grid_sz = 130.0f32; // 13 × 13 pixels @ 10x magnification
-        let card_h = 186.0f32;
+        let card_h = LOUPE_HEIGHT;
 
         let mut lx = self.cursor_pos.0 + 24.0;
-        let mut ly = self.cursor_pos.1 + 24.0;
+        let ly = loupe_top(self.cursor_pos.1, h);
         if lx + card_w + 12.0 > w {
             lx = (self.cursor_pos.0 - card_w - 24.0).max(8.0);
-        }
-        if ly + card_h + 12.0 > h {
-            ly = (self.cursor_pos.1 - card_h - 24.0).max(8.0);
         }
 
         if ly > (y + rows) as f32 + 2. || ly + card_h + 2. < y as f32 { return; }
@@ -622,7 +632,7 @@ impl OverlayState {
         };
 
         // The loupe can sample pixels far outside the band being painted.
-        // Upload just its 13x13 source using the original screen stride.
+        let sample = self.loupe.get_or_insert_with(|| self.img.crop(sx0 as u32, sy0 as u32, 13, 13));
         let small;
         let bmp = match bmp {
             Some(full) => full,
@@ -631,19 +641,18 @@ impl OverlayState {
                 let y = sy0 as u32;
                 let width = (self.img.width - x).min(13);
                 let height = (self.img.height - y).min(13);
-                let offset = (y as usize * self.img.width as usize + x as usize) * 4;
                 let props = D2D1_BITMAP_PROPERTIES {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
                     dpiX: 96., dpiY: 96.,
                 };
                 let Ok(tile) = (unsafe { rt.CreateBitmap(D2D_SIZE_U { width, height },
-                    Some(self.img.bgra[offset..].as_ptr().cast()), self.img.width * 4, &props) }) else { return };
+                    Some(sample.bgra.as_ptr().cast()), width * 4, &props) }) else { return };
                 small = tile;
                 src_r = D2D_RECT_F { left: 0., top: 0., right: width as f32, bottom: height as f32 };
                 &small
             }
         };
-        let (pr, pg, pb) = self.img.pixel_rgb(cx_px as u32, cy_px as u32);
+        let (pr, pg, pb) = sample.pixel_rgb(focus_col as u32, focus_row as u32);
         let hex = format_hex_rgb(pr, pg, pb);
         let coord_hex = format!("{}, {}  {}", self.vx + cx_px, self.vy + cy_px, hex);
 
@@ -735,13 +744,20 @@ impl OverlayState {
     }
 
     fn render(&mut self) -> Result<()> {
+        self.loupe = None;
+        let mut dirty = RECT::default();
+        let partial = self.strip.is_some() && self.target.is_some() && !self.has_sel
+            && !self.dragging_sel && unsafe { GetUpdateRect(self.hwnd, Some(&mut dirty), false).as_bool() };
         self.ensure_target()?;
         if let Some(strip) = self.strip.take() {
             let result = (|| -> Result<()> {
                 let dc = crate::strip::WindowDc::new(self.hwnd)?;
                 for y in (0..self.img.height).step_by(strip.height as usize) {
                     let rows = strip.height.min(self.img.height - y);
-                    strip.background(&self.img.bgra, y, rows)?;
+                    if partial && (dirty.top >= (y+rows) as i32 || dirty.bottom <= y as i32) {
+                        continue;
+                    }
+                    strip.fill_band(rows, |dst| self.img.band(y, dst))?;
                     crate::strip::Strip::position(self.target.as_ref().unwrap(), y as f32);
                     self.paint(None, y, rows)?;
                     strip.present(dc.1, y, rows)?;
@@ -1144,7 +1160,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let _ = DestroyWindow(hwnd);
                     finish_copy_or_backup_save(&out, has_alpha);
                 } else {
-                    let img = st.img.clone();
+                    let img = st.img.full();
                     let main = st.main_hwnd;
                     let fp = st.frame_preset;
                     let _ = (st,);
@@ -1413,6 +1429,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let old_y = st.cursor_pos.1;
             st.cursor_pos = (x, y);
             if st.dragging_sel {
                 st.sel_end = (x, y);
@@ -1447,8 +1464,20 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             } else {
+                let previous = st.hover_win;
                 st.update_hover_win();
-                let _ = InvalidateRect(hwnd, None, false);
+                if previous == st.hover_win && st.strip.is_some() {
+                    // Erase the old magnifier and paint the new one. The window
+                    // outline and dimming outside these rows are unchanged.
+                    for cy in [old_y, y] {
+                        let top = loupe_top(cy, st.img.height as f32) as i32;
+                        let area = RECT { left: 0, right: st.img.width as i32,
+                            top: top - 3, bottom: top + LOUPE_HEIGHT as i32 + 3 };
+                        let _ = InvalidateRect(hwnd, Some(&area), false);
+                    }
+                } else {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1533,8 +1562,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             let ax1 = (l + x1).max(0.0) as u32;
                             let ay1 = (t + y1).max(0.0) as u32;
                             if let Some(last) = st.undo_stack.last_mut() {
-                                last.pixels =
-                                    super::capture::PixelChange::region(&st.img, ax0, ay0, ax1, ay1);
+                                last.pixels = Some(st.img.clone());
                             }
                             st.img.pixelate_rect(ax0, ay0, ax1, ay1, 12);
                             st.bitmap_dirty = true;

@@ -20,6 +20,7 @@ pub mod ocr;
 pub mod overlay;
 pub mod pin;
 pub mod recorder;
+mod screen;
 
 use windows::Win32::Foundation::HWND;
 
