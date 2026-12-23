@@ -312,6 +312,8 @@ pub struct AppSettings {
     pub mark_recent: bool,
     pub disable_visits: bool,
     pub restore_workspace: bool,
+    pub launcher_key:u32,
+    pub shortcuts:String,
     pub punto_auto: bool,
     pub taskbar_opacity: f32,
     pub widget_cpu_ram: bool,
@@ -402,6 +404,8 @@ impl Default for AppSettings {
             mark_recent: false,
             disable_visits: false,
             restore_workspace:false,
+            launcher_key:32,
+            shortcuts:"ABCDEGHLPRSTV".to_owned(),
             punto_auto: true,
             taskbar_opacity: 0.40,
             widget_cpu_ram: true,
@@ -628,6 +632,8 @@ impl AppSettings {
                     "mark_recent" => s.mark_recent = v == "true",
                     "disable_visits" => s.disable_visits = v == "true",
                     "restore_workspace"=>s.restore_workspace=v=="true",
+                    "shortcuts" if v.len()==13 && "ABCDEGHLPRSTV".chars().all(|c|v.contains(c))=>s.shortcuts=v.to_string(),
+                    "launcher_key"=>s.launcher_key=v.parse::<u32>().ok().filter(|v|matches!(*v,0|32|65..=90)).unwrap_or(32),
                     "punto_auto" => s.punto_auto = v != "false",
                     "taskbar_opacity" => {
                         if let Ok(val) = v.parse::<f32>() {
@@ -729,7 +735,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\nlauncher_key={}\nshortcuts={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -746,6 +752,8 @@ impl AppSettings {
             self.mark_recent,
             self.disable_visits,
             self.restore_workspace,
+            self.launcher_key,
+            self.shortcuts,
             self.punto_auto,
             self.taskbar_opacity,
             self.widget_cpu_ram,
@@ -1030,4 +1038,12 @@ mod tests {
             ]
         );
     }
+}
+#[test]
+fn shortcuts_roundtrip(){
+ let mut settings=AppSettings::default();
+ settings.shortcuts="BACDEGHLPRSTV".into();settings.launcher_key=75;
+ let parsed=AppSettings::parse_ini(&settings.to_ini_string());
+ assert_eq!(parsed.shortcuts,settings.shortcuts);assert_eq!(parsed.launcher_key,75);
+ assert_eq!(AppSettings::parse_ini("shortcuts=ABCD").shortcuts,AppSettings::default().shortcuts);
 }

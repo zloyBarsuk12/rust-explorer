@@ -368,6 +368,7 @@ impl TabState {
 
 #[derive(Default)]
 struct HotkeyRegState {
+    launcher:bool,
     win_e: bool,
     win_d: bool,
     rollback: bool,
@@ -468,6 +469,7 @@ const TIMER_HOTKEY_WATCHDOG: usize = 80;
 const TIMER_DESKTOP_ICONS_RESTORE: usize = 81;
 const TIMER_LOADING_ANIM: usize = 82;
 const TIMER_FILE_OP_UI: usize = 83;
+const HOTKEY_LAUNCHER:i32=110;
 const HOTKEY_WIN_E: i32 = 101;
 const HOTKEY_ROLLBACK: i32 = 102;
 const HOTKEY_WIN_D: i32 = 103;
@@ -497,6 +499,7 @@ unsafe fn register_mod_vk_hotkey(hwnd: HWND, id: i32, mods: u32, vk: u32) -> boo
 
 unsafe fn unregister_all_hotkeys(hwnd: HWND, hk: &mut HotkeyRegState) {
     for id in [
+        HOTKEY_LAUNCHER,
         HOTKEY_WIN_E,
         HOTKEY_WIN_D,
         HOTKEY_ROLLBACK,
@@ -527,6 +530,7 @@ unsafe fn ensure_all_hotkeys(
         hk.punto_custom = false;
         hk.shot_custom = false;
     }
+    if !hk.launcher && st.launcher_key!=0{hk.launcher=register_mod_vk_hotkey(hwnd,HOTKEY_LAUNCHER,3,st.launcher_key);}
     if !hk.win_e {
         hk.win_e = RegisterHotKey(hwnd, HOTKEY_WIN_E, HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0), b'E' as u32).is_ok();
     }
@@ -636,6 +640,50 @@ impl AppState {
         self.height as f32 / self.scale()
     }
 
+    unsafe fn bind_launcher(&mut self,hwnd:HWND){
+        const KEYS:&str="ABCDEGHLPRSTV";
+        let names=["Действия","Переименование","Пути","Папки","Расширения","Метки","История","Markdown","Терминал","Недавние","Сеанс","Вернуть вкладку","Вид"];
+        let Ok(menu)=CreatePopupMenu() else{return};
+        for (i,key) in [32,75,76,70,71,80,0].into_iter().enumerate(){
+            let label=match key{0=>"Отключить глобальный вызов".into(),32=>"Ctrl+Alt+Space".into(),_=>format!("Ctrl+Alt+{}",key as u8 as char)};
+            let _=AppendMenuW(menu,if self.settings.launcher_key==key{MF_CHECKED}else{MF_STRING},i+1,&windows::core::HSTRING::from(label));
+        }
+        let _=AppendMenuW(menu,MF_SEPARATOR,0,None);
+        for (i,key) in self.settings.shortcuts.chars().enumerate(){
+            let Ok(sub)=CreatePopupMenu()else{continue};
+            for (j,other) in KEYS.chars().enumerate(){
+                let _=AppendMenuW(sub,if other==key{MF_CHECKED}else{MF_STRING},100+i*16+j,&windows::core::HSTRING::from(format!("Ctrl+Shift+{other}")));
+            }
+            let _=AppendMenuW(menu,MF_POPUP,sub.0 as usize,&windows::core::HSTRING::from(format!("{} · Ctrl+Shift+{key}",names[i])));
+        }
+        let _=AppendMenuW(menu,MF_STRING,9,w!("Сбросить сочетания Ctrl+Shift"));
+        let mut pt=POINT::default();let _=GetCursorPos(&mut pt);
+        let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,None).0;
+        let _=DestroyMenu(menu);
+        if id==0{return}
+        if id==9{self.settings.shortcuts=KEYS.to_string();self.settings.save();return}
+        if id>=100{
+            let code=id as usize-100;
+            let mut keys=self.settings.shortcuts.clone().into_bytes();
+            if let Some(key)=KEYS.as_bytes().get(code%16){
+                if let Some(pos)=keys.iter().position(|k|k==key).filter(|_|code/16<keys.len()){
+                    keys.swap(pos,code/16);
+                    self.settings.shortcuts=String::from_utf8(keys).unwrap();
+                    self.settings.save();
+                    self.show_toast(hwnd,"Сочетания обменены");
+                }
+            }
+            return;
+        }
+        let key=[32,75,76,70,71,80,0][id as usize-1];
+        let _=UnregisterHotKey(hwnd,HOTKEY_LAUNCHER);
+        self.hotkeys.launcher=register_mod_vk_hotkey(hwnd,HOTKEY_LAUNCHER,3,key);
+        if key!=0&&!self.hotkeys.launcher{
+            self.hotkeys.launcher=register_mod_vk_hotkey(hwnd,HOTKEY_LAUNCHER,3,self.settings.launcher_key);
+            self.show_toast(hwnd,"Сочетание занято");return
+        }
+        self.settings.launcher_key=key;self.settings.save();
+    }
     fn tab(&self) -> &TabState {
         &self.tabs[self.active_tab]
     }
@@ -3638,6 +3686,10 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_HOTKEY => {
+            if wparam.0 as i32==HOTKEY_LAUNCHER {
+                let _=std::env::current_exe().and_then(|exe|std::process::Command::new(exe).arg("--launcher").spawn());
+                return LRESULT(0)
+            }
             if wparam.0 as i32 == HOTKEY_WIN_E {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 if IsIconic(hwnd).as_bool() {
@@ -5074,6 +5126,17 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            let vk=if ctrl && shift && !alt{
+                state.settings.shortcuts.bytes().position(|k|k as u16==vk).map_or(vk,|i|b"ABCDEGHLPRSTV"[i] as u16)
+            }else{vk};
+            if ctrl && shift && vk==0x4B {
+                state.bind_launcher(hwnd);
+                return LRESULT(0);
+            }
+            if ctrl && !shift && vk==0x4B {
+                let _=std::env::current_exe().and_then(|exe|std::process::Command::new(exe).arg("--launcher").spawn());
+                return LRESULT(0);
+            }
             if ctrl && shift && vk==0x41{state.actions(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && vk==0x51 {state.queue_menu(hwnd);let _=InvalidateRect(hwnd,None,false);return LRESULT(0);}
             if ctrl && shift && matches!(vk,0x42|0x44) {
