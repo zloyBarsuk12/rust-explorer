@@ -6,6 +6,7 @@ mod gpu_sensor;
 mod graphics;
 mod icons;
 mod listing;
+mod marquee;
 mod memory;
 mod ops;
 mod periph_battery;

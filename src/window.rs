@@ -402,6 +402,7 @@ struct AppState {
     sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
+    marquee: Option<crate::marquee::Drag>,
     hover_paste_armed: bool,
     loading_anim_tick: u32,
     preview_req_id: u64,
@@ -413,6 +414,7 @@ struct AppState {
     dpi: f32,
 }
 
+const TIMER_MARQUEE: usize = 86;
 const TIMER_SUSPEND: usize = 84;
 const TIMER_SETTLE: usize = 85;
 
@@ -758,6 +760,107 @@ impl AppState {
         }
     }
 
+    fn begin_marquee(&mut self, pane: usize, point: (f32, f32), flags: usize) {
+        if self.settings_open || self.marquee.is_some() || self.tab().panes[pane].loading {
+            return;
+        }
+        let Some(layout) = self.renderer.as_ref().and_then(|r| r.selection_layouts[pane]) else {
+            return;
+        };
+        let c = layout.clip;
+        if !(c.left <= point.0 && point.0 < c.right && c.top <= point.1 && point.1 < c.bottom) {
+            return;
+        }
+        let p = &self.tab().panes[pane];
+        if p.visible_indices.is_empty() || is_this_pc_path(&p.listing.current_path) {
+            return;
+        }
+        // Snapshot the selection before normal click handling changes the anchor.
+        const MK_CONTROL: usize = 0x0008;
+        const MK_SHIFT: usize = 0x0004;
+        let drag = crate::marquee::Drag::new(
+            layout,
+            (self.tab().id, pane, p.load_req_id),
+            point,
+            p.scroll_y,
+            p.selected_set.clone(),
+            p.selected_vis,
+            (flags & MK_CONTROL != 0, flags & MK_SHIFT != 0),
+        );
+        unsafe {
+            SetCapture(self.main_hwnd);
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.main_hwnd {
+                self.marquee = Some(drag);
+            }
+        }
+    }
+
+    fn move_marquee(&mut self, point: Option<(f32, f32)>, wheel: f32) {
+        let Some(mut drag) = self.marquee.take() else {
+            return;
+        };
+        if let Some(point) = point {
+            drag.pointer = point;
+        }
+        if !drag.active && drag.moved() {
+            drag.active = true;
+            unsafe {
+                let _ = SetTimer(self.main_hwnd, TIMER_MARQUEE, 35, None);
+            }
+        }
+        if drag.active {
+            let delta = if point.is_none() && wheel == 0.0 {
+                drag.scroll_step()
+            } else {
+                wheel
+            };
+            let old = self.pane().scroll_y;
+            if delta != 0.0 {
+                self.pane_mut().scroll_y += delta;
+                self.clamp_scroll_for_pane(drag.pane);
+            }
+            if point.is_some() || old != self.pane().scroll_y {
+                let p = self.pane_mut();
+                p.hover_vis = None;
+                drag.update(
+                    p.scroll_y,
+                    p.visible_indices.len(),
+                    &mut p.selected_set,
+                    &mut p.selected_vis,
+                );
+                unsafe {
+                    let _ = InvalidateRect(self.main_hwnd, None, false);
+                }
+            }
+        }
+        self.marquee = Some(drag);
+    }
+
+    fn end_marquee(&mut self, cancel: bool) {
+        let Some(drag) = self.marquee.take() else { return };
+        if cancel && self.tab().id == drag.tab && self.tab().panes[drag.pane].load_req_id == drag.request
+        {
+            let p = &mut self.tab_mut().panes[drag.pane];
+            p.selected_set = drag.original;
+            p.selected_vis = drag.focus;
+        }
+        unsafe {
+            let _ = KillTimer(self.main_hwnd, TIMER_MARQUEE);
+            let _ = InvalidateRect(self.main_hwnd, None, false);
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.main_hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+        if drag.active && !cancel {
+            let set = &mut self.pane_mut().selected_set;
+            if set.capacity() > 4096 && set.len() < set.capacity() / 4 {
+                set.shrink_to_fit();
+            }
+        }
+        if drag.active || cancel {
+            self.refresh_inspector();
+        }
+    }
     fn focus_pane(&mut self, pane_idx: usize, clear_selection: bool) {
         let p_idx = pane_idx.min(1);
         let switched = self.tab().active_pane != p_idx;
@@ -2417,6 +2520,7 @@ pub fn run(
         sidebar_scroll_y: 0.0,
         dual_split: 0.50,
         dragging_dual_split: false,
+        marquee: None,
         hover_paste_armed: false,
         loading_anim_tick: 0,
         preview_req_id: 0,
@@ -3125,6 +3229,64 @@ unsafe fn wnd_proc_inner(
     }
     let state = &mut *ptr;
 
+    if let Some(drag) = state.marquee.as_ref() {
+        let invalid = drag.tab != state.tab().id
+            || drag.pane != state.active_pane_idx()
+            || drag.request != state.pane().load_req_id
+            || state.settings_open
+            || state.prompt.is_some();
+        if invalid
+            || matches!(
+                msg,
+                WM_CAPTURECHANGED
+                    | WM_CANCELMODE
+                    | WM_SIZE
+                    | WM_DPICHANGED
+                    | WM_SHOWWINDOW
+                    | WM_DESTROY
+                    | WM_KILLFOCUS
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_XBUTTONDOWN
+                    | WM_HOTKEY
+                    | WM_LBUTTONDOWN
+                    | WM_DROPFILES
+            )
+            || (msg == WM_ACTIVATE && wparam.0 & 0xffff == 0)
+        {
+            state.end_marquee(true);
+        } else {
+            match msg {
+                WM_MOUSEMOVE | WM_LBUTTONUP => {
+                    let point = (
+                        lparam.0 as i16 as f32 / state.scale(),
+                        (lparam.0 >> 16) as i16 as f32 / state.scale(),
+                    );
+                    state.move_marquee(Some(point), 0.0);
+                    if msg == WM_LBUTTONUP {
+                        state.end_marquee(false);
+                    }
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == TIMER_MARQUEE => {
+                    state.move_marquee(None, 0.0);
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == TIMER_DIR_RELOAD => return LRESULT(0),
+                WM_MOUSEWHEEL if drag.active => {
+                    let delta = (wparam.0 >> 16) as i16 as f32;
+                    state.move_marquee(None, -delta * 0.75);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+                    state.end_marquee(true);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR if drag.active => return LRESULT(0),
+                _ => {}
+            }
+        }
+    }
     match msg {
         WM_CREATE => {
             let dpi = GetDpiForWindow(hwnd);
@@ -3720,6 +3882,7 @@ unsafe fn wnd_proc_inner(
 
             let cur_pane = &active_tab.panes[if dual { active_tab.active_pane } else { 0 }];
             let frame = RenderFrame {
+                marquee: state.marquee.as_ref().and_then(|d|d.overlay(state.pane().scroll_y)),
                 settings: &state.settings,
                 tabs: &tab_views,
                 favorites: &state.favorites,
@@ -4140,6 +4303,12 @@ unsafe fn wnd_proc_inner(
 
             state.search_focused = false;
 
+            match &clicked {
+                Some(ClickAction::SelectEntry { pane, .. }) | Some(ClickAction::FocusPaneBody(pane)) => {
+                    state.begin_marquee(*pane, (lx, ly), wparam.0);
+                }
+                _ => {}
+            }
             if let Some(action) = clicked {
                 // Ensure clicking column-sort headers inside an inactive dual pane focuses that pane first
                 if matches!(action, ClickAction::SortBy(_)) {

@@ -277,6 +277,7 @@ pub struct InspectorData<'a> {
 }
 
 pub struct RenderFrame<'a> {
+    pub marquee: Option<D2D_RECT_F>,
     pub settings: &'a AppSettings,
     pub tabs: &'a [TabViewInfo],
     pub favorites: &'a [FavoriteItem],
@@ -340,6 +341,7 @@ pub struct Renderer {
     brush_on_accent: Option<ID2D1SolidColorBrush>,
     brush_danger: Option<ID2D1SolidColorBrush>,
     brush_success: Option<ID2D1SolidColorBrush>,
+    pub selection_layouts: [Option<crate::marquee::Layout>; 2],
     shell_ext_cache: HashMap<String, Option<ID2D1Bitmap>>,
     async_bmp_cache: crate::memory::Cache<ID2D1Bitmap>,
     utf16_buf: Vec<u16>,
@@ -425,6 +427,7 @@ impl Renderer {
             brush_on_accent: None,
             brush_danger: None,
             brush_success: None,
+            selection_layouts: [None; 2],
             shell_ext_cache: HashMap::with_capacity(64),
             async_bmp_cache: Default::default(),
             utf16_buf: Vec::with_capacity(256),
@@ -772,6 +775,7 @@ impl Renderer {
         hits: &mut Vec<HitRegion>,
     ) -> Result<()> {
         hits.clear();
+        self.selection_layouts = [None; 2];
         self.ensure_target(
             hwnd,
             phys_w,
@@ -2209,6 +2213,15 @@ impl Renderer {
         self.draw_str(&target, &st, &f_right, D2D_RECT_F { left: w * 0.60, top: h - STATUS_H, right: w - 16.0, bottom: h }, &b_muted);
         self.status_buf = st;
 
+        if let Some(rect) = frame.marquee {
+            unsafe {
+                let opacity = b_accent.GetOpacity();
+                b_accent.SetOpacity(0.18);
+                target.FillRectangle(&rect, &b_accent);
+                b_accent.SetOpacity(opacity);
+                target.DrawRectangle(&rect, &b_accent, 1.0, None);
+            }
+        }
         if let Some(ref cm) = frame.context_menu {
             self.draw_context_menu(&target, w, h, cm, &b_card, &b_soft, &b_border, &b_text, &b_muted, &b_danger, &f_small, &f_right, hits);
         }
@@ -3129,6 +3142,20 @@ impl Renderer {
             }
 
             let row_h = row_h_for_scale(self.loaded_font_scale, icon_scale);
+            self.selection_layouts[pane_id] = Some(crate::marquee::Layout {
+                clip: D2D_RECT_F {
+                    top: list_top,
+                    ..bounds
+                },
+                first: D2D_RECT_F {
+                    left: bounds.left + 8.0,
+                    top: list_top + 1.0,
+                    right: bounds.right - 12.0,
+                    bottom: list_top + row_h - 1.0,
+                },
+                step: (pw, row_h),
+                cols: 1,
+            });
             let total = pane.visible_indices.len();
             let first_vis = ((pane.scroll_y / row_h).floor() as isize).max(0) as usize;
             let vis_rows = (((bounds.bottom - list_top).max(0.0) / row_h).ceil() as usize) + 2;
@@ -3283,6 +3310,20 @@ impl Renderer {
             let cols = ((avail_w / (min_tw + TILE_GAP)).floor() as usize).max(1);
             let tile_w = ((avail_w - TILE_GAP * (cols.saturating_sub(1) as f32)) / (cols as f32)).max(150.0);
             let step_y = tile_h + TILE_GAP;
+            self.selection_layouts[pane_id] = Some(crate::marquee::Layout {
+                clip: D2D_RECT_F {
+                    top: clip_top,
+                    ..bounds
+                },
+                first: D2D_RECT_F {
+                    left: bounds.left + 14.0,
+                    top: list_top,
+                    right: bounds.left + 14.0 + tile_w,
+                    bottom: list_top + tile_h,
+                },
+                step: (tile_w + TILE_GAP, step_y),
+                cols,
+            });
             let total = pane.visible_indices.len();
             let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
             let vis_rows = (((bounds.bottom - list_top).max(0.0) / step_y).ceil() as usize) + 2;
@@ -3482,6 +3523,20 @@ impl Renderer {
             let (card_w, card_h) = grid_card_dims(icon_scale);
             let cols = (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1);
             let step_y = card_h + GRID_GAP;
+            self.selection_layouts[pane_id] = Some(crate::marquee::Layout {
+                clip: D2D_RECT_F {
+                    top: clip_top,
+                    ..bounds
+                },
+                first: D2D_RECT_F {
+                    left: bounds.left + 14.0,
+                    top: list_top,
+                    right: bounds.left + 14.0 + card_w,
+                    bottom: list_top + card_h,
+                },
+                step: (card_w + GRID_GAP, step_y),
+                cols,
+            });
             let total = pane.visible_indices.len();
             let first_row = ((pane.scroll_y / step_y).floor() as isize).max(0) as usize;
             let vis_rows = (((bounds.bottom - list_top) / step_y).ceil() as usize) + 2;
