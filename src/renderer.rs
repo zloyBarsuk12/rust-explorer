@@ -1,4 +1,4 @@
-use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
+use windows::Win32::Graphics::Gdi::HDC;
 
 // BindDC uses the same raster dimensions for every strip, even the last
 // partial one. The client DC clips the excess. Keep the high-water width
@@ -28,20 +28,7 @@ fn bind_band(
     Ok((top - 2.0, bottom + 2.0))
 }
 
-struct WindowDc(HWND, HDC);
-impl WindowDc {
-    fn new(hwnd: HWND) -> Result<Self> {
-        let dc = unsafe { GetDC(hwnd) };
-        if dc.is_invalid() { return Err(Error::from_win32()); }
-        Ok(Self(hwnd, dc))
-    }
-}
-impl Drop for WindowDc {
-    fn drop(&mut self) {
-        unsafe { ReleaseDC(self.0, self.1); }
-    }
-}
-
+use crate::strip::{Strip, WindowDc};
 macro_rules! status_label {
  ($buf:expr,$ru:literal,$en:literal $(,$arg:expr)* $(,)?) => {
  if crate::lang::english(){write!($buf,$en $(,$arg)*)}else{write!($buf,$ru $(,$arg)*)}
@@ -367,6 +354,8 @@ pub struct Renderer {
     dwrite: IDWriteFactory,
     target: Option<ID2D1RenderTarget>,
     band_width: u32,
+    strip: Option<Strip>,
+    use_dc: bool,
     paint_range: (f32, f32),
     prefer_hwnd: bool,
     loaded_theme: Option<ThemeId>,
@@ -411,6 +400,7 @@ impl Renderer {
     pub fn release_surface(&mut self) {
         self.target = None;
         self.band_width = 0;
+        self.strip = None;
         self.loaded_theme = None;
         self.shell_ext_cache.clear();
         self.async_bmp_cache.clear();
@@ -492,6 +482,8 @@ impl Renderer {
             dwrite,
             target: None,
             band_width: 0,
+            strip: None,
+            use_dc: false,
             paint_range: (f32::MIN, f32::MAX),
             prefer_hwnd: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
             loaded_theme: None,
@@ -585,6 +577,9 @@ impl Renderer {
         if (self.loaded_font_scale - font_scale).abs() > 0.005 {
             self.rebuild_fonts(font_scale)?;
         }
+        if self.strip.as_ref().is_some_and(|s| width > s.width) {
+            self.release_surface();
+        }
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -606,7 +601,13 @@ impl Renderer {
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-            if !self.prefer_hwnd {
+            if !self.prefer_hwnd && !self.use_dc {
+                if let Ok((strip, target)) = Strip::new(&factory, &rt_props, band_width(0, width), BAND_HEIGHT) {
+                    self.strip = Some(strip);
+                    self.target = Some(target);
+                }
+            }
+            if self.target.is_none() && !self.prefer_hwnd {
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                     ..rt_props
@@ -900,6 +901,26 @@ impl Renderer {
             frame.settings.font_scale,
         )?;
         let target = self.target.as_ref().unwrap().clone();
+        if let Some(strip) = self.strip.take() {
+            let result = (|| -> Result<()> {
+                let dc = WindowDc::new(hwnd)?;
+                for y in (0..phys_h).step_by(strip.height as usize) {
+                    let top = y as f32 * 96.0 / dpi;
+                    Strip::position(&target, top);
+                    self.paint_range = (top - 2., (y + strip.height) as f32 * 96.0 / dpi + 2.);
+                    self.paint(&target, phys_w, phys_h, dpi, frame, hits)?;
+                    strip.present(dc.1, y, phys_h - y)?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                self.strip = Some(strip);
+                return result;
+            }
+            self.release_surface();
+            self.use_dc = true;
+            return self.render(hwnd, phys_w, phys_h, dpi, frame, hits);
+        }
         if let Ok(surface) = target.cast::<ID2D1DCRenderTarget>() {
             let result = (|| -> Result<()> {
                 let dc = WindowDc::new(hwnd)?;
@@ -4571,8 +4592,58 @@ mod surface_tests {
         Ok(())
     }
 
+    #[test]
+    fn wic_bands_preserve_alpha_and_cross_boundary_at_fractional_dpi() -> Result<()> {
+        use windows::Win32::Graphics::Gdi::*;
+        let _apartment = crate::shot::ImagingApartment::enter();
+        unsafe {
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = 64;
+            bi.bmiHeader.biHeight = -(BAND_HEIGHT as i32 + 11);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let dc = CreateCompatibleDC(None);
+            let bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old = SelectObject(dc, bitmap);
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let (strip, surface) = Strip::new(&factory, &D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 120., dpiY: 120., ..Default::default()
+            }, 512, BAND_HEIGHT)?;
+            let red = surface.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1., g: 0., b: 0., a: 1. }, None)?;
+            for y in [0, BAND_HEIGHT] {
+                Strip::position(&surface, y as f32 / 1.25);
+                surface.BeginDraw();
+                surface.Clear(Some(&D2D1_COLOR_F { r: 0., g: 0., b: 0., a: 0.5 }));
+                let mid = BAND_HEIGHT as f32 / 1.25;
+                surface.FillRectangle(&D2D_RECT_F {
+                    left: 0., top: mid - 4., right: 40., bottom: mid + 4.,
+                }, &red);
+                surface.EndDraw(None, None)?;
+                strip.present(dc, y, BAND_HEIGHT + 11 - y)?;
+            }
+            let _ = GdiFlush();
+            let pixel = |y: u32| *bits.cast::<u32>().add(y as usize * 64 + 10);
+            let samples = [pixel(BAND_HEIGHT - 1), pixel(BAND_HEIGHT), pixel(BAND_HEIGHT + 10)];
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            assert_eq!(samples[0], 0xffff0000);
+            assert_eq!(samples[1], samples[0]);
+            assert!((127..=128).contains(&(samples[2] >> 24)), "{samples:x?}");
+        }
+        Ok(())
+    }
+
     // Do not register any shell hooks or use the user's file manager.
     unsafe fn cycle(visible: bool) -> Result<()> {
+        let _apartment = crate::shot::ImagingApartment::enter();
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("STATIC"), None, WS_POPUP, 60, 60, 128, 80,
@@ -4605,6 +4676,9 @@ mod surface_tests {
                     r.brush_text.as_ref().unwrap(),
                 );
                 target.EndDraw(None,None)?;
+                if let Some(strip) = &r.strip {
+                    strip.present(dc.1, 0, 80)?;
+                }
                 let before = if visible && i == 0 {
                     windows::Win32::Graphics::Dwm::DwmFlush()?;
                     let px = sample();

@@ -79,7 +79,9 @@ struct OverlayState {
     vy: i32,
     img: CapturedImage,
     factory: ID2D1Factory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
+    strip: Option<crate::strip::Strip>,
+    legacy: bool,
     bitmap: Option<ID2D1Bitmap>,
     bitmap_dirty: bool,
     fmt: IDWriteTextFormat,
@@ -324,6 +326,8 @@ pub fn open_capture_overlay(main_hwnd: HWND, mode: OverlayMode) {
         img,
         factory,
         target: None,
+        strip: None,
+        legacy: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
         bitmap: None,
         bitmap_dirty: true,
         fmt,
@@ -494,7 +498,16 @@ impl OverlayState {
                 pixelSize: D2D_SIZE_U { width: self.img.width, height: self.img.height },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?;
+            let band = if self.legacy { None } else {
+                crate::strip::Strip::new(&self.factory, &rt_props, self.img.width, self.img.height.min(128)).ok()
+            };
+            let rt: ID2D1RenderTarget = if let Some((strip, target)) = band {
+                self.strip = Some(strip);
+                target
+            } else {
+                self.strip = None;
+                crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?.cast()?
+            };
             let base: ID2D1RenderTarget = rt.cast()?;
             let mk = |r, g, b, a| -> Result<ID2D1SolidColorBrush> {
                 unsafe { base.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None) }
@@ -509,7 +522,7 @@ impl OverlayState {
             self.target = Some(rt);
             self.bitmap_dirty = true;
         }
-        if self.bitmap_dirty {
+        if self.bitmap_dirty && self.strip.is_none() {
             if let Some(ref rt) = self.target {
                 let base: ID2D1RenderTarget = rt.cast()?;
                 let bmp_props = D2D1_BITMAP_PROPERTIES {
@@ -535,7 +548,7 @@ impl OverlayState {
         Ok(())
     }
 
-    fn draw_str(&mut self, rt: &ID2D1HwndRenderTarget, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+    fn draw_str(&mut self, rt: &ID2D1RenderTarget, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -543,7 +556,7 @@ impl OverlayState {
         }
     }
 
-    fn draw_tiny_str(&mut self, rt: &ID2D1HwndRenderTarget, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+    fn draw_tiny_str(&mut self, rt: &ID2D1RenderTarget, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -555,9 +568,11 @@ impl OverlayState {
     /// (ported from Шот v1.2.0: `C` copies `#RRGGBB`, `Shift+C` copies `rgb(R, G, B)`).
     fn draw_pixel_loupe(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         base_rt: &ID2D1RenderTarget,
-        bmp: &ID2D1Bitmap,
+        bmp: Option<&ID2D1Bitmap>,
+        y: u32,
+        rows: u32,
         b_bar: &ID2D1SolidColorBrush,
         b_accent: &ID2D1SolidColorBrush,
         b_text: &ID2D1SolidColorBrush,
@@ -581,6 +596,7 @@ impl OverlayState {
             ly = (self.cursor_pos.1 - card_h - 24.0).max(8.0);
         }
 
+        if ly > (y + rows) as f32 + 2. || ly + card_h + 2. < y as f32 { return; }
         let card_r = D2D_RECT_F { left: lx, top: ly, right: lx + card_w, bottom: ly + card_h };
         let grid_l = lx + 8.0;
         let grid_t = ly + 8.0;
@@ -598,13 +614,35 @@ impl OverlayState {
         let sy0 = (cy_px - 6).clamp(0, max_sy);
         let focus_col = (cx_px - sx0).clamp(0, 12) as f32;
         let focus_row = (cy_px - sy0).clamp(0, 12) as f32;
-        let src_r = D2D_RECT_F {
+        let mut src_r = D2D_RECT_F {
             left: sx0 as f32,
             top: sy0 as f32,
             right: (sx0 + 13).min(self.img.width as i32) as f32,
             bottom: (sy0 + 13).min(self.img.height as i32) as f32,
         };
 
+        // The loupe can sample pixels far outside the band being painted.
+        // Upload just its 13x13 source using the original screen stride.
+        let small;
+        let bmp = match bmp {
+            Some(full) => full,
+            None => {
+                let x = sx0 as u32;
+                let y = sy0 as u32;
+                let width = (self.img.width - x).min(13);
+                let height = (self.img.height - y).min(13);
+                let offset = (y as usize * self.img.width as usize + x as usize) * 4;
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: 96., dpiY: 96.,
+                };
+                let Ok(tile) = (unsafe { rt.CreateBitmap(D2D_SIZE_U { width, height },
+                    Some(self.img.bgra[offset..].as_ptr().cast()), self.img.width * 4, &props) }) else { return };
+                small = tile;
+                src_r = D2D_RECT_F { left: 0., top: 0., right: width as f32, bottom: height as f32 };
+                &small
+            }
+        };
         let (pr, pg, pb) = self.img.pixel_rgb(cx_px as u32, cy_px as u32);
         let hex = format_hex_rgb(pr, pg, pb);
         let coord_hex = format!("{}, {}  {}", self.vx + cx_px, self.vy + cy_px, hex);
@@ -697,17 +735,40 @@ impl OverlayState {
     }
 
     fn render(&mut self) -> Result<()> {
-        self.hits.clear();
         self.ensure_target()?;
-        let Some(rt) = self.target.as_ref().cloned() else {
-            return Ok(());
-        };
-        let base_rt: ID2D1RenderTarget = rt.cast()?;
-        let Some(bmp) = self.bitmap.as_ref().cloned() else {
+        if let Some(strip) = self.strip.take() {
+            let result = (|| -> Result<()> {
+                let dc = crate::strip::WindowDc::new(self.hwnd)?;
+                for y in (0..self.img.height).step_by(strip.height as usize) {
+                    let rows = strip.height.min(self.img.height - y);
+                    strip.background(&self.img.bgra, y, rows)?;
+                    crate::strip::Strip::position(self.target.as_ref().unwrap(), y as f32);
+                    self.paint(None, y, rows)?;
+                    strip.present(dc.1, y, rows)?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                self.strip = Some(strip);
+                return Ok(());
+            }
+            // Repaint the entire frame on the original target if WIC fails.
+            self.target = None;
+            self.legacy = true;
+            self.ensure_target()?;
+        }
+        let Some(bitmap) = self.bitmap.clone() else {
             self.target = None;
             self.bitmap_dirty = true;
-            return Ok(());
+            return Err(E_FAIL.into());
         };
+        self.paint(Some(&bitmap), 0, self.img.height)
+    }
+
+    fn paint(&mut self, bmp: Option<&ID2D1Bitmap>, y: u32, rows: u32) -> Result<()> {
+        self.hits.clear();
+        let rt = self.target.as_ref().unwrap().clone();
+        let base_rt = rt.clone();
         let b_dim = self.b_dim.as_ref().unwrap().clone();
         let b_accent = self.b_accent.as_ref().unwrap().clone();
         let b_bar = self.b_bar.as_ref().unwrap().clone();
@@ -721,13 +782,15 @@ impl OverlayState {
 
         unsafe {
             rt.BeginDraw();
-            rt.DrawBitmap(
-                &bmp,
-                Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                None,
-            );
+            if let Some(bmp) = bmp {
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
         }
 
         if self.dragging_sel || self.has_sel {
@@ -940,7 +1003,7 @@ impl OverlayState {
                     cx += bw + 4.0;
                 }
             } else if self.dragging_sel {
-                self.draw_pixel_loupe(&rt, &base_rt, &bmp, &b_bar, &b_accent, &b_text, &b_border);
+                self.draw_pixel_loupe(&rt, &base_rt, bmp, y, rows, &b_bar, &b_accent, &b_text, &b_border);
             }
         } else {
             if let Some((wl, wt, wr, wb)) = self.hover_win {
@@ -979,15 +1042,16 @@ impl OverlayState {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: hr, radiusX: 10.0, radiusY: 10.0 }, &b_bar);
             }
             self.draw_str(&rt, hint, hr, &b_text);
-            self.draw_pixel_loupe(&rt, &base_rt, &bmp, &b_bar, &b_accent, &b_text, &b_border);
+            self.draw_pixel_loupe(&rt, &base_rt, bmp, y, rows, &b_bar, &b_accent, &b_text, &b_border);
         }
 
-        if unsafe { rt.EndDraw(None, None) }.is_err() {
+        let result = unsafe { rt.EndDraw(None, None) };
+        if result.is_err() {
             self.target = None;
             self.bitmap = None;
             self.bitmap_dirty = true;
         }
-        Ok(())
+        result
     }
 }
 
@@ -1496,7 +1560,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let cur = hwnd.0 as isize;
             let _ = OVERLAY_HWND.compare_exchange(cur, 0, Ordering::SeqCst, Ordering::SeqCst);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(ptr);
+            let main = st.main_hwnd;
+            drop(Box::from_raw(ptr));
+            crate::window::shot_closed(main);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

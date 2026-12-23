@@ -19,7 +19,7 @@ use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGC_DEFAULT,
+    CoCreateInstance, CLSCTX_INPROC_SERVER, STGC_DEFAULT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -136,6 +136,9 @@ impl CapturedImage {
         let y0 = y.min(self.height.saturating_sub(1));
         let cw = w.min(self.width.saturating_sub(x0)).max(1);
         let ch = h.min(self.height.saturating_sub(y0)).max(1);
+        if cw == self.width && ch == self.height {
+            return self.clone();
+        }
         let mut out = vec![0u8; (cw * ch * 4) as usize];
         let src_stride = (self.width * 4) as usize;
         let dst_stride = (cw * 4) as usize;
@@ -361,7 +364,7 @@ impl CapturedImage {
     /// Encodes a compressed PNG directly into a moveable `HGLOBAL` in memory (zero temp files)
     /// so we can place native `"PNG"` clipboard data preserving full 8-bit alpha transparency.
     unsafe fn encode_png_hglobal(&self) -> Option<HGLOBAL> {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = super::ImagingApartment::enter();
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = CreateStreamOnHGlobal(HGLOBAL::default(), false).ok()?;
@@ -505,7 +508,7 @@ impl CapturedImage {
         }
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _apartment = super::ImagingApartment::enter();
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let stream = factory.CreateStream()?;
@@ -569,6 +572,8 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
             // Fallback without CAPTUREBLT if DWM / RDP / mixed-DPI rejects layered BitBlt
             let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
         }
+        // Synchronize GDI writes before reading the DIB on the CPU.
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
         SelectObject(hdc_mem, old);
 
         let len = (w as usize) * (h as usize) * 4;
@@ -882,6 +887,16 @@ mod tests {
             ocean_img.pixel_rgb(ocean_img.width / 2, ocean_img.height / 2),
             (0x2A, 0x9D, 0xF4)
         );
+    }
+
+    #[test]
+    fn full_crop_shares_pixels_until_an_edit() {
+        let img = CapturedImage { width: 8, height: 7, bgra: vec![255; 224].into() };
+        let mut crop = img.crop(0, 0, 8, 7);
+        assert!(std::sync::Arc::ptr_eq(&img.bgra, &crop.bgra));
+        std::sync::Arc::make_mut(&mut crop.bgra)[0] = 0;
+        assert_eq!(img.bgra[0], 255);
+        assert_eq!(img.crop(1, 0, 8, 7).width, 7);
     }
 
     #[test]

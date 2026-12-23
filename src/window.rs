@@ -452,6 +452,27 @@ pub(crate) use drag::{drop_site,spring_open,pin_folders,after_drop,receive_files
 const TIMER_DROP_REFRESH:usize=87;
 
 const TIMER_MARQUEE: usize = 86;
+const TIMER_SHOT_IDLE: usize = 88;
+
+#[test]
+fn main_window_timer_ids_are_distinct() {
+    let mut ids = [
+        TIMER_TOAST_CLEAR, TIMER_AUTO_UPDATE, TIMER_DIR_RELOAD, TIMER_HOTKEY_WATCHDOG,
+        TIMER_DESKTOP_ICONS_RESTORE, TIMER_LOADING_ANIM, TIMER_FILE_OP_UI, TIMER_SUSPEND,
+        TIMER_SETTLE, TIMER_MARQUEE, TIMER_DROP_REFRESH, TIMER_SHOT_IDLE,
+    ];
+    ids.sort_unstable();
+    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+}
+
+// The exported crop and PNG encoder can outlive WM_DESTROY. Coalesce
+// consecutive captures and reclaim their freed heap blocks after export.
+pub(crate) unsafe fn shot_closed(main: HWND) {
+    release_idle_heap();
+    if !main.0.is_null() {
+        let _ = SetTimer(main, TIMER_SHOT_IDLE, 3500, None);
+    }
+}
 const TIMER_SUSPEND: usize = 84;
 const TIMER_SETTLE: usize = 85;
 const FRAME_IDLE_MS: u32 = 1500;
@@ -3479,7 +3500,10 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_SETTLE {
+            if wparam.0 == TIMER_SHOT_IDLE {
+                let _ = KillTimer(hwnd, TIMER_SHOT_IDLE);
+                release_idle_heap();
+            } else if wparam.0 == TIMER_SETTLE {
                 let _ = KillTimer(hwnd, TIMER_SETTLE);
                 if let Some(last) = state.last_paint {
                     // A queued WM_TIMER may belong to a frame drawn before the latest one.
@@ -5631,6 +5655,7 @@ unsafe fn wnd_proc_inner(
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
             let _ = KillTimer(hwnd, TIMER_SETTLE);
             let _ = KillTimer(hwnd, TIMER_SUSPEND);
+            let _ = KillTimer(hwnd, TIMER_SHOT_IDLE);
             let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
             let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE);
             let _ = KillTimer(hwnd, TIMER_DIR_RELOAD);

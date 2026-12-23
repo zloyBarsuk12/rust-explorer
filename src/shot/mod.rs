@@ -1,3 +1,19 @@
+// Balance S_OK and S_FALSE, but leave an existing MTA alone.
+pub(crate) struct ImagingApartment(bool, std::marker::PhantomData<*mut ()>);
+impl ImagingApartment {
+    pub(crate) fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() }, std::marker::PhantomData)
+    }
+}
+impl Drop for ImagingApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 pub mod capture;
 pub mod editor;
 pub mod ocr;

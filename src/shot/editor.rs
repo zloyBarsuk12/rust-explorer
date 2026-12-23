@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapCacheOnLoad, WICRect,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CLSCTX_INPROC_SERVER,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -190,7 +190,9 @@ struct EditorState {
     pan_y: f32,
     toast: String,
     factory: ID2D1Factory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
+    strip: Option<crate::strip::Strip>,
+    legacy: bool,
     base_bitmap: Option<ID2D1Bitmap>,
     bitmap_dirty: bool,
     small_fmt: IDWriteTextFormat,
@@ -348,6 +350,8 @@ pub fn open_shot_editor_with_layers_and_frame(
         toast: "Слои: V Выбор • A Стрелка • R Рамка • N Шаг • T Текст • B Блюр • Ctrl+C Копировать".to_string(),
         factory,
         target: None,
+        strip: None,
+        legacy: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
         base_bitmap: None,
         bitmap_dirty: true,
         small_fmt,
@@ -483,6 +487,11 @@ impl EditorState {
     }
 
     fn ensure_target(&mut self) -> Result<()> {
+        if self.strip.as_ref().is_some_and(|s| s.width < self.width) {
+            self.base_bitmap = None;
+            self.strip = None;
+            self.target = None;
+        }
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -500,7 +509,15 @@ impl EditorState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            let rt = crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?;
+            let band = if self.legacy { None } else {
+                crate::strip::Strip::new(&self.factory, &rt_props, self.width.max(1).next_multiple_of(512), 128).ok()
+            };
+            let rt: ID2D1RenderTarget = if let Some((strip, target)) = band {
+                self.strip = Some(strip);
+                target
+            } else {
+                crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?.cast()?
+            };
             let base: ID2D1RenderTarget = rt.cast()?;
             let mk = |r, g, b, a| -> Result<ID2D1SolidColorBrush> {
                 unsafe { base.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None) }
@@ -517,7 +534,7 @@ impl EditorState {
             self.target = Some(rt);
             self.bitmap_dirty = true;
         }
-        if self.bitmap_dirty {
+        if self.bitmap_dirty && self.strip.is_none() {
             if let Some(ref rt) = self.target {
                 let base: ID2D1RenderTarget = rt.cast()?;
                 let props = D2D1_BITMAP_PROPERTIES {
@@ -766,7 +783,63 @@ impl EditorState {
     }
 }
 
-/// Public helper to bake base image + vector layers into a 1:1 `CapturedImage` (used by both Overlay & Editor).
+/// Composite vector layers in native coordinates, retaining one band of scratch pixels.
+fn flatten_in_strips(
+    factory: &ID2D1Factory,
+    img: &CapturedImage,
+    layers: &[ShotLayer],
+    step_fmt: &IDWriteTextFormat,
+    text_fmt: &IDWriteTextFormat,
+) -> Result<CapturedImage> {
+    use crate::strip::Strip;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96., dpiY: 96., ..Default::default()
+    };
+    let (strip, rt) = Strip::new(factory, &props, img.width, img.height.min(128))?;
+    let stride = img.width as usize * 4;
+    let mut out = vec![0; img.bgra.len()];
+    for y in (0..img.height).step_by(strip.height as usize) {
+        let rows = strip.height.min(img.height - y);
+        strip.background(&img.bgra, y, rows)?;
+        Strip::position(&rt, y as f32);
+        unsafe { rt.BeginDraw(); }
+        EditorState::draw_layers_onto(&rt, img.width as f32, img.height as f32,
+            0., 0., 1., layers, None, step_fmt, text_fmt);
+        unsafe { rt.EndDraw(None, None)?; }
+        strip.read_rows(&mut out[y as usize * stride..(y + rows) as usize * stride])?;
+    }
+    for pixel in out.chunks_exact_mut(4) { pixel[3] = 255; }
+    Ok(CapturedImage { width: img.width, height: img.height, bgra: out.into() })
+}
+
+#[test]
+fn annotated_export_preserves_pixels_across_strips() -> Result<()> {
+    let _apartment = super::ImagingApartment::enter();
+    let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+    let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    let font = unsafe {
+        dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12., w!("en-us"))?
+    };
+    let img = CapturedImage { width: 64, height: 259, bgra: [12, 72, 131, 255].repeat(64*259).into() };
+    let line = ShotLayer {
+        kind: LayerKind::Line { x0: 24., y0: 2., x1: 24., y1: 258. },
+        color: D2D1_COLOR_F { r: 1., g: 0., b: 0., a: 1. },
+        stroke: 6.,
+    };
+    let out = flatten_in_strips(&factory, &img, &[line], &font, &font)?;
+    for y in [127, 128, 255, 256, 257] {
+        assert_eq!(out.pixel_rgb(24, y), (255,0,0));
+        assert_eq!(out.pixel_rgb(41, y), (131,72,12));
+        assert_eq!(img.pixel_rgb(24, y), (131,72,12));
+    }
+    Ok(())
+}
+
 pub fn flatten_layers_to_image(
     factory: &ID2D1Factory,
     img: &CapturedImage,
@@ -778,7 +851,11 @@ pub fn flatten_layers_to_image(
         return img.clone();
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _apartment = super::ImagingApartment::enter();
+        if let Ok(rendered) = flatten_in_strips(factory, img, layers, step_fmt, text_fmt) {
+            return rendered;
+        }
+        // Keep the previous full-frame export as a compatibility fallback.
         let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) else {
             return img.clone();
         };
@@ -876,8 +953,64 @@ impl EditorState {
     fn render(&mut self) -> Result<()> {
         self.hits.clear();
         self.ensure_target()?;
+        if let Some(strip) = self.strip.take() {
+            let result = (|| -> Result<()> {
+                let dc = crate::strip::WindowDc::new(self.hwnd)?;
+                for y in (0..self.height).step_by(strip.height as usize) {
+                    let top = y as f32 * 96. / self.dpi;
+                    let bottom = (y + strip.height) as f32 * 96. / self.dpi;
+                    crate::strip::Strip::position(self.target.as_ref().unwrap(), top);
+                    let region = self.upload_visible_rows(top, bottom)?;
+                    self.paint(region)?;
+                    strip.present(dc.1, y, self.height - y)?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                self.strip = Some(strip);
+                return result;
+            }
+            self.target = None;
+            self.base_bitmap = None;
+            self.legacy = true;
+            self.ensure_target()?;
+        }
+        self.paint(Some((0, self.img.height)))
+    }
+
+    // Sample one extra pixel on each side so bilinear zoom has the
+    // same neighbours on both sides of a strip boundary.
+    fn upload_visible_rows(&mut self, top: f32, bottom: f32) -> Result<Option<(u32, u32)>> {
+        let (_, oy) = self.canvas_origin();
+        let start = (((top - oy) / self.zoom).floor() as u32).saturating_sub(1);
+        let end = (((bottom - oy) / self.zoom).ceil() as u32).saturating_add(1).min(self.img.height);
+        if start >= end { return Ok(None); }
+        let width = self.img.width;
+        let height = end - start;
+        if self.base_bitmap.as_ref().is_none_or(|b| {
+            let size = unsafe { b.GetPixelSize() };
+            size.width != width || size.height < height
+        }) {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96., dpiY: 96.,
+            };
+            let size = D2D_SIZE_U { width, height: height.next_multiple_of(32) };
+            self.base_bitmap = Some(unsafe { self.target.as_ref().unwrap().CreateBitmap(size, None, 0, &props)? });
+        }
+        let rows = D2D_RECT_U { left: 0, top: 0, right: width, bottom: height };
+        let offset = start as usize * width as usize * 4;
+        unsafe {
+            self.base_bitmap.as_ref().unwrap().CopyFromMemory(Some(&rows),
+                self.img.bgra[offset..].as_ptr().cast(), width * 4)?;
+        }
+        Ok(Some((start, end)))
+    }
+
+    fn paint(&mut self, region: Option<(u32, u32)>) -> Result<()> {
+        self.hits.clear();
         let target = self.target.as_ref().unwrap().clone();
-        let base_rt: ID2D1RenderTarget = target.cast()?;
+        let base_rt = target.clone();
         let w = self.log_w();
         let h = self.log_h();
 
@@ -908,7 +1041,7 @@ impl EditorState {
                 &D2D_RECT_F { left: 0.0, top: TOOLBAR_H, right: w, bottom: h - STATUS_H },
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
-            if let Some(ref bmp) = self.base_bitmap {
+            {
                 if self.frame_preset != FramePreset::None {
                     let fpad = (22.0 * self.zoom).max(8.0);
                     let fr = D2D_RECT_F {
@@ -941,13 +1074,12 @@ impl EditorState {
                         );
                     }
                 }
-                target.DrawBitmap(
-                    bmp,
-                    Some(&D2D_RECT_F { left: ox, top: oy, right: ox + iw, bottom: oy + ih }),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
+                if let (Some(bmp), Some((first, end))) = (&self.base_bitmap, region) {
+                    let src = D2D_RECT_F { left: 0., top: 0., right: self.img.width as f32, bottom: (end - first) as f32 };
+                    let dst = D2D_RECT_F { left: ox, top: oy + first as f32 * self.zoom,
+                        right: ox + iw, bottom: oy + end as f32 * self.zoom };
+                    target.DrawBitmap(bmp, Some(&dst), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+                }
                 target.DrawRectangle(
                     &D2D_RECT_F { left: ox - 0.5, top: oy - 0.5, right: ox + iw + 0.5, bottom: oy + ih + 0.5 },
                     &b_border,
@@ -1103,11 +1235,12 @@ impl EditorState {
         );
         self.draw_str(&base_rt, &status_txt, &small_fmt, D2D_RECT_F { left: 12.0, top: h - STATUS_H, right: w - 12.0, bottom: h }, &b_muted);
 
-        if unsafe { target.EndDraw(None, None) }.is_err() {
+        let result = unsafe { target.EndDraw(None, None) };
+        if result.is_err() {
             self.target = None;
             self.base_bitmap = None;
         }
-        Ok(())
+        result
     }
 }
 
@@ -1153,7 +1286,9 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             st.width = (lparam.0 & 0xFFFF).max(1) as u32;
             st.height = ((lparam.0 >> 16) & 0xFFFF).max(1) as u32;
             if let Some(ref rt) = st.target {
-                let _ = rt.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+                if let Ok(window) = rt.cast::<ID2D1HwndRenderTarget>() {
+                    let _ = window.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
+                }
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -1555,7 +1690,9 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(ptr);
+            let main = st.main_hwnd;
+            drop(Box::from_raw(ptr));
+            crate::window::shot_closed(main);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

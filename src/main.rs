@@ -26,6 +26,7 @@ mod ops;
 mod periph_battery;
 mod punto;
 mod renderer;
+mod strip;
 mod settings;
 mod settings_win;
 mod shot;
