@@ -1090,7 +1090,9 @@ struct CalendarState {
 
 // ---------------- MAIN TASKBAR ----------------
 
+pub(crate) mod bars;
 pub struct TaskbarState {
+    extra:bars::Extra,
     pub hwnd: HWND,
     main_hwnd: HWND,
     start_hwnd: HWND,
@@ -1666,6 +1668,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     // 4. Taskbar Window
     let (x, y, w, h) = compute_taskbar_rect(settings.taskbar_style, settings.hide_windows_taskbar, init_dpi, settings.icon_scale);
     let state = Box::new(TaskbarState {
+        extra:bars::Extra::default(),
         hwnd: HWND::default(),
         main_hwnd,
         start_hwnd,
@@ -1805,6 +1808,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         }
         sync_live_slots_from_settings(&mut *state_ptr);
         refresh_windows(&mut *state_ptr);
+        bars::setup(&mut *state_ptr);
         let _ = SetTimer(hwnd, 1, 1200, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
         if settings.widget_weather {
@@ -1892,6 +1896,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
             restore_default_work_area();
         }
         apply_taskbar_backdrop(hwnd, settings, settings.taskbar_style == TaskbarStyle::FloatingDock);
+        bars::setup(state);
         let should_show = settings.taskbar_enabled && !state.hidden_for_fullscreen;
         let _ = ShowWindow(hwnd, if should_show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         let _ = InvalidateRect(hwnd, None, false);
@@ -5252,6 +5257,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             reposition_taskbar_to_display(hwnd, state);
+            bars::setup(state);
             if msg == WM_DISPLAYCHANGE && state.settings.auto_restore_desktop_icons {
                 crate::window::schedule_auto_restore_desktop_icons(state.main_hwnd, 1800);
             }
@@ -5264,7 +5270,9 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             LRESULT(0)
         }
+        bars::OPTIONS=>{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));LRESULT(0)}
         WM_TIMER => {
+            if wparam.0==bars::POLL{bars::tick(state);return LRESULT(0);}
             if wparam.0 == 6 {
                 if !state.hidden_for_fullscreen {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -5318,7 +5326,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     || (cur_rc.top - exp_y).abs() > 2
                     || ((cur_rc.right - cur_rc.left) - exp_w).abs() > 2
                     || ((cur_rc.bottom - cur_rc.top) - exp_h).abs() > 2);
-            let hidden_unexpectedly = state.settings.taskbar_enabled
+            let hidden_unexpectedly = state.settings.taskbar_enabled && !state.extra.hidden
                 && !IsWindowVisible(hwnd).as_bool();
             let dpi_changed = (eff_dpi - state.dpi).abs() > 1.0;
 
@@ -5329,6 +5337,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 hide_foreign_windows_taskbar();
             }
             refresh_windows(state);
+            bars::refresh(state);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -5645,6 +5654,17 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let _ = GetWindowRect(hwnd, &mut tb_rect);
             let screen_x = tb_rect.left + phys_x as i32;
 
+            if wparam.0&4!=0{
+                if let Some(TaskAction::ActivateWindow{hwnd:target,..})=&chosen{
+                    if let Some(group)=state.groups.iter().find(|g|g.primary_hwnd==*target){
+                        if let Ok(exe)=std::env::current_exe(){
+                            let _=std::process::Command::new(exe).arg("--launcher").arg((target.0 as isize).to_string()).args(group.windows.iter().map(|(h,_)|(h.0 as isize).to_string())).spawn();
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
+            if wparam.0&4!=0{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));return LRESULT(0)}
             let items: Vec<TmItem> = match chosen {
                 Some(TaskAction::ActivateWindow {
                     hwnd: target,
@@ -6160,6 +6180,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_DESTROY => {
+            bars::clear(state);
             let _ = DeregisterShellHookWindow(hwnd);
             destroy_tray_host();
             destroy_aux_popups();

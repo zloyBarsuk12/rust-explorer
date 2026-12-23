@@ -78,7 +78,7 @@ struct CachedInspector {
 
 #[derive(Clone)]
 enum PromptKind {
-    TabName,Space,Icon(PathBuf),Batch(bool),
+    TabName,Space,Icon(PathBuf),Batch(bool),Except,
     Path,
     Mask,
     Rename(PathBuf),
@@ -435,6 +435,7 @@ struct AppState {
 mod drag;
 mod visits;
 mod spaces;
+pub(crate) mod controls;
 mod batch;
 mod actions;
 mod queue;
@@ -731,7 +732,9 @@ impl AppState {
     }
 
     fn show_toast(&mut self, hwnd: HWND, msg: impl Into<String>) {
-        self.toast = Some(msg.into());
+        let msg=msg.into();crate::taskbar::bars::notify(&msg);
+        if self.settings.quiet{return}
+        self.toast = Some(msg);
         unsafe {
             let _ = SetTimer(hwnd, TIMER_TOAST_CLEAR, 3200, None);
         }
@@ -2346,6 +2349,10 @@ impl AppState {
 
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if matches!(pr.kind,PromptKind::Except){
+            self.settings.hide_except=pr.input.chars().filter(|c|!c.is_control()).take(512).collect();
+            self.settings.save();update_taskbar_settings(self.taskbar_hwnd,&self.settings);return
+        }
         if let PromptKind::Batch(create)=pr.kind{self.batch(hwnd,&pr.input,create);return}
         if let PromptKind::Icon(folder)=pr.kind{self.set_icon(hwnd,folder,&pr.input);return}
         if matches!(pr.kind,PromptKind::Space){self.named_space(hwnd,&pr.input);return}
@@ -2371,7 +2378,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)=>return,
+            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -3834,6 +3841,7 @@ unsafe fn wnd_proc_inner(
             }
             LRESULT(0)
         }
+        controls::OPEN=>{state.control_menu(hwnd);LRESULT(0)}
         WM_QUERYENDSESSION=>{state.save_session();LRESULT(1)}
         WM_CLOSE => {
             state.save_session();
@@ -5126,6 +5134,7 @@ unsafe fn wnd_proc_inner(
             }
 
             // Standard File Manager Hotkeys!
+            if ctrl&&shift&&vk==0x46{state.control_menu(hwnd);return LRESULT(0);}
             let vk=if ctrl && shift && !alt{
                 state.settings.shortcuts.bytes().position(|k|k as u16==vk).map_or(vk,|i|b"ABCDEGHLPRSTV"[i] as u16)
             }else{vk};

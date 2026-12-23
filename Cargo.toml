@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -42,7 +42,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Graphics_GdiPlus",
     "Win32_Media_Audio_Endpoints",
-    "Win32_Networking_WinHttp",
+    "Win32_Networking_WinHttp", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

@@ -15,8 +15,14 @@ use windows::{
         UI::{Input::KeyboardAndMouse::SetFocus, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
+mod dashboard;
 mod find;
+pub(crate) mod windows_view;
 enum Action {
+    Volume(u32),
+    Process(u32),
+    System(&'static str, &'static str),
+    Query(&'static str),
     Folder(PathBuf),
     App(PathBuf),
     Copy(String),
@@ -61,7 +67,36 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
 fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
     let text = raw.trim();
     let q = text.to_lowercase();
-    let mut rows = vec![];
+    if let Some(sub) = q.strip_prefix(':') {
+        if let Some(term) = sub.strip_prefix("tasks") {
+            return unsafe { dashboard::processes(term.trim()) };
+        }
+        if let Some(term) = sub.strip_prefix("audio") {
+            return unsafe { dashboard::audio(term.trim()) };
+        }
+        if sub == "net" {
+            return vec![Row(
+                "Трафик приложений · открыть монитор ресурсов Windows".into(),
+                Action::System("resmon.exe", ""),
+            )];
+        }
+        return dashboard::tools(sub.trim());
+    }
+    let mut rows: Vec<Row> = vec![];
+    if let Some(query) = q.strip_prefix('@') {
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(std::ptr::addr_of_mut!(rows) as isize));
+        }
+        let targets = std::env::args()
+            .skip(2)
+            .filter_map(|s| s.parse::<isize>().ok())
+            .collect::<Vec<_>>();
+        rows.retain(|row| {
+            matches!(row.1,Action::Switch(h) if targets.is_empty()||targets.contains(&h))
+                && find::fuzzy(&row.0, query)
+        });
+        return rows;
+    }
     if let Some(s) = q.strip_prefix('=') {
         if let Some(n) = find::calc(s) {
             rows.push(Row(format!("Скопировать результат · {n}"), Action::Copy(n)));
@@ -137,6 +172,29 @@ unsafe fn go(hwnd: HWND, a: &Action) -> bool {
                 .is_ok()
     };
     match a {
+        Action::System(exe, arg) => {
+            let Some(win) = std::env::var_os("SystemRoot") else {
+                return false;
+            };
+            let mut cmd = Command::new(PathBuf::from(win).join("System32").join(exe));
+            if !arg.is_empty() {
+                if MessageBoxW(
+                    hwnd,
+                    &HSTRING::from(format!("Изменить конфигурацию экранов ({arg})?")),
+                    w!("Мониторы"),
+                    MB_YESNO | MB_DEFBUTTON2,
+                ) != IDYES
+                {
+                    return true;
+                }
+                cmd.arg(arg);
+            }
+            cmd.spawn().is_ok()
+        }
+        Action::Process(pid) => crate::sys_controls::get_process_exe_path(*pid)
+            .and_then(|p| p.parent().map(folder))
+            .unwrap_or_default(),
+        Action::Query(_) | Action::Volume(_) => false,
         Action::Folder(p) => folder(p),
         Action::App(p) => open(&HSTRING::from(p.as_os_str())),
         Action::Web(url) => open(&HSTRING::from(url)),
@@ -254,7 +312,20 @@ pub unsafe fn run() -> Result<()> {
         None,
         None,
     )?;
-    let help=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("/ файлы    ·    ext:pdf    ·    ! Everything    ·    ? веб    ·    = 3*5    ·    = 5 km m"),WS_CHILD|WS_VISIBLE,14,49,width-40,25,hwnd,None,None,None)?;
+    let help = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("STATIC"),
+        w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"),
+        WS_CHILD | WS_VISIBLE,
+        14,
+        49,
+        width - 40,
+        25,
+        hwnd,
+        None,
+        None,
+        None,
+    )?;
     let list = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("LISTBOX"),
@@ -287,6 +358,19 @@ pub unsafe fn run() -> Result<()> {
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(edit);
+    if std::env::args_os().nth(2).is_some() {
+        let _ = SetWindowTextW(
+            edit,
+            if std::env::args().nth(2).as_deref() == Some(":") {
+                w!(":")
+            } else {
+                w!("@")
+            },
+        );
+    }
+    let mut net = dashboard::Net::default();
+    let mut next = std::time::Instant::now();
+    let mut preview = windows_view::Preview::default();
     let mut rows: Vec<Row> = vec![];
     let mut prev = String::from("\0");
     let mut delay = 0;
@@ -301,6 +385,10 @@ pub unsafe fn run() -> Result<()> {
             let len = GetWindowTextW(edit, &mut buf);
             let text = String::from_utf16_lossy(&buf[..len as usize]);
             if text != prev {
+                if prev.trim() == ":net" {
+                    net = dashboard::Net::default();
+                    let _=SetWindowTextW(help,w!("@ окна   ·   : система   ·   / файлы    ·   ! Everything   ·   ? веб   ·   = 3*5"));
+                }
                 cancel.store(true, Ordering::Relaxed);
                 prev = text.clone();
                 delay = 3;
@@ -326,6 +414,18 @@ pub unsafe fn run() -> Result<()> {
                     SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
                 }
             }
+            let index = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
+            let source = match rows.get(index) {
+                Some(Row(_, Action::Switch(src))) => *src,
+                _ => 0,
+            };
+            preview.update(hwnd, list, help, width, height, source);
+            if text.trim() == ":net" && std::time::Instant::now() >= next {
+                if let Some(rate) = net.sample() {
+                    let _ = SetWindowTextW(help, &HSTRING::from(rate));
+                }
+                next = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            }
             if delay > 0 && !running {
                 delay -= 1;
                 if delay == 0 {
@@ -345,6 +445,15 @@ pub unsafe fn run() -> Result<()> {
             let i = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0))
                 .0
                 .max(0) as usize;
+            if matches!(msg.wParam.0, 49..=55 | 0x57)
+                && windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(17) < 0
+            {
+                if let Some(Row(_, Action::Switch(src))) = rows.get(i) {
+                    windows_view::act(hwnd, *src, msg.wParam.0);
+                    prev = "\0".to_owned();
+                    continue;
+                }
+            }
             match msg.wParam.0 {
                 27 => break,
                 38 | 40 => {
@@ -363,6 +472,17 @@ pub unsafe fn run() -> Result<()> {
                         continue;
                     }
                     if let Some(row) = rows.get(i) {
+                        if let Action::Query(q) = row.1 {
+                            let _ = SetWindowTextW(edit, &HSTRING::from(q));
+                            let _ = SetFocus(edit);
+                            SendMessageW(edit, 0xb1, WPARAM(q.len()), LPARAM(q.len() as isize));
+                            continue;
+                        }
+                        if let Action::Volume(pid) = row.1 {
+                            dashboard::volume(hwnd, pid);
+                            prev = "\0".to_owned();
+                            continue;
+                        }
                         if go(hwnd, &row.1) {
                             break;
                         }
@@ -377,6 +497,7 @@ pub unsafe fn run() -> Result<()> {
         DispatchMessageW(&msg);
     }
     cancel.store(true, Ordering::Relaxed);
+    drop(preview);
     let _ = DestroyWindow(hwnd);
     let _ = DeleteObject(font);
     Ok(())

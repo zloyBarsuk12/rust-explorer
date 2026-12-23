@@ -312,6 +312,7 @@ pub struct AppSettings {
     pub mark_recent: bool,
     pub disable_visits: bool,
     pub restore_workspace: bool,
+    pub hide_delay:u64,pub hide_except:String,pub quiet:bool,pub extra_panels:bool,
     pub launcher_key:u32,
     pub shortcuts:String,
     pub punto_auto: bool,
@@ -404,6 +405,7 @@ impl Default for AppSettings {
             mark_recent: false,
             disable_visits: false,
             restore_workspace:false,
+            hide_delay:0,hide_except:String::new(),quiet:false,extra_panels:false,
             launcher_key:32,
             shortcuts:"ABCDEGHLPRSTV".to_owned(),
             punto_auto: true,
@@ -633,6 +635,10 @@ impl AppSettings {
                     "disable_visits" => s.disable_visits = v == "true",
                     "restore_workspace"=>s.restore_workspace=v=="true",
                     "shortcuts" if v.len()==13 && "ABCDEGHLPRSTV".chars().all(|c|v.contains(c))=>s.shortcuts=v.to_string(),
+                    "hide_delay"=>s.hide_delay=v.parse::<u64>().ok().filter(|n|matches!(n,600|1500|3000)).unwrap_or_default(),
+                    "hide_except"=>s.hide_except=v.to_owned(),
+                    "quiet"=>s.quiet=v=="true",
+                    "extra_panels"=>s.extra_panels=v=="true",
                     "launcher_key"=>s.launcher_key=v.parse::<u32>().ok().filter(|v|matches!(*v,0|32|65..=90)).unwrap_or(32),
                     "punto_auto" => s.punto_auto = v != "false",
                     "taskbar_opacity" => {
@@ -735,7 +741,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\nlauncher_key={}\nshortcuts={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\nhide_delay={}\nhide_except={}\nquiet={}\nextra_panels={}\nlauncher_key={}\nshortcuts={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -752,6 +758,7 @@ impl AppSettings {
             self.mark_recent,
             self.disable_visits,
             self.restore_workspace,
+            self.hide_delay,self.hide_except,self.quiet,self.extra_panels,
             self.launcher_key,
             self.shortcuts,
             self.punto_auto,
