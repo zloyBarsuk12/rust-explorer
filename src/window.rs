@@ -478,7 +478,7 @@ const TIMER_SETTLE: usize = 85;
 const FRAME_IDLE_MS: u32 = 1500;
 
 // Ask the LFH to decommit unused caches once after a window transition.
-unsafe fn release_idle_heap() {
+pub(crate) unsafe fn release_idle_heap() {
     #[link(name = "kernel32")]
     extern "system" {
         fn HeapSetInformation(

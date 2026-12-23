@@ -87,11 +87,40 @@ struct SwHit {
     act: SwAction,
 }
 
+const SENSOR_REFRESH: usize = 77;
+const RELEASE_PAINT: usize = 78;
+const PAINT_IDLE_MS: u32 = 850;
+// A 96-DIP translation is an integer number of pixels at every Windows DPI.
+// Fractional offsets would change text rasterization between strips at 125%.
+fn strip_height(dpi: f32) -> u32 {
+    (dpi as u32).max(1)
+}
+
+// Keep data that can change during a frame consistent across all strips.
+struct FrameData {
+    sensors: Option<crate::fan_control::ThermalSnapshot>,
+    layout: Option<String>,
+    restarts: u32,
+}
+
+impl FrameData {
+    fn new(tab: usize) -> Self {
+        Self {
+            sensors: (tab == 3).then(get_snapshot),
+            layout: (tab == 2).then(crate::desktop_icons::saved_layout_summary),
+            restarts: if tab == 5 { crate::sys_controls::explorer_watchdog_restarts() } else { 0 },
+        }
+    }
+}
+
 struct SettingsWinState {
     hwnd: HWND,
     main_hwnd: HWND,
-    factory: ID2D1Factory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1RenderTarget>,
+    strip: Option<crate::strip::Strip>,
+    legacy: bool,
+    paint_range: (f32, f32),
+    last_paint: Option<std::time::Instant>,
     dpi: f32,
     loaded_theme: Option<ThemeId>,
     title_fmt: IDWriteTextFormat,
@@ -146,8 +175,6 @@ pub fn create_settings_window(
         RegisterClassExW(&wc);
     }
 
-    let factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
     let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
     let mk = |font: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
@@ -185,8 +212,11 @@ pub fn create_settings_window(
     let state = Box::new(SettingsWinState {
         hwnd: HWND::default(),
         main_hwnd,
-        factory,
         target: None,
+        strip: None,
+        legacy: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
+        paint_range: (f32::MIN, f32::MAX),
+        last_paint: None,
         dpi: init_dpi,
         loaded_theme: None,
         title_fmt: mk(w!("Segoe UI Variable Text"), 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -267,7 +297,7 @@ pub fn show_settings_window(sw_hwnd: HWND, tab: Option<usize>) {
             if let Some(t) = tab {
                 st.active_tab = t.min(5);
                 if IsWindowVisible(sw_hwnd).as_bool() {
-                    crate::fan_control::set_settings_panel(st.active_tab == 3);
+                    st.set_sensor_refresh(true);
                 }
             }
             let d = GetDpiForWindow(sw_hwnd);
@@ -279,10 +309,7 @@ pub fn show_settings_window(sw_hwnd: HWND, tab: Option<usize>) {
                 st.width = pw.max(1) as u32;
                 st.height = ph.max(1) as u32;
                 let _ = SetWindowPos(sw_hwnd, HWND_TOP, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER);
-                if let Some(ref target) = st.target {
-                    target.SetDpi(st.dpi, st.dpi);
-                    let _ = target.Resize(&D2D_SIZE_U { width: st.width, height: st.height });
-                }
+                st.release_surface();
             }
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -344,6 +371,38 @@ fn apply_sw_backdrop(hwnd: HWND, settings: &AppSettings) {
 }
 
 impl SettingsWinState {
+    fn set_sensor_refresh(&self, visible: bool) {
+        let enabled = visible && self.active_tab == 3;
+        crate::fan_control::set_settings_panel(enabled);
+        unsafe {
+            if enabled {
+                let _ = SetTimer(self.hwnd, SENSOR_REFRESH, 1500, None);
+            } else {
+                let _ = KillTimer(self.hwnd, SENSOR_REFRESH);
+            }
+        }
+    }
+
+    fn release_surface(&mut self) {
+        self.strip = None;
+        self.last_paint = None;
+        self.target = None;
+        self.loaded_theme = None;
+        self.b_bg = None;
+        self.b_sidebar = None;
+        self.b_card = None;
+        self.b_pill = None;
+        self.b_soft = None;
+        self.b_hover = None;
+        self.b_border = None;
+        self.b_text = None;
+        self.b_muted = None;
+        self.b_accent = None;
+        self.b_success = None;
+        self.b_danger = None;
+        self.b_white = None;
+    }
+
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -359,7 +418,20 @@ impl SettingsWinState {
                 pixelSize: D2D_SIZE_U { width: self.width.max(1), height: self.height.max(1) },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
-            self.target = Some(crate::graphics::hwnd_target(&self.factory, &rt_props, &hwnd_props)?);
+            let factory: ID2D1Factory = unsafe {
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?
+            };
+            if !self.legacy {
+                if let Ok((strip, target)) = crate::strip::Strip::new(
+                    &factory, &rt_props, self.width, strip_height(self.dpi),
+                ) {
+                    self.strip = Some(strip);
+                    self.target = Some(target);
+                }
+            }
+            if self.target.is_none() {
+                self.target = Some(crate::graphics::hwnd_target(&factory, &rt_props, &hwnd_props)?.cast()?);
+            }
             self.loaded_theme = None;
         }
         if self.loaded_theme != Some(self.settings.theme) {
@@ -392,12 +464,15 @@ impl SettingsWinState {
 
     fn draw_str(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         text: &str,
         fmt: &IDWriteTextFormat,
         rect: D2D_RECT_F,
         brush: &ID2D1SolidColorBrush,
     ) {
+        if rect.bottom < self.paint_range.0 || rect.top > self.paint_range.1 {
+            return;
+        }
         self.utf16_buf.clear();
         self.utf16_buf.extend(text.encode_utf16());
         unsafe {
@@ -414,7 +489,7 @@ impl SettingsWinState {
 
     fn draw_toggle_row(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         x: f32,
         y: f32,
         cw: f32,
@@ -466,7 +541,7 @@ impl SettingsWinState {
 
     fn draw_slider_row(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         x: f32,
         y: f32,
         cw: f32,
@@ -535,7 +610,7 @@ impl SettingsWinState {
 
     fn draw_pill_btn(
         &mut self,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         rect: D2D_RECT_F,
         label: &str,
         active: bool,
@@ -568,8 +643,37 @@ impl SettingsWinState {
     }
 
     fn render(&mut self) -> Result<()> {
-        self.hits.clear();
         self.ensure_target()?;
+        let data = FrameData::new(self.active_tab);
+        if let Some(strip) = self.strip.take() {
+            let result = (|| -> Result<()> {
+                let dc = crate::strip::WindowDc::new(self.hwnd)?;
+                for y in (0..self.height).step_by(strip.height as usize) {
+                    let top = y as f32 * 96.0 / self.dpi;
+                    crate::strip::Strip::position(self.target.as_ref().unwrap(), top);
+                    self.paint_range = (top - 2., (y + strip.height) as f32 * 96. / self.dpi + 2.);
+                    self.paint(&data)?;
+                    strip.present(dc.1, y, self.height - y)?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                self.strip = Some(strip);
+                return result;
+            }
+            self.release_surface();
+            self.legacy = true;
+            self.ensure_target()?;
+        }
+        self.paint_range = (f32::MIN, f32::MAX);
+        let result = self.paint(&data);
+        if result.is_err() { self.release_surface(); }
+        result
+    }
+
+    fn paint(&mut self, data: &FrameData) -> Result<()> {
+        // Preserve the full hit map regardless of the strip containing the cursor.
+        self.hits.clear();
         let target = self.target.as_ref().unwrap().clone();
         let scale = (self.dpi / 96.0).max(1.0);
         let w = self.width as f32 / scale;
@@ -680,7 +784,7 @@ impl SettingsWinState {
                 // 5 Theme Swatch Cards
                 let gap = 8.0;
                 let tw = (cw - gap * 4.0) / 5.0;
-                let rt: ID2D1RenderTarget = target.cast()?;
+                let rt = &target;
                 for (idx, th) in ThemeId::ALL.iter().copied().enumerate() {
                     let tx = cx + (idx as f32) * (tw + gap);
                     let tr = D2D_RECT_F { left: tx, top: cy, right: tx + tw, bottom: cy + 56.0 };
@@ -837,11 +941,11 @@ impl SettingsWinState {
             2 => {
                 self.draw_str(&target, crate::lang::t("Расположение значков рабочего стола","Desktop icon layout"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 22.0;
-                let layout_info = crate::desktop_icons::saved_layout_summary();
+                let layout_info = data.layout.as_deref().unwrap_or_default();
                 let has_saved = layout_info.starts_with(crate::lang::t("Сохранено:","Saved"));
                 self.draw_str(
                     &target,
-                    &layout_info,
+                    layout_info,
                     &sub_fmt,
                     D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 18.0 },
                     if has_saved { &b_success } else { &b_muted },
@@ -899,7 +1003,7 @@ impl SettingsWinState {
                 self.draw_str(&target, crate::lang::t("Охлаждение и интеграция с Fan Control","Cooling and Fan Control"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
                 cy += 32.0;
 
-                let snap = get_snapshot();
+                let snap = data.sensors.as_ref().ok_or(Error::from(E_FAIL))?;
                 let st_r = D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 68.0 };
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: st_r, radiusX: 11.0, radiusY: 11.0 }, &b_card);
@@ -1068,7 +1172,7 @@ impl SettingsWinState {
                 );
                 cy += 58.0;
 
-                let wd_restarts = crate::sys_controls::explorer_watchdog_restarts();
+                let wd_restarts = data.restarts;
                 let wd_sub = if wd_restarts > 0 {
                     format!(
                         "Скрывает штатный таскбар и лечит зависший explorer.exe (перезапусков: {})",
@@ -1137,11 +1241,7 @@ impl SettingsWinState {
             }
         }
 
-        if unsafe { target.EndDraw(None, None) }.is_err() {
-            self.target = None;
-            self.loaded_theme = None;
-        }
-        Ok(())
+        unsafe { target.EndDraw(None, None) }
     }
 
     fn update_slider_value(&mut self, kind: SliderKind, tl: f32, tr: f32, x: f32) -> bool {
@@ -1222,13 +1322,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let ph = ((SW_LOG_H as f32) * new_scale).round().max(1.0) as i32;
             st.width = pw as u32;
             st.height = ph as u32;
-            if let Some(ref target) = st.target {
-                target.SetDpi(st.dpi, st.dpi);
-                let _ = target.Resize(&D2D_SIZE_U {
-                    width: st.width,
-                    height: st.height,
-                });
-            }
+            st.release_surface();
             if lparam.0 != 0 {
                 let rc = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, HWND_TOP, rc.left, rc.top, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1354,7 +1448,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     SwAction::SelectTab(t) => {
                         st.active_tab = t;
-                        crate::fan_control::set_settings_panel(t == 3);
+                        st.set_sensor_refresh(true);
                         st.recording_hotkey = None;
                         set_hotkey_recording(false);
                     }
@@ -1470,34 +1564,37 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_SHOWWINDOW if wparam.0 != 0 => {
-            crate::fan_control::set_settings_panel(st.active_tab == 3);
-            let _ = SetTimer(hwnd, 77, 1500, None);
+            st.set_sensor_refresh(true);
+            let _ = InvalidateRect(hwnd, None, false);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER if wparam.0 == 77 => {
+        WM_TIMER if wparam.0 == RELEASE_PAINT => {
+            let _ = KillTimer(hwnd, RELEASE_PAINT);
+            if let Some(last) = st.last_paint {
+                let elapsed = last.elapsed().as_millis();
+                if elapsed < PAINT_IDLE_MS as u128 {
+                    let _ = SetTimer(hwnd, RELEASE_PAINT, PAINT_IDLE_MS - elapsed as u32, None);
+                } else {
+                    // DWM retains the pixels. Hit testing and slider state stay live.
+                    st.release_surface();
+                    crate::window::release_idle_heap();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SENSOR_REFRESH => {
             if st.active_tab == 3 {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_SHOWWINDOW if wparam.0 == 0 => {
-            let _ = KillTimer(hwnd, 77);
-            crate::fan_control::set_settings_panel(false);
-            st.target = None;
-            st.loaded_theme = None;
-            st.b_bg = None;
-            st.b_sidebar = None;
-            st.b_card = None;
-            st.b_pill = None;
-            st.b_soft = None;
-            st.b_hover = None;
-            st.b_border = None;
-            st.b_text = None;
-            st.b_muted = None;
-            st.b_accent = None;
-            st.b_success = None;
-            st.b_danger = None;
-            st.b_white = None;
+            st.set_sensor_refresh(false);
+            let _ = KillTimer(hwnd, RELEASE_PAINT);
+            st.release_surface();
+            st.hits.clear();
+            st.hover_idx = None;
+            crate::window::release_idle_heap();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1507,17 +1604,79 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(0)
         }
         WM_PAINT => {
-            if IsWindowVisible(hwnd).as_bool() {
-                let _ = st.render();
+            if IsWindowVisible(hwnd).as_bool() && st.render().is_ok() {
+                st.last_paint = Some(std::time::Instant::now());
+                let _ = SetTimer(hwnd, RELEASE_PAINT, PAINT_IDLE_MS, None);
             }
             let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = Box::from_raw(ptr);
+            st.set_sensor_refresh(false);
+            let _ = KillTimer(hwnd, RELEASE_PAINT);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_offsets_are_whole_dips() {
+        for dpi in 96..=480 {
+            let height = strip_height(dpi as f32);
+            assert_eq!(height * 96, dpi * 96);
+        }
+    }
+
+    struct TestWindow(HWND);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe { let _ = DestroyWindow(self.0); }
+        }
+    }
+
+    fn hit_map(st: &SettingsWinState) -> Vec<([f32; 4], std::mem::Discriminant<SwAction>)> {
+        st.hits.iter().map(|h| ([h.l, h.t, h.r, h.b], std::mem::discriminant(&h.act))).collect()
+    }
+
+    #[test]
+    fn settings_survive_idle_and_rebuild_at_fractional_dpi() -> Result<()> {
+        let _com = crate::shot::ImagingApartment::enter();
+        let window = TestWindow(create_settings_window(HWND::default(), &AppSettings::default(), "test")?);
+        let hwnd = window.0;
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWinState };
+        assert!(!ptr.is_null());
+        for dpi in [96., 120., 144., 168., 192.] {
+            let st = unsafe { &mut *ptr };
+            st.legacy = false;
+            st.dpi = dpi;
+            st.width = (SW_LOG_W as f32 * dpi / 96.).round() as u32;
+            st.height = (SW_LOG_H as f32 * dpi / 96.).round() as u32;
+            for tab in 0..6 {
+                let st = unsafe { &mut *ptr };
+                st.active_tab = tab;
+                st.settings.theme = ThemeId::ALL[tab % ThemeId::ALL.len()];
+                st.render()?;
+                assert!(st.strip.as_ref().is_some_and(|s| s.height == strip_height(dpi)));
+                let hits = hit_map(st);
+                assert!(hits.len() >= 7);
+                assert_eq!(st.hits.iter().filter(|h| matches!(h.act, SwAction::SelectTab(_))).count(), 6);
+                st.last_paint = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+                unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(RELEASE_PAINT), LPARAM(0)); }
+                let st = unsafe { &mut *ptr };
+                assert!(st.target.is_none() && st.strip.is_none() && st.b_text.is_none());
+                assert_eq!(hits, hit_map(st));
+                st.render()?;
+                assert_eq!(hits, hit_map(st));
+                st.release_surface();
+            }
+        }
+        Ok(())
     }
 }
