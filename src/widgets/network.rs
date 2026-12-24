@@ -1,14 +1,17 @@
 //! Per-interface deltas avoid spikes when an adapter reconnects or counters reset.
 use super::*;
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    mpsc::{self, SyncSender},
+    Mutex, Weak,
+};
 use std::time::{Duration, Instant};
 use windows::Win32::NetworkManagement::IpHelper::*;
 
 #[derive(Clone, Copy, Default)]
-struct Rate {
-    rx: f64,
-    tx: f64,
+pub(crate) struct Rate {
+    pub rx: f64,
+    pub tx: f64,
 }
 type Counters = Vec<(u64, u64, u64)>;
 
@@ -53,7 +56,7 @@ fn delta(prev: &Counters, cur: &Counters, elapsed: Duration) -> Option<Rate> {
     }
     matched.then_some(rate)
 }
-fn speed(bytes: f64) -> String {
+pub(crate) fn speed(bytes: f64) -> String {
     let bits = bytes * 8.;
     let (amount, unit) = if bits >= 1e9 {
         (bits / 1e9, crate::lang::t("Гбит/с", "Gbps"))
@@ -68,30 +71,23 @@ fn speed(bytes: f64) -> String {
         format!("{amount:.1} {unit}")
     }
 }
+pub(crate) type History = VecDeque<Option<Rate>>;
 struct Worker {
     _stop: SyncSender<()>,
-    updates: Receiver<Option<Rate>>,
+    history: Arc<Mutex<History>>,
 }
-#[derive(Default)]
-pub(super) struct Meter {
-    worker: Option<Worker>,
-    points: VecDeque<Option<Rate>>,
-}
-impl Meter {
-    pub(super) fn tick(&mut self) {
-        if let Some(worker) = &self.worker {
-            for point in worker.updates.try_iter() {
-                if self.points.len() == 60 {
-                    self.points.pop_front();
-                }
-                self.points.push_back(point);
-            }
-            return;
+impl Worker {
+    fn shared() -> Option<Arc<Self>> {
+        // The last hidden/disabled view drops the sender and wakes the sleeping sampler.
+        static SHARED: Mutex<Weak<Worker>> = Mutex::new(Weak::new());
+        let mut slot = SHARED.lock().ok()?;
+        if let Some(worker) = slot.upgrade() {
+            return Some(worker);
         }
         let (stop, rx) = mpsc::sync_channel(0);
-        let (tx, updates) = mpsc::sync_channel(2);
-        // No network requests. Dropping the sender stops the worker immediately.
-        if std::thread::Builder::new()
+        let history = Arc::new(Mutex::new(History::with_capacity(60)));
+        let samples = history.clone();
+        std::thread::Builder::new()
             .name("network-meter".into())
             .spawn(move || {
                 let mut last = sample();
@@ -106,21 +102,43 @@ impl Meter {
                         .as_ref()
                         .zip(cur.as_ref())
                         .and_then(|(a, b)| delta(a, b, now.duration_since(when)));
-                    let _ = tx.try_send(rate);
+                    if let Ok(mut points) = samples.lock() {
+                        if points.len() == 60 {
+                            points.pop_front();
+                        }
+                        points.push_back(rate);
+                    }
                     last = cur;
                     when = now;
                 }
             })
-            .is_ok()
-        {
-            self.worker = Some(Worker {
-                _stop: stop,
-                updates,
-            });
+            .ok()?;
+        let worker = Arc::new(Self {
+            _stop: stop,
+            history,
+        });
+        *slot = Arc::downgrade(&worker);
+        Some(worker)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Meter {
+    worker: Option<Arc<Worker>>,
+    pub(crate) points: History,
+}
+impl Meter {
+    pub(crate) fn tick(&mut self) {
+        if self.worker.is_none() {
+            self.worker = Worker::shared();
+        }
+        if let Some(worker) = &self.worker {
+            if let Ok(points) = worker.history.lock() {
+                self.points.clone_from(&points);
+            }
         }
     }
     #[cfg(test)]
-    pub(super) fn demo(&mut self) {
+    pub(crate) fn demo(&mut self) {
         self.points = (0..60)
             .map(|i| {
                 let x = i as f64;
@@ -251,8 +269,18 @@ fn reconnect_and_counter_reset() {
 fn system_counters() {
     let mut meter = Meter::default();
     meter.tick();
+    let mut second = Meter::default();
+    second.tick();
+    assert!(Arc::ptr_eq(
+        meter.worker.as_ref().unwrap(),
+        second.worker.as_ref().unwrap()
+    ));
     std::thread::sleep(Duration::from_millis(1300));
     meter.tick();
+    second.tick();
     assert!(!meter.points.is_empty());
+    assert_eq!(meter.points.len(), second.points.len());
+    drop(meter);
+    assert_eq!(Arc::strong_count(second.worker.as_ref().unwrap()), 1);
     assert!(sample().is_some());
 }

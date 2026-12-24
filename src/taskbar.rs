@@ -310,6 +310,7 @@ enum TaskAction {
     MediaKey(u8),
     ToggleMediaCard,
     RefreshWeather,
+    NetworkSpeed,
     RefreshPeriphBattery,
     ToggleFanPopover,
     TrayIconClick(TrayIconEntry),
@@ -1165,6 +1166,7 @@ pub struct TaskbarState {
     cpu_pct: u32,
     free_ram_gb: f64,
     weather: forecast::Weather,
+    network:forecast::Network,
     lang_code: &'static str,
     width: u32,
     height: u32,
@@ -1754,6 +1756,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         cpu_pct: 0,
         free_ram_gb: get_free_ram_gb().0,
         weather: Default::default(),
+        network: Default::default(),
         lang_code: "RU",
         width: w.max(1) as u32,
         height: h.max(1) as u32,
@@ -1804,6 +1807,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         bars::setup(&mut *state_ptr);
         let _ = SetTimer(hwnd, 1, 1200, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
+        (*state_ptr).network.enable(hwnd,settings.taskbar_enabled && settings.taskbar_network);
         if settings.widget_weather {
             (*state_ptr).weather.fetch(hwnd,&settings.weather_city);
         }
@@ -1835,9 +1839,9 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         set_media_only_patefon(settings.media_only_patefon);
         crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         state.loaded_theme = None;
-        if !settings.widget_weather || !settings.taskbar_enabled {
-            state.weather.close(hwnd);
-        }else if weather_changed {
+        state.network.enable(hwnd,settings.taskbar_network && settings.taskbar_enabled && !state.hidden_for_fullscreen);
+        state.weather.close(hwnd);
+        if settings.widget_weather && settings.taskbar_enabled && weather_changed {
             state.weather.fetch(hwnd,&settings.weather_city);
         }
 
@@ -3155,6 +3159,7 @@ impl TaskbarState {
         let widgets_reserve = (if self.settings.widget_cpu_ram { 138.0 } else { 0.0 })
             + (if self.settings.widget_media { if has_media_meta { 206.0 } else { 90.0 } } else { 0.0 })
             + (if self.settings.widget_weather { 74.0 } else { 0.0 })
+            + (if self.settings.taskbar_network { forecast::NETWORK_WIDTH+6.0 } else { 0.0 })
             + (if self.settings.widget_thermal { 118.0 } else { 0.0 })
             + periph_reserve;
         let right_cluster_reserve = 295.0 + inline_tray_reserve + widgets_reserve;
@@ -3929,6 +3934,20 @@ impl TaskbarState {
                 self.draw_str(&target, &therm_txt, &small_fmt, therm_r, if hot { &b_danger } else { &b_text });
                 self.hits.push(TaskHit { left: therm_r.left, right: therm_r.right, action: TaskAction::ToggleFanPopover });
                 rx = therm_r.left - 6.0;
+            }
+        }
+
+        if self.settings.taskbar_network {
+            let r=D2D_RECT_F{left:rx-forecast::NETWORK_WIDTH,right:rx,top:4.,bottom:h-4.};
+            if r.left>x+6. {
+                let active=self.hover_hit==Some(self.hits.len());
+                unsafe{target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:r,radiusX:8.,radiusY:8.},if active{&b_soft}else{&b_pill});}
+                let mid=h*0.5;
+                let [down,up]=self.network.labels.clone();
+                self.draw_str(&target,&down,&small_fmt,D2D_RECT_F{bottom:mid,..r},&b_text);
+                self.draw_str(&target,&up,&small_fmt,D2D_RECT_F{top:mid,..r},&b_accent);
+                self.hits.push(TaskHit{left:r.left,right:r.right,action:TaskAction::NetworkSpeed});
+                rx=r.left-6.;
             }
         }
 
@@ -5127,6 +5146,7 @@ unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
     if fs_tb {
         if !state.hidden_for_fullscreen || IsWindowVisible(hwnd).as_bool() {
             state.hidden_for_fullscreen = true;
+            state.network.enable(hwnd,false);
             if state.viz_timer_active {
                 state.viz_timer_active = false;
                 let _ = KillTimer(hwnd, 7);
@@ -5140,6 +5160,7 @@ unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
         }
     } else if state.hidden_for_fullscreen {
         state.hidden_for_fullscreen = false;
+        state.network.enable(hwnd,state.settings.taskbar_network && state.settings.taskbar_enabled);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -5296,6 +5317,14 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         bars::OPTIONS=>{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));LRESULT(0)}
         WM_TIMER => {
+            if wparam.0==forecast::NETWORK_TIMER{
+                if state.settings.taskbar_network && state.settings.taskbar_enabled && !state.hidden_for_fullscreen {
+                    state.network.sample();
+                    state.weather.update_network(&state.network.meter.points);
+                    let _=InvalidateRect(hwnd,None,false);
+                }
+                return LRESULT(0);
+            }
             if wparam.0==forecast::TIMER{forecast::tick(state);return LRESULT(0);}
             if wparam.0==bars::POLL{bars::tick(state);return LRESULT(0);}
             if wparam.0 == 6 {
@@ -5440,7 +5469,8 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
             }
             let on_weather=h_idx.is_some_and(|i|matches!(state.hits[i].action,TaskAction::RefreshWeather));
-            state.weather.hover(hwnd,on_weather);
+            let on_speed=h_idx.is_some_and(|i|matches!(state.hits[i].action,TaskAction::NetworkSpeed));
+            state.weather.hover(hwnd,on_weather,on_speed);
             if h_idx != state.hover_hit {
                 state.hover_hit = h_idx;
                 let _ = InvalidateRect(hwnd, None, false);
@@ -6163,6 +6193,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         state.weather.close(hwnd);
                         state.weather.fetch(hwnd,&state.settings.weather_city);
                     }
+                    TaskAction::NetworkSpeed=>crate::window::open_settings_tab_from_taskbar(state.main_hwnd,1),
                     TaskAction::RefreshPeriphBattery => {
                         trigger_periph_refresh();
                         let _ = InvalidateRect(hwnd, None, false);

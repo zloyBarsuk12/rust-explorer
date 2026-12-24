@@ -54,6 +54,7 @@ enum SwAction {
     ToggleWidgetCpuRam,
     ToggleWidgetMedia,
     ToggleWidgetWeather,
+    ToggleTaskbarNetwork,
     ToggleWidgetPeriphBattery,
     AddTaskbarDivider,
     ClearTaskbarDividers,
@@ -906,6 +907,10 @@ impl SettingsWinState {
                 self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 3.0 + 18.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_periph_battery { crate::lang::t("✓ Батареи","✓ Batteries") } else { crate::lang::t("Батареи","Batteries") }, self.settings.widget_periph_battery, false, SwAction::ToggleWidgetPeriphBattery);
                 cy += 48.0;
 
+                self.draw_toggle_row(&target,cx,cy,cw,crate::lang::t("Скорость сети на панели задач","Taskbar network speed"),
+                    crate::lang::t("Загрузка и отдача. Наведите мышь для графика за минуту","Download and upload. Hover for a 60-second chart"),
+                    self.settings.taskbar_network,SwAction::ToggleTaskbarNetwork);
+                cy += 56.;
                 // Taskbar icon block dividers card
                 self.draw_str(&target, crate::lang::t("Разделители блоков значков на панели задач","Taskbar icon separators"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 22.0;
@@ -1489,6 +1494,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SwAction::ToggleWidgetThermal => { st.settings.widget_thermal = !st.settings.widget_thermal; changed = true; }
                     SwAction::ToggleWidgetCpuRam => { st.settings.widget_cpu_ram = !st.settings.widget_cpu_ram; changed = true; }
                     SwAction::ToggleWidgetMedia => { st.settings.widget_media = !st.settings.widget_media; changed = true; }
+                    SwAction::ToggleTaskbarNetwork => { st.settings.taskbar_network = !st.settings.taskbar_network; changed = true; }
                     SwAction::ToggleWidgetWeather => { st.settings.widget_weather = !st.settings.widget_weather; changed = true; }
                     SwAction::ToggleWidgetPeriphBattery => { st.settings.widget_periph_battery = !st.settings.widget_periph_battery; changed = true; }
                     SwAction::AddTaskbarDivider => {
@@ -1679,6 +1685,11 @@ mod tests {
                 assert!(st.strip.as_ref().is_some_and(|s| s.height == strip_height(dpi)));
                 let hits = hit_map(st);
                 assert!(hits.len() >= 7);
+                if tab==1{
+                    let toggle=st.hits.iter().find(|h|matches!(h.act,SwAction::ToggleTaskbarNetwork)).unwrap();
+                    assert!(toggle.t>HDR_H && toggle.b<SW_LOG_H as f32);
+                    assert!(st.hits.iter().all(|h|h.b<=SW_LOG_H as f32));
+                }
                 assert_eq!(st.hits.iter().filter(|h| matches!(h.act, SwAction::SelectTab(_))).count(), 6);
                 st.last_paint = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
                 unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(RELEASE_PAINT), LPARAM(0)); }

@@ -13,6 +13,9 @@ use windows::{
     },
 };
 
+mod speed;
+use crate::widgets::network::History;
+pub(super) use speed::{Network, NETWORK_TIMER, NETWORK_WIDTH};
 pub(super) const TIMER: usize = 0x5A19;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sky {
@@ -155,6 +158,7 @@ pub(super) struct Weather {
     failed: bool,
     popup: HWND,
     armed: bool,
+    network_hover: bool,
 }
 impl Weather {
     pub(super) fn label(&self) -> &str {
@@ -205,6 +209,9 @@ impl Weather {
         if full.is_some() {
             self.last = full;
         }
+        if self.network_hover {
+            return;
+        }
         if !self.popup.is_invalid() {
             unsafe {
                 let _ = DestroyWindow(self.popup);
@@ -224,8 +231,22 @@ impl Weather {
             }
         }
     }
-    pub(super) fn hover(&mut self, h: HWND, on: bool) {
-        if !on {
+    pub(super) unsafe fn update_network(&self, points: &History) {
+        if !self.network_hover || self.popup.is_invalid() {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.popup, GWLP_USERDATA) as *mut Card;
+        if let Some(history) = ptr.as_mut().and_then(|card| card.network.as_mut()) {
+            history.clone_from(points);
+            let _ = InvalidateRect(self.popup, None, false);
+        }
+    }
+    pub(super) fn hover(&mut self, h: HWND, weather: bool, network: bool) {
+        if self.network_hover != network {
+            self.close(h);
+            self.network_hover = network;
+        }
+        if !weather && !network {
             self.close(h)
         } else if !self.armed {
             self.armed = unsafe { SetTimer(h, TIMER, 340, None) != 0 };
@@ -244,13 +265,21 @@ pub(super) unsafe fn tick(s: &mut TaskbarState) {
         && WindowFromPoint(pt) == hwnd;
     let scale = (s.dpi / 96.).max(1.);
     let x = (pt.x - bar.left) as f32 / scale;
-    let hit = s
-        .hits
-        .iter()
-        .find(|h| matches!(h.action, TaskAction::RefreshWeather) && x >= h.left && x <= h.right);
+    let hit = s.hits.iter().find(|h| {
+        let wanted = if s.weather.network_hover {
+            matches!(h.action, TaskAction::NetworkSpeed)
+        } else {
+            matches!(h.action, TaskAction::RefreshWeather)
+        };
+        wanted && x >= h.left && x <= h.right
+    });
     if !visible
         || s.hidden_for_fullscreen
-        || !s.settings.widget_weather
+        || !(if s.weather.network_hover {
+            s.settings.taskbar_network
+        } else {
+            s.settings.widget_weather
+        })
         || s.dragging
         || hit.is_none()
     {
@@ -262,7 +291,14 @@ pub(super) unsafe fn tick(s: &mut TaskbarState) {
     let hit = hit.unwrap();
     if s.weather.popup.is_invalid() {
         let center = bar.left + ((hit.left + hit.right) * 0.5 * scale) as i32;
-        if let Ok(p) = show(hwnd, &s.weather, bar, center, scale) {
+        if let Ok(p) = show(
+            hwnd,
+            &s.weather,
+            bar,
+            center,
+            scale,
+            s.weather.network_hover.then_some(&s.network.meter.points),
+        ) {
             s.weather.popup = p;
             SetTimer(hwnd, TIMER, 100, None);
         } else {
@@ -272,11 +308,19 @@ pub(super) unsafe fn tick(s: &mut TaskbarState) {
 }
 #[derive(Clone)]
 struct Card {
+    network: Option<History>,
     data: Option<Forecast>,
     status: String,
     scale: i32,
 }
-unsafe fn show(hwnd: HWND, state: &Weather, bar: RECT, x: i32, scale: f32) -> Result<HWND> {
+unsafe fn show(
+    hwnd: HWND,
+    state: &Weather,
+    bar: RECT,
+    x: i32,
+    scale: f32,
+    history: Option<&History>,
+) -> Result<HWND> {
     let instance = GetModuleHandleW(None)?;
     let class = w!("RustExplorerWeatherPeek");
     RegisterClassW(&WNDCLASSW {
@@ -326,7 +370,12 @@ unsafe fn show(hwnd: HWND, state: &Weather, bar: RECT, x: i32, scale: f32) -> Re
         ""
     };
     let card = Box::new(Card {
-        data: state.last.clone(),
+        network: history.cloned(),
+        data: if history.is_none() {
+            state.last.clone()
+        } else {
+            None
+        },
         status: status.into(),
         scale: (96. * scale).round() as i32,
     });
@@ -506,6 +555,11 @@ unsafe fn draw(dc: HDC, card: &Card) {
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SetBkMode(dc, TRANSPARENT);
     let p = Paint(dc);
+    if let Some(history) = &card.network {
+        speed::draw(&p, history);
+        let _ = RestoreDC(dc, saved);
+        return;
+    }
     let sky = card.data.as_ref().map_or(Sky::Unknown, |f| f.sky);
     let (top, horizon) = match sky {
         Sky::Clear => (0x2449a6, 0xffb57a),
@@ -751,7 +805,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            weather.hover(host, true);
+            weather.hover(host, true, false);
             assert!(weather.armed);
             let popup = show(
                 host,
@@ -764,6 +818,7 @@ mod tests {
                 },
                 -9000,
                 1.0,
+                None,
             )
             .unwrap();
             weather.popup = popup;
@@ -772,7 +827,37 @@ mod tests {
             let visible = IsWindowVisible(popup).as_bool();
             let mut rc = RECT::default();
             let _ = GetWindowRect(popup, &mut rc);
-            weather.hover(host, false);
+            weather.hover(host, false, true);
+            assert!(!IsWindow(popup).as_bool() && weather.armed && weather.network_hover);
+            let mut network = Network::default();
+            network.enable(host, true);
+            assert_eq!(network.labels.len(), 2);
+            network.meter.demo();
+            let speed_popup = show(
+                host,
+                &weather,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 388,
+                    bottom: 40,
+                },
+                -9000,
+                1.0,
+                Some(&network.meter.points),
+            )
+            .unwrap();
+            weather.popup = speed_popup;
+            let _ = UpdateWindow(speed_popup);
+            assert!(IsWindowVisible(speed_popup).as_bool() && GetForegroundWindow() != speed_popup);
+            network.meter.points.pop_front();
+            weather.update_network(&network.meter.points);
+            let card = GetWindowLongPtrW(speed_popup, GWLP_USERDATA) as *const Card;
+            assert_eq!((*card).network.as_ref().unwrap().len(), 59);
+            let _ = UpdateWindow(speed_popup);
+            weather.hover(host, false, false);
+            network.enable(host, false);
+            assert!(!IsWindow(speed_popup).as_bool());
             let _ = DestroyWindow(host);
             assert!(!IsWindow(popup).as_bool() && !weather.armed);
             assert!(visible && rc.left >= 0 && rc.top >= 40);
@@ -811,10 +896,24 @@ mod tests {
                 dc,
                 &Card {
                     data: Some(f),
+                    network: None,
                     status: String::new(),
                     scale: 192,
                 },
             );
+            if std::env::var_os("RUST_SPEED_PREVIEW").is_some() {
+                let mut meter = crate::widgets::network::Meter::default();
+                meter.demo();
+                draw(
+                    dc,
+                    &Card {
+                        network: Some(meter.points),
+                        data: None,
+                        status: String::new(),
+                        scale: 192,
+                    },
+                );
+            }
             let _ = GdiFlush();
             let mut bytes =
                 std::slice::from_raw_parts(ptr.cast::<u8>(), (w * h * 4) as usize).to_vec();
@@ -826,7 +925,13 @@ mod tests {
                 height: h as u32,
                 bgra: bytes.into(),
             }
-            .save_png(&std::path::Path::new(&dir).join("weather.png"))
+            .save_png(&std::path::Path::new(&dir).join(
+                if std::env::var_os("RUST_SPEED_PREVIEW").is_some() {
+                    "speed.png"
+                } else {
+                    "weather.png"
+                },
+            ))
             .unwrap();
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);

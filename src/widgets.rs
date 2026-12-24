@@ -22,7 +22,7 @@ use crate::listing::{scan_drives, scan_drives_fast, DriveInfo};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::get_uptime_string;
 
-mod network;
+pub(crate) mod network;
 const WM_APP_WIDGET_DRIVES: u32 = WM_APP + 41;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
