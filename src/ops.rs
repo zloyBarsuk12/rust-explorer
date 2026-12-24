@@ -431,12 +431,15 @@ pub fn clipboard_copy_files(hwnd: HWND, paths: &[PathBuf], is_cut: bool) -> bool
 }
 
 pub fn clipboard_has_files() -> bool {
-    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+    (unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }) || crate::virtual_paste::available()
 }
 
 /// Quickly reads `CF_HDROP` file paths + `is_move` (`Preferred DropEffect == DROPEFFECT_MOVE`)
 /// from the Windows Clipboard in `<0.1 ms` so the actual gigabyte file copy runs on a background thread!
 pub fn clipboard_read_drop_files(hwnd: HWND) -> (Vec<PathBuf>, bool) {
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() } {
+        return (Vec::new(),false);
+    }
     let mut paths = Vec::new();
     let mut is_move = false;
 

@@ -1866,6 +1866,9 @@ impl AppState {
             let drive=path.is_absolute() && path.parent().is_none();
             items.push(ContextMenuItem { label: crate::lang::t("Анализ занятого места","Disk usage"), shortcut: "", danger: false, separator_above: false, action: ContextAction::AnalyzeSpace });
             if drive {
+                if has_clip {
+                    items.push(ContextMenuItem { label: crate::lang::t("Вставить на диск","Paste into drive"), shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
+                }
                 items.push(ContextMenuItem { label: crate::lang::t("S.M.A.R.T. и сведения","S.M.A.R.T. and details"), shortcut: "", danger: false, separator_above: false, action: ContextAction::DriveHealth });
                 items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "", danger: false, separator_above: true, action: ContextAction::OpenDrive });
                 items.push(ContextMenuItem { label: crate::lang::t("Открыть в новой вкладке","Open in new tab"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
@@ -2060,7 +2063,20 @@ impl AppState {
                     let sequence =
                         unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
                     let (clip_paths, is_move) = clipboard_read_drop_files(hwnd);
-                    if clip_paths.is_empty() {
+                    if clip_paths.is_empty() && crate::virtual_paste::available() {
+                        let owner=hwnd.0 as isize;
+                        self.launch_bg_file_op(hwnd, crate::lang::t("Вставка файлов из буфера","Pasting clipboard files"), true, false, move |op_id,_| {
+                            let result=crate::virtual_paste::paste(&dst_dir,sequence,HWND(owner as *mut _));
+                            let toast_msg=result.err().map(|e|match e.code(){
+                                windows::Win32::Foundation::CLIPBRD_E_BAD_DATA=>crate::lang::t("Буфер обмена изменился. Скопируйте файлы ещё раз","Clipboard changed. Copy the files again").to_owned(),
+                                windows::Win32::Foundation::E_ABORT=>crate::lang::t("Вставка отменена","Paste cancelled").to_owned(),
+                                _=>format!("{} ({:#010X})",crate::lang::t("Не удалось вставить файлы. Проверьте подключение и повторите копирование","Paste failed. Check the connection and copy again"),e.code().0)
+                            });
+                            AsyncFileOpOutcome{op_id,toast_msg,clipboard_text:None,clear_clipboard_hdrop:None,reload_active:true,reload_other_pane:None,refresh_drives:true}
+                        });
+                    } else if clip_paths.is_empty() && clipboard_has_files() {
+                        self.show_toast(hwnd,crate::lang::t("Не удалось прочитать буфер. Повторите вставку","Cannot read clipboard. Try pasting again"));
+                    } else if clip_paths.is_empty() {
                         self.show_toast(hwnd, crate::lang::t("В буфере обмена нет файлов","No files on clipboard"));
                     } else {
                         let other_pane_reload = if self.settings.dual_pane {

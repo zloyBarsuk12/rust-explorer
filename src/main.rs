@@ -21,6 +21,7 @@ mod library;
 mod icons;
 mod listing;
 mod disk_analysis;
+mod virtual_paste;
 mod marquee;
 mod memory;
 mod ops;
