@@ -138,8 +138,20 @@ impl DragTarget {
     }
 }
 
+fn sfera_count(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if matches!(text, "Сфера" | "Сфера — рабочее пространство") {
+        return Some(0);
+    }
+    text.strip_prefix('(')
+        .and_then(|s| s.strip_suffix(") Сфера"))
+        .or_else(|| text.strip_prefix("Сфера — Непрочитанных сообщений: "))?
+        .parse().ok()
+}
+
 fn is_messenger_exe_name(exe_low: &str) -> bool {
-    exe_low.contains("bitrix")
+    exe_low == "sfera.exe"
+        || exe_low.contains("bitrix")
         || exe_low.contains("bdisk")
         || exe_low.contains("telegram")
         || exe_low.contains("discord")
@@ -2534,6 +2546,23 @@ fn sync_group_tray_alerts(state: &mut TaskbarState) {
             state.toast_unread_by_family.remove(&g_family);
         }
 
+        // Sfera publishes an absolute count, including zero. Tray updates can
+        // arrive before the full window refresh, so sample its caption now.
+        if g.exe_name_low == "sfera.exe" {
+            let count = g.windows.iter().find_map(|&(window, _)| {
+                let mut buf = [0u16; 96];
+                let len = unsafe { GetWindowTextW(window, &mut buf) };
+                (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+                    .and_then(|s| sfera_count(&s))
+            }).or_else(|| state.tray_icons.iter().filter(|t| t.pid == g.pid)
+                .find_map(|t| sfera_count(&t.raw_tooltip)));
+            if let Some(n) = count {
+                g.unread_count = n;
+                state.toast_unread_by_family.remove(&g_family);
+                continue;
+            }
+        }
+
         // Channel B: ITaskbarList3::SetOverlayIcon description atom (`WM_USER + 85`)
         let ov_desc = g
             .windows
@@ -2841,7 +2870,7 @@ impl TaskbarState {
                 draw_gear_icon(target, ix + icon_px * 0.5, iy + icon_px * 0.5, b_accent);
             }
 
-            let (ov_hicon, ov_gen) = if g.is_self {
+            let (ov_hicon, ov_gen) = if g.is_self || g.exe_name_low == "sfera.exe" {
                 (0, 0)
             } else {
                 g.windows
@@ -6766,6 +6795,17 @@ fn finish_taskbar_button_gesture(dragging: &mut bool, drag_hwnd: &mut HWND) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sfera_reports_absolute_totals_and_clear() {
+        assert!(is_messenger_exe_name("sfera.exe"));
+        assert_eq!(sfera_count("(12) Сфера"), Some(12));
+        assert_eq!(sfera_count("(1) Сфера"), Some(1));
+        assert_eq!(sfera_count("Сфера"), Some(0));
+        assert_eq!(sfera_count("Сфера — рабочее пространство"), Some(0));
+        assert_eq!(sfera_count("Сфера — Непрочитанных сообщений: 17"), Some(17));
+        assert_eq!(sfera_count("Сфера 1.1.5"), None);
+    }
 
     #[test]
     fn parses_unread_badges_across_titles_and_multiline_bitrix_tooltips() {
