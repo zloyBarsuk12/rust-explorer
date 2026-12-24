@@ -940,7 +940,9 @@ struct TaskHit {
 enum StartAction {
     LaunchApp(PathBuf),
     OpenDir(PathBuf),
+    OpenDesktop,
     OpenDownloads,
+    OpenShots,
     OpenUri(&'static str),
     LaunchPowerShell,
     OpenSettings,
@@ -4779,9 +4781,9 @@ impl StartMenuState {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
         let places: [(&str, StartAction, bool); 8] = [
             (crate::lang::t("Домашняя папка","Home"), StartAction::OpenDir(home.clone()), true),
-            (crate::lang::t("Рабочий стол","Desktop"), StartAction::OpenDir(home.join("Desktop")), true),
+            (crate::lang::t("Рабочий стол","Desktop"), StartAction::OpenDesktop, true),
             (crate::lang::t("Загрузки","Downloads"), StartAction::OpenDownloads, true),
-            (crate::lang::t("Скриншоты (RustShot)","Screenshots (RustShot)"), StartAction::OpenDir(crate::shot::capture::shot_library_root()), true),
+            (crate::lang::t("Скриншоты (RustShot)","Screenshots (RustShot)"), StartAction::OpenShots, true),
             (crate::lang::t("PowerShell Терминал","PowerShell terminal"), StartAction::LaunchPowerShell, false),
             (crate::lang::t("Параметры Windows","Windows Settings"), StartAction::OpenUri("ms-settings:"), false),
             (crate::lang::t("Панель управления","Control Panel"), StartAction::OpenUri("control.exe"), false),
@@ -6654,6 +6656,18 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     StartAction::LaunchApp(p) => {
                         open_shell_target(&p.to_string_lossy());
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    StartAction::OpenShots => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        navigate_from_taskbar(state.main_hwnd, crate::shot::capture::shot_library_root());
+                    }
+                    StartAction::OpenDesktop => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if let Some(path) = crate::known_folder::desktop() {
+                            navigate_from_taskbar(state.main_hwnd, path);
+                        } else {
+                            open_shell_target("shell:Desktop");
+                        }
                     }
                     StartAction::OpenDownloads => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

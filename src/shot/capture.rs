@@ -700,17 +700,17 @@ fn virtual_with<T>(capture: impl Fn(i32,i32,i32,i32)->Option<T>) -> Option<(i32,
     }
 }
 
-/// Returns `%USERPROFILE%\Pictures\RustShot` (the screenshot library root).
+/// Keep screenshots and recordings together under the user's Pictures folder.
 pub fn shot_library_root() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\"));
-    home.join("Pictures").join("RustShot")
+    crate::known_folder::path(&windows::Win32::UI::Shell::FOLDERID_Pictures)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustShot")
 }
 
 static SHOT_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Returns a unique dated path like `%USERPROFILE%\Pictures\RustShot\2026-12-08\shot_154512_340.png`
+/// Returns a unique dated path like `Pictures\RustShot\2026-12-08\shot_154512_340.png`
 /// that never collides even when taking multiple screenshots per millisecond.
 pub fn next_shot_path(prefix: &str, ext: &str) -> PathBuf {
     let st = unsafe { GetLocalTime() };

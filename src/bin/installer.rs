@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+#[path = "../known_folder.rs"]
+mod known_folder;
+
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -193,8 +196,7 @@ fn perform_install(
                 "Восстановить стандартный Windows Explorer",
             );
         }
-        if let Some(up) = std::env::var_os("USERPROFILE") {
-            let dt = PathBuf::from(up).join("Desktop");
+        if let Some(dt) = known_folder::desktop() {
             create_shortcut(
                 &dt.join("Вернуть стандартный Explorer.lnk"),
                 &dest_exe,
@@ -305,8 +307,7 @@ fn perform_uninstall_and_rollback() {
         let _ = std::fs::remove_file(sm.join("Rust Explorer.lnk"));
         let _ = std::fs::remove_file(sm.join("Вернуть стандартный Explorer.lnk"));
     }
-    if let Some(up) = std::env::var_os("USERPROFILE") {
-        let dt = PathBuf::from(up).join("Desktop");
+    if let Some(dt) = known_folder::desktop() {
         let _ = std::fs::remove_file(dt.join("Вернуть стандартный Explorer.lnk"));
     }
     let _ = std::fs::remove_dir_all(install_dir());

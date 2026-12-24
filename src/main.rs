@@ -19,6 +19,7 @@ mod launcher;
 mod shell_menu;
 mod library;
 mod icons;
+mod known_folder;
 mod listing;
 mod disk_analysis;
 mod virtual_paste;
@@ -246,8 +247,7 @@ fn perform_uninstall() {
         let _ = std::fs::remove_file(sm.join("Rust Explorer.lnk"));
         let _ = std::fs::remove_file(sm.join("Вернуть стандартный Explorer.lnk"));
     }
-    if let Some(up) = std::env::var_os("USERPROFILE") {
-        let dt = PathBuf::from(up).join("Desktop");
+    if let Some(dt) = known_folder::desktop() {
         let _ = std::fs::remove_file(dt.join("Вернуть стандартный Explorer.lnk"));
     }
 

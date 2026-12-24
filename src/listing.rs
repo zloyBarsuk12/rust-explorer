@@ -974,61 +974,54 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
     (out, has_remote)
 }
 
-/// Read the current user's redirected Downloads location without waking its drive.
-/// Never substitute a different folder when a network share or disk is offline.
 pub fn downloads_folder() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath};
-
-    unsafe {
-        let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, None).ok()?;
-        let path = PathBuf::from(std::ffi::OsString::from_wide(raw.as_wide()));
-        CoTaskMemFree(Some(raw.0.cast()));
-        path.is_absolute().then_some(path)
-    }
-}
-
-#[test]
-fn downloads_favorite_matches_windows() {
-    let path = downloads_folder().expect("Windows Downloads known folder");
-    if let Some(expected) = std::env::var_os("RUST_EXPLORER_EXPECT_DOWNLOADS") {
-        assert_eq!(path, PathBuf::from(expected));
-    }
-    let favorites = default_favorites();
-    let mut matching = favorites.iter().filter(|f| f.label == "Загрузки");
-    assert_eq!(matching.next().map(|f| &f.path), Some(&path));
-    assert!(matching.next().is_none());
+    crate::known_folder::path(&windows::Win32::UI::Shell::FOLDERID_Downloads)
 }
 
 pub fn default_favorites() -> Vec<FavoriteItem> {
-    let mut favs = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-        let on_c_drive = extract_drive_letter(&home) == Some('C');
-        favs.push(FavoriteItem { label: "Профиль".into(), path: home.clone() });
-        let candidates = [
-            ("Рабочий стол", Some("Desktop")),
-            ("Документы", Some("Documents")),
-            ("Загрузки", None),
-            ("Изображения", Some("Pictures")),
-            ("Музыка", Some("Music")),
-        ];
-        for (lbl, sub) in candidates {
-            let Some(sub) = sub else {
-                if let Some(path) = downloads_folder() {
-                    favs.push(FavoriteItem { label: lbl.into(), path });
-                }
-                continue;
-            };
-            let p = home.join(sub);
-            // `symlink_metadata` reads the entry in `C:\Users\<user>` WITHOUT following NTFS junctions
-            // or symlinks onto sleeping HDDs or offline SMB shares!
-            if !on_c_drive || std::fs::symlink_metadata(&p).is_ok() {
-                favs.push(FavoriteItem { label: lbl.into(), path: p });
-            }
+    use crate::known_folder::{desktop, path};
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
+
+    let mut favs = Vec::with_capacity(7);
+    for (label, folder) in [
+        ("Профиль", std::env::var_os("USERPROFILE").map(PathBuf::from)),
+        ("Рабочий стол", desktop()),
+        ("Документы", path(&FOLDERID_Documents)),
+        ("Загрузки", downloads_folder()),
+        ("Изображения", path(&FOLDERID_Pictures)),
+        ("Музыка", path(&FOLDERID_Music)),
+        ("Видео", path(&FOLDERID_Videos)),
+    ] {
+        if let Some(path) = folder {
+            favs.push(FavoriteItem { label: label.into(), path });
         }
     }
     favs
+}
+
+#[test]
+fn favorites_match_windows_known_folders() {
+    use windows::Win32::UI::Shell::*;
+    let favorites = default_favorites();
+    for (label, key, id) in [
+        ("Рабочий стол", "DESKTOP", FOLDERID_Desktop),
+        ("Документы", "DOCUMENTS", FOLDERID_Documents),
+        ("Загрузки", "DOWNLOADS", FOLDERID_Downloads),
+        ("Изображения", "PICTURES", FOLDERID_Pictures),
+        ("Музыка", "MUSIC", FOLDERID_Music),
+        ("Видео", "VIDEOS", FOLDERID_Videos),
+    ] {
+        let path = crate::known_folder::path(&id).expect("Windows known folder");
+        if let Some(expected) = std::env::var_os(format!("RUST_EXPLORER_EXPECT_{key}")) {
+            assert_eq!(path, PathBuf::from(expected), "{key}");
+        }
+        let mut matching = favorites.iter().filter(|f| f.label == label);
+        assert_eq!(matching.next().map(|f| &f.path), Some(&path), "{key}");
+        assert!(matching.next().is_none());
+        if id == FOLDERID_Pictures {
+            assert_eq!(crate::shot::capture::shot_library_root(), path.join("RustShot"));
+        }
+    }
 }
 
 pub fn load_quick_preview(path: &Path, is_dir: bool, size: u64) -> String {
