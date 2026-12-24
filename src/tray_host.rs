@@ -399,9 +399,7 @@ pub fn notify_taskbar_button_created(hwnd: HWND) {
     }
     unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-        if msg != 0 {
-            let _ = SendNotifyMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
-        }
+        queue_notification(hwnd, msg);
     }
 }
 
@@ -742,20 +740,30 @@ fn ensure_taskband_overlay_receiver() {
             }
         }
 
-        if newly_attached {
+        if newly_attached && !is_hosting_tray() {
             notify_user_apps_taskbar_ready();
         }
     }
 }
 
-/// Sends `TaskbarCreated` + `TaskbarButtonCreated` strictly to top-level user application windows
-/// (including hidden tray owner windows of `Bitrix24.exe` / `BDisk.exe` / `Telegram.exe` / `Steam.exe`,
-/// while strictly skipping `explorer.exe` and `rust-explorer.exe` so `explorer.exe` is never poked!).
+// SendNotifyMessage can enter a tray owner's window procedure while it is
+// waiting for a synchronous shell call. Post only pointer-free registered
+// notifications so its message loop can finish the current operation first.
+unsafe fn queue_notification(hwnd: HWND, msg: u32) {
+    if msg != 0 && !hwnd.0.is_null() {
+        let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+const TRAY_READY: u32 = WM_APP + 137;
+
+/// Post TaskbarCreated to application windows. Buttons are notified individually
+/// by refresh_windows when a window first appears on the taskbar.
+/// Include hidden tray owners, but skip the desktop and both shell instances.
 fn notify_user_apps_taskbar_ready() {
     struct NotifyCtx {
         self_pid: u32,
         msg_created: u32,
-        msg_btn: u32,
         pid_is_explorer: HashMap<u32, bool>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -770,26 +778,21 @@ fn notify_user_apps_taskbar_ready() {
                 .and_then(|exe| {
                     exe.file_name()
                         .and_then(|s| s.to_str())
-                        .map(|n| n.eq_ignore_ascii_case("explorer.exe"))
+                        .map(|n| ["explorer.exe", "rust-explorer.exe", "rust-explorer.exe.old", "dwm.exe"]
+                            .iter().any(|name| n.eq_ignore_ascii_case(name)))
                 })
                 .unwrap_or(false)
         });
         if is_exp {
             return TRUE;
         }
-        if ctx.msg_created != 0 {
-            let _ = SendNotifyMessageW(hwnd, ctx.msg_created, WPARAM(0), LPARAM(0));
-        }
-        if ctx.msg_btn != 0 {
-            let _ = SendNotifyMessageW(hwnd, ctx.msg_btn, WPARAM(0), LPARAM(0));
-        }
+        queue_notification(hwnd, ctx.msg_created);
         TRUE
     }
     unsafe {
         let mut ctx = NotifyCtx {
             self_pid: std::process::id(),
             msg_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-            msg_btn: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
             pid_is_explorer: HashMap::with_capacity(64),
         };
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
@@ -975,23 +978,8 @@ fn try_create_native_tray_host() {
                 );
             }
 
-            // Notify user apps (strictly skipping explorer.exe!) immediately and once more after 1.2s
-            notify_user_apps_taskbar_ready();
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1200));
-                if TRAY_HOST_HWND.load(Ordering::Relaxed) != 0 {
-                    notify_user_apps_taskbar_ready();
-                }
-            });
-        }
-    }
-}
-
-fn broadcast_taskbar_created_now() {
-    unsafe {
-        let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        if msg != 0 {
-            let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+            // Handlers can now reply to WM_COPYDATA before any client registers.
+            let _ = PostMessageW(host, TRAY_READY, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1048,16 +1036,13 @@ pub fn is_hosting_tray() -> bool {
     TRAY_HOST_HWND.load(Ordering::Relaxed) != 0
 }
 
-/// Re-notifies user apps with `TaskbarCreated` + `TaskbarButtonCreated` (skipping `explorer.exe`).
+/// Explicit user refresh. A newly created host already queues its own notification.
 pub fn rebroadcast_taskbar_created() {
     if !is_hosting_tray() {
         try_create_native_tray_host();
+        if is_hosting_tray() { return; }
     }
-    if is_hosting_tray() {
-        notify_user_apps_taskbar_ready();
-    } else {
-        broadcast_taskbar_created_now();
-    }
+    notify_user_apps_taskbar_ready();
 }
 
 /// Returns active system tray icons using a prioritized 4-tier strategy:
@@ -2196,6 +2181,12 @@ unsafe extern "system" fn shell_tray_proc(
         }
         return LRESULT(1);
     }
+    if msg == TRAY_READY {
+        if TRAY_HOST_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
+            notify_user_apps_taskbar_ready();
+        }
+        return LRESULT(0);
+    }
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let cds = &*(lparam.0 as *const COPYDATASTRUCT);
 
@@ -2426,6 +2417,29 @@ unsafe extern "system" fn shell_tray_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_registration_waits_for_the_owner_message_loop() {
+        // This hidden window belongs to the test. No broadcast to desktop apps.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("STATIC"), w!("tray-test"), WS_POPUP,
+                0, 0, 16, 16, None, None, GetModuleHandleW(None).unwrap(), None,
+            ).unwrap();
+            let ready = RegisterWindowMessageW(w!("TaskbarCreated"));
+            assert_ne!(ready, 0);
+            queue_notification(hwnd, ready);
+            notify_taskbar_button_created(hwnd);
+            let mut msg = MSG::default();
+            let button = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+            for id in [ready, button] {
+                assert!(PeekMessageW(&mut msg, hwnd, id, id, PM_REMOVE).as_bool());
+                assert_eq!(msg.message, id);
+                assert!(!PeekMessageW(&mut msg, hwnd, id, id, PM_REMOVE).as_bool());
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn resolves_known_folder_guid_paths() {

@@ -2099,6 +2099,7 @@ unsafe fn is_real_taskbar_window(hwnd: HWND, state: &TaskbarState) -> bool {
     if matches!(
         cls.as_str(),
         "PseudoConsoleWindow"
+            | "Ghost" // DWM already has an application button for the hung original.
             | "Windows.UI.Core.CoreWindow"
             | "ApplicationManager_ImmersiveShellWindow"
             | "ApplicationManager_DesktopShellWindow"

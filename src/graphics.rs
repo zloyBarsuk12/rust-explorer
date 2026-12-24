@@ -53,20 +53,25 @@ fn frame_cache_lives_only_until_last_surface_is_released() {
     assert!(weak.upgrade().is_none());
 }
 
-/// A single-threaded Direct2D factory is reusable within one UI thread.
-/// Each HWND still owns its own target, brushes and bitmaps. Keep the
-/// file manager's factory separate: its large buffers must die on hide.
+// Reuse a single-threaded factory on the UI thread, separate from the file manager.
+thread_local! {
+    static SHELL_FACTORY: std::cell::RefCell<Option<ID2D1Factory>> = const { std::cell::RefCell::new(None) };
+}
+
+// WARP still needs its worker threads when the last Direct2D factory is released.
+// Do this on the owner thread before Windows starts process/TLS teardown.
+pub(crate) fn release_shell_factory() {
+    drop(SHELL_FACTORY.with(|slot| slot.take()));
+}
+
 pub(crate) fn shell_factory() -> Result<ID2D1Factory> {
-    thread_local! {
-        static FACTORY: std::cell::OnceCell<ID2D1Factory> = const { std::cell::OnceCell::new() };
-    }
-    FACTORY.with(|slot| {
-        if let Some(factory) = slot.get() {
+    SHELL_FACTORY.with(|slot| {
+        if let Some(factory) = slot.borrow().as_ref() {
             return Ok(factory.clone());
         }
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        let _ = slot.set(factory.clone());
+        slot.replace(Some(factory.clone()));
         Ok(factory)
     })
 }
@@ -77,6 +82,9 @@ fn shell_windows_reuse_the_factory_on_the_ui_thread() {
     let first = shell_factory().unwrap();
     let second = shell_factory().unwrap();
     assert_eq!(first.as_raw(), second.as_raw());
+    release_shell_factory();
+    assert_ne!(first.as_raw(), shell_factory().unwrap().as_raw());
+    release_shell_factory();
 }
 
 /// Small always-visible shell windows need only one backing bitmap.

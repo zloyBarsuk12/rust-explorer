@@ -19,6 +19,7 @@ mod launcher;
 mod shell_menu;
 mod library;
 mod icons;
+mod handoff;
 mod known_folder;
 mod listing;
 mod disk_analysis;
@@ -333,6 +334,10 @@ fn main(){
         }
     }
 
+    if start_hidden && !explicit_open_window && !IS_CRASH_RESPAWN.load(Ordering::Relaxed) {
+        handoff::wait_for_update();
+    }
+
     let migrated_legacy = lang::portable_base().is_none() && taskbar::migrate_legacy_winlogon_shell();
     if migrated_legacy {
         shell_mode = true;
@@ -402,5 +407,6 @@ fn main(){
     }
 
     SHELL_MODE_ACTIVE.store(false, Ordering::Relaxed);
+    graphics::release_shell_factory();
     release_single_instance_mutex();
 }

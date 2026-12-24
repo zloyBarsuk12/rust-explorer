@@ -3924,18 +3924,15 @@ unsafe fn wnd_proc_inner(
                     state.show_toast(hwnd, crate::lang::t("Завершите запись или операцию и повторите обновление","Finish recording or file operation and try again"));
                 }
                 Ok((exe_path, args)) => {
-                    // Release all global hotkeys, keyboard hook & single-instance mutex FIRST so the new
-                    // version claims single-instance & hotkeys on the very first try!
+                    // Keep the singleton until the old tray and graphics resources are gone.
                     uninstall_punto_hook();
                     unregister_all_hotkeys(hwnd, &mut state.hotkeys);
-                    crate::release_single_instance_mutex();
                     match spawn_staged_update(&exe_path, &args) {
                         Ok(()) => {
                             state.force_exit = true;
                             should_destroy = true;
                         }
                         Err(err) => {
-                            crate::reclaim_single_instance_mutex();
                             install_punto_hook();
                             ensure_all_hotkeys(hwnd, &state.settings, &mut state.hotkeys, true);
                             state.update_label =
