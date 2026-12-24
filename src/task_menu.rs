@@ -1,3 +1,4 @@
+pub mod close;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::*;
@@ -38,8 +39,7 @@ pub enum TmAction {
     ToggleTopMost(HWND),
     TogglePin(String),
     OpenExeFolder(PathBuf),
-    CloseWindow(HWND),
-    CloseAll(Vec<HWND>),
+    Close(Vec<close::Target>),
     KillProcess(u32),
     LaunchExe(PathBuf),
     LaunchShot,
@@ -397,13 +397,16 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let w = st.width as f32 / scale;
             let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
             if x >= 0.0 && x <= w && idx >= 0 && (idx as usize) < st.items.len() {
                 let act = st.items[idx as usize].action.clone();
+                if msg == WM_RBUTTONDOWN && !matches!(act, TmAction::Close(_)) {
+                    return LRESULT(0);
+                }
                 match act {
                     TmAction::Restore(t) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -447,15 +450,10 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         };
                         navigate_from_taskbar(st.main_hwnd, dir);
                     }
-                    TmAction::CloseWindow(t) => {
+                    TmAction::Close(list) => {
+                        let tb = st.tb_hwnd;
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        let _ = PostMessageW(t, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    TmAction::CloseAll(list) => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        for t in list {
-                            let _ = PostMessageW(t, WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
+                        close::request(tb, &list);
                     }
                     TmAction::KillProcess(pid) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

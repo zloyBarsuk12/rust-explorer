@@ -5608,12 +5608,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                             action: TmAction::Restore(*wh),
                                         });
                                     }
-                                    let all_hwnds: Vec<HWND> = wins.iter().map(|(wh, _)| *wh).collect();
-                                    items.push(TmItem {
-                                        label: format!("Закрыть все окна ({})", all_hwnds.len()),
-                                        danger: true,
-                                        action: TmAction::CloseAll(all_hwnds),
-                                    });
+                                    crate::task_menu::close::group(&mut items, &wins, dpid);
                                     let mut tb_rect = RECT::default();
                                     let _ = GetWindowRect(hwnd, &mut tb_rect);
                                     let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -5682,9 +5677,11 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             if let Some(act) = hit_act {
                 match act {
-                    TaskAction::ActivateWindow { hwnd: target, is_self, .. } => {
+                    TaskAction::ActivateWindow { hwnd: target, pid, is_self, .. } => {
                         if !is_self && target != state.main_hwnd {
-                            let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                            if let Some(t) = crate::task_menu::close::Target::capture(target, pid) {
+                                crate::task_menu::close::request(hwnd, &[t]);
+                            }
                         }
                     }
                     TaskAction::Divider { id, .. } => {
@@ -5808,12 +5805,20 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         action: TmAction::InsertDividerAfterSlot(live_idx),
                     });
                     if !is_self {
+                        let Some(t) = crate::task_menu::close::Target::capture(target, pid) else {
+                            return LRESULT(0);
+                        };
+                        let explorer = t.folder() || grp_opt.and_then(|g| g.exe_path.as_ref())
+                            .and_then(|p| p.file_name()).is_some_and(|s| s.eq_ignore_ascii_case("explorer.exe"));
                         v.push(TmItem {
                             label: crate::lang::t("Закрыть окно","Close window").to_string(),
                             danger: false,
-                            action: TmAction::CloseWindow(target),
+                            action: TmAction::Close(vec![t]),
                         });
-                        if pid != 0 {
+                        if let Some(g) = grp_opt {
+                            crate::task_menu::close::group(&mut v, &g.windows, pid);
+                        }
+                        if !explorer {
                             v.push(TmItem {
                                 label: crate::lang::t("Завершить процесс (Kill)","End process").to_string(),
                                 danger: true,
