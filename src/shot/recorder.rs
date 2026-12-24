@@ -1,3 +1,5 @@
+mod output;
+use crate::settings::RecordingFormat;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -47,13 +49,14 @@ struct RecPillState {
 const REC_W: i32 = 204;
 const REC_H: i32 = 38;
 
-/// Starts recording `rect` at ~10 FPS into a GIF (and MP4 if `ffmpeg` is installed),
+/// Starts recording `rect` at ~10 FPS in the selected output format,
 /// displaying a compact floating red `● REC 00:05  [■ Стоп]` pill outside the capture area.
-pub fn start_screen_recording(rect: RECT, _main_hwnd: HWND) {
+pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
     if RECORDING_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
 
+    let format = crate::window::recording_format(main_hwnd);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = stop_flag.clone();
 
@@ -148,27 +151,29 @@ pub fn start_screen_recording(rect: RECT, _main_hwnd: HWND) {
         }
 
         if let Some(writer) = gif {
-            if writer.finish().is_ok()
-                && unsafe {
-                    windows::Win32::Storage::FileSystem::MoveFileW(
-                        &HSTRING::from(temp_path.as_os_str()),
-                        &HSTRING::from(gif_path.as_os_str()),
-                    )
-                    .is_ok()
-                }
-            {
-                // If ffmpeg is available on PATH, also transcode crisp H.264 MP4!
-                let mp4_path = gif_path.with_extension("mp4");
-                let _ = try_transcode_mp4(&gif_path, &mp4_path);
-                if let Some(dir) = gif_path.parent() {
-                    // Marshal the navigation back to the window thread.
-                    unsafe {
-                        crate::activate_existing_explorer_window(Some(dir));
-                    }
+            let result = writer.finish().and_then(|_| {
+                output::save(&temp_path, &gif_path, format, try_transcode_mp4)
+            });
+            let warning = match result {
+                Ok(RecordingFormat::Gif) if format != RecordingFormat::Gif => Some(crate::lang::t(
+                    "Не удалось создать MP4. Запись сохранена в GIF. Проверьте FFmpeg.",
+                    "MP4 conversion failed. Saved as GIF. Check FFmpeg.",
+                )),
+                Err(_) => Some(crate::lang::t(
+                    "Не удалось завершить сохранение. Проверьте папку записи и свободное место.",
+                    "Could not finish saving. Check the recording folder and free space.",
+                )),
+                _ => None,
+            };
+            if let Some(dir) = gif_path.parent() {
+                unsafe { crate::activate_existing_explorer_window(Some(dir)); }
+            }
+            if let Some(message) = warning {
+                unsafe {
+                    MessageBoxW(None, &HSTRING::from(message), w!("RustShot"), MB_OK | MB_ICONWARNING);
                 }
             }
-        }
-        if last_frame.is_some() {
+        } else if last_frame.is_some() {
             let _ = std::fs::remove_file(temp_path);
         }
     });
@@ -176,19 +181,14 @@ pub fn start_screen_recording(rect: RECT, _main_hwnd: HWND) {
 
 fn try_transcode_mp4(gif_path: &Path, mp4_path: &Path) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("ffmpeg.exe")
-        .args([
-            "-y",
-            "-i",
-            &gif_path.to_string_lossy(),
-            "-movflags",
-            "faststart",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            &mp4_path.to_string_lossy(),
-        ])
+    let executable = std::env::current_exe().ok().map(|p| p.with_file_name("ffmpeg.exe"))
+        .filter(|p| p.is_file()).unwrap_or_else(|| "ffmpeg.exe".into());
+    std::process::Command::new(executable)
+        .args(["-nostdin", "-v", "error", "-n", "-xerror", "-f", "gif", "-i"])
+        .arg(gif_path)
+        .args(["-movflags", "faststart", "-pix_fmt", "yuv420p",
+               "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
+        .arg(mp4_path)
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|s| s.success())

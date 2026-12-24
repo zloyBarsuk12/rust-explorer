@@ -74,6 +74,7 @@ enum SwAction {
     RescanFanControl,
     RecordHotkey(u8),
     TogglePuntoAuto,
+    SetRecordingFormat(crate::settings::RecordingFormat),
     ToggleSilentShellStart,
     ToggleExplorerWatchdog,
     ToggleAutoUpdates,
@@ -1160,6 +1161,25 @@ impl SettingsWinState {
                 );
                 cy += 64.0;
 
+                use crate::settings::RecordingFormat;
+                self.draw_str(&target, crate::lang::t("RustShot · Формат записи экрана (Win+Shift+R)", "RustShot · Screen recording format (Win+Shift+R)"),
+                    &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_text);
+                cy += 30.0;
+                let width = (cw - 16.0) / 3.0;
+                for (i, (mode, label)) in [
+                    (RecordingFormat::Gif, "GIF"), (RecordingFormat::Mp4, "MP4"),
+                    (RecordingFormat::Both, "GIF + MP4"),
+                ].into_iter().enumerate() {
+                    let x = cx + i as f32 * (width + 8.0);
+                    self.draw_pill_btn(&target,
+                        D2D_RECT_F { left: x, top: cy, right: x + width, bottom: cy + 34.0 },
+                        label, self.settings.recording_format == mode, false, SwAction::SetRecordingFormat(mode));
+                }
+                cy += 40.0;
+                self.draw_str(&target, crate::lang::t("Для MP4 нужен FFmpeg. При ошибке останется GIF.", "MP4 requires FFmpeg. If conversion fails, the GIF is kept."),
+                    &sub_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 24.0 }, &b_muted);
+                cy += 36.0;
+
                 self.draw_str(
                     &target,
                     crate::lang::t("Системные:  Win+E (Проводник)  ·  Win+D (Рабочий стол)  ·  Ctrl+Alt+Shift+R (Откат)","Win+E (Explorer)  ·  Win+D (Desktop)  ·  Ctrl+Alt+Shift+R (Restore Windows)"),
@@ -1554,6 +1574,10 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         st.recording_hotkey = Some(id);
                         set_hotkey_recording(true);
                     }
+                    SwAction::SetRecordingFormat(format) => {
+                        st.settings.recording_format = format;
+                        changed = true;
+                    }
                     SwAction::TogglePuntoAuto => { st.settings.punto_auto = !st.settings.punto_auto; changed = true; }
                     SwAction::ToggleSilentShellStart => { st.settings.silent_shell_start = !st.settings.silent_shell_start; changed = true; }
                     SwAction::ToggleExplorerWatchdog => { st.settings.explorer_watchdog = !st.settings.explorer_watchdog; changed = true; }
@@ -1685,6 +1709,25 @@ mod tests {
                 assert!(st.strip.as_ref().is_some_and(|s| s.height == strip_height(dpi)));
                 let hits = hit_map(st);
                 assert!(hits.len() >= 7);
+                if tab == 4 {
+                    let buttons: Vec<_> = st.hits.iter().filter(|h| matches!(h.act, SwAction::SetRecordingFormat(_))).collect();
+                    assert_eq!(buttons.len(), 3);
+                    assert!(buttons.iter().all(|h| h.t > HDR_H && h.b < SW_LOG_H as f32));
+                    assert!(buttons.windows(2).all(|b| b[0].r < b[1].l));
+                    let clicks: Vec<_> = buttons.iter().map(|b| {
+                        let x = ((b.l + b.r) * 0.5 * dpi / 96.).round() as isize;
+                        let y = ((b.t + b.b) * 0.5 * dpi / 96.).round() as isize;
+                        LPARAM((y << 16) | x)
+                    }).collect();
+                    use crate::settings::RecordingFormat::{Gif, Mp4, Both};
+                    for (pos, expected) in clicks.into_iter().zip([Gif, Mp4, Both]) {
+                        unsafe {
+                            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), pos);
+                            assert_eq!((*ptr).settings.recording_format, expected);
+                        }
+                    }
+                }
+                let st = unsafe { &mut *ptr };
                 if tab==1{
                     let toggle=st.hits.iter().find(|h|matches!(h.act,SwAction::ToggleTaskbarNetwork)).unwrap();
                     assert!(toggle.t>HDR_H && toggle.b<SW_LOG_H as f32);

@@ -3264,6 +3264,15 @@ pub fn apply_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
     }
 }
 
+pub fn recording_format(hwnd: HWND) -> crate::settings::RecordingFormat {
+    // Read once on the UI thread, before the recorder worker starts.
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppState;
+        ptr.as_ref().map(|st| st.settings.recording_format)
+            .unwrap_or_else(|| AppSettings::load().recording_format)
+    }
+}
+
 pub fn save_weather_city(main_hwnd:HWND,city:&str){
     unsafe {
         let ptr=GetWindowLongPtrW(main_hwnd,GWLP_USERDATA) as *mut AppState;

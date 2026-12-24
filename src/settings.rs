@@ -290,6 +290,33 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordingFormat { Gif, Mp4, Both }
+
+impl RecordingFormat {
+    fn initial() -> Self {
+        // Prefer a single MP4 when FFmpeg is installed alongside Rust Explorer.
+        if std::env::current_exe().is_ok_and(|p| p.with_file_name("ffmpeg.exe").is_file()) {
+            Self::Mp4
+        } else {
+            Self::Both
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self { Self::Gif => "gif", Self::Mp4 => "mp4", Self::Both => "both" }
+    }
+}
+
+#[test]
+fn recording_format_roundtrip() {
+    for mode in [RecordingFormat::Gif, RecordingFormat::Mp4, RecordingFormat::Both] {
+        let s = AppSettings { recording_format: mode, ..AppSettings::default() };
+        assert_eq!(AppSettings::parse_ini(&s.to_ini_string()).recording_format, mode);
+    }
+    assert_eq!(AppSettings::parse_ini("recording_format=unknown").recording_format, RecordingFormat::initial());
+}
+
 #[derive(Clone)]
 pub struct AppSettings {
     pub theme: ThemeId,
@@ -347,6 +374,7 @@ pub struct AppSettings {
     pub punto_hotkey_vk: u32,
     pub shot_hotkey_mods: u32,
     pub shot_hotkey_vk: u32,
+    pub recording_format: RecordingFormat,
     pub pinned_apps: Vec<String>,
     pub taskbar_layout: Vec<String>,
 }
@@ -442,6 +470,7 @@ impl Default for AppSettings {
             layout_hotkey_vk: 0,
             punto_hotkey_mods: 0,
             punto_hotkey_vk: 0x13, // VK_PAUSE
+            recording_format: RecordingFormat::initial(),
             shot_hotkey_mods: 0,
             shot_hotkey_vk: 0x2C, // VK_SNAPSHOT (PrintScreen)
             pinned_apps: Vec::new(),
@@ -716,6 +745,14 @@ impl AppSettings {
                             s.punto_hotkey_vk = val;
                         }
                     }
+                    "recording_format" => {
+                        s.recording_format = match v {
+                            "gif" => RecordingFormat::Gif,
+                            "mp4" => RecordingFormat::Mp4,
+                            "both" => RecordingFormat::Both,
+                            _ => s.recording_format,
+                        };
+                    }
                     "shot_hotkey_mods" => {
                         if let Ok(val) = v.parse::<u32>() {
                             s.shot_hotkey_mods = val;
@@ -810,6 +847,9 @@ impl AppSettings {
             self.shot_hotkey_mods,
             self.shot_hotkey_vk
         );
+        data.push_str("recording_format=");
+        data.push_str(self.recording_format.key());
+        data.push('\n');
         for p in &self.pinned_apps {
             data.push_str("pinned_app=");
             data.push_str(p);
