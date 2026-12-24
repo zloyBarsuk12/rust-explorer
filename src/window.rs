@@ -3962,8 +3962,16 @@ unsafe fn wnd_proc_inner(
             }
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            if IsWindowVisible(hwnd).as_bool() {
+                state.favorites = crate::selection::favorites();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
+                state.favorites = crate::selection::favorites();
                 let _ = KillTimer(hwnd, TIMER_SUSPEND);
                 let _ = InvalidateRect(hwnd, None, false);
                 let initial = state.pane().needs_initial_load;

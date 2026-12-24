@@ -940,6 +940,7 @@ struct TaskHit {
 enum StartAction {
     LaunchApp(PathBuf),
     OpenDir(PathBuf),
+    OpenDownloads,
     OpenUri(&'static str),
     LaunchPowerShell,
     OpenSettings,
@@ -4779,7 +4780,7 @@ impl StartMenuState {
         let places: [(&str, StartAction, bool); 8] = [
             (crate::lang::t("Домашняя папка","Home"), StartAction::OpenDir(home.clone()), true),
             (crate::lang::t("Рабочий стол","Desktop"), StartAction::OpenDir(home.join("Desktop")), true),
-            ("Загрузки", StartAction::OpenDir(home.join("Downloads")), true),
+            (crate::lang::t("Загрузки","Downloads"), StartAction::OpenDownloads, true),
             (crate::lang::t("Скриншоты (RustShot)","Screenshots (RustShot)"), StartAction::OpenDir(crate::shot::capture::shot_library_root()), true),
             (crate::lang::t("PowerShell Терминал","PowerShell terminal"), StartAction::LaunchPowerShell, false),
             (crate::lang::t("Параметры Windows","Windows Settings"), StartAction::OpenUri("ms-settings:"), false),
@@ -6653,6 +6654,14 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     StartAction::LaunchApp(p) => {
                         open_shell_target(&p.to_string_lossy());
                         let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    StartAction::OpenDownloads => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        if let Some(path) = crate::listing::downloads_folder() {
+                            navigate_from_taskbar(state.main_hwnd, path);
+                        } else {
+                            open_shell_target("shell:Downloads");
+                        }
                     }
                     StartAction::OpenDir(p) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);

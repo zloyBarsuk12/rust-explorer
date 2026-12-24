@@ -425,15 +425,10 @@ impl AppState {
             }
             4 | 7 | 8 => {
                 if id == 8 {
-                    let Ok(d) = windows::Win32::UI::Shell::SHGetKnownFolderPath(
-                        &windows::Win32::UI::Shell::FOLDERID_Downloads,
-                        Default::default(),
-                        None,
-                    ) else {
-                        return;
+                    let Some(downloads) = crate::listing::downloads_folder() else {
+                        return self.show_toast(h, crate::lang::t("Не найден путь к загрузкам","Downloads location unavailable"));
                     };
-                    root = PathBuf::from(d.to_string().unwrap_or_default());
-                    windows::Win32::System::Com::CoTaskMemFree(Some(d.0.cast()));
+                    root = downloads;
                 }
                 if !root.is_absolute() {
                     return self.show_toast(h, crate::lang::t("Откройте папку","Open a folder"));
