@@ -58,6 +58,7 @@ enum SwAction {
     AddTaskbarDivider,
     ClearTaskbarDividers,
     ToggleDeskClock,
+    ToggleAnalog,
     ToggleDeskHw,
     ToggleDeskDrives,
     ToggleDeskLocked,
@@ -988,7 +989,7 @@ impl SettingsWinState {
                 self.draw_str(&target, crate::lang::t("Стеклянные виджеты на рабочем столе","Glass desktop widgets"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
                 cy += 28.0;
 
-                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Часы, дата и аптайм»","Clock, date and uptime"), crate::lang::t("Крупные часы, текущая дата и время работы ПК","Large clock, current date and system uptime"), self.settings.desk_widget_clock, SwAction::ToggleDeskClock);
+                self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Часы, дата и аптайм»","Clock, date and uptime"), crate::lang::t("Выбор циферблата внизу раздела","Choose a clock face below"), self.settings.desk_widget_clock, SwAction::ToggleDeskClock);
                 cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Монитор железа»","Hardware monitor"), crate::lang::t("CPU %, GPU °C/%, ОЗУ, обороты вентиляторов и профиль Fan Control","CPU %, GPU °C/%, RAM, fan speeds and Fan Control profile"), self.settings.desk_widget_hw, SwAction::ToggleDeskHw);
                 cy += 56.0;
@@ -998,6 +999,9 @@ impl SettingsWinState {
                 cy += 60.0;
 
                 self.draw_pill_btn(&target, D2D_RECT_F { left: cx, top: cy, right: cx + 240.0, bottom: cy + 34.0 }, crate::lang::t("Сбросить позиции виджетов","Reset widget positions"), false, false, SwAction::ResetDeskPositions);
+                self.draw_pill_btn(&target, D2D_RECT_F { left: cx+250., top: cy, right: cx+cw, bottom: cy+34.0 },
+                    if self.settings.analog_clock {crate::lang::t("Включить цифровые часы","Use digital clock")} else {crate::lang::t("Включить стрелочные часы","Use analog clock")},
+                    true, false, SwAction::ToggleAnalog);
             }
 
             // 3: Fan Control
@@ -1492,6 +1496,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             crate::window::trigger_clear_taskbar_dividers(st.main_hwnd);
                         }
                     }
+                    SwAction::ToggleAnalog => { st.settings.analog_clock = !st.settings.analog_clock; changed = true; }
                     SwAction::ToggleDeskClock => { st.settings.desk_widget_clock = !st.settings.desk_widget_clock; changed = true; }
                     SwAction::ToggleDeskHw => { st.settings.desk_widget_hw = !st.settings.desk_widget_hw; changed = true; }
                     SwAction::ToggleDeskDrives => { st.settings.desk_widget_drives = !st.settings.desk_widget_drives; changed = true; }

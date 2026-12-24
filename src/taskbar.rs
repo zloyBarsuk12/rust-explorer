@@ -322,23 +322,7 @@ enum TaskAction {
 
 const WM_APP_WEATHER: u32 = WM_APP + 20;
 
-fn trigger_weather_fetch(tb_hwnd: HWND, city: &str) {
-    let raw = tb_hwnd.0 as isize;
-    let city_owned = city.to_string();
-    std::thread::spawn(move || {
-        if let Some(txt) = fetch_weather_short(&city_owned) {
-            let boxed = Box::into_raw(Box::new(txt));
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(raw as *mut c_void),
-                    WM_APP_WEATHER,
-                    WPARAM(0),
-                    LPARAM(boxed as isize),
-                );
-            }
-        }
-    });
-}
+mod forecast;
 
 pub fn set_weather_city_from_menu(tb_hwnd: HWND, city: String) {
     if tb_hwnd.0.is_null() {
@@ -351,9 +335,8 @@ pub fn set_weather_city_from_menu(tb_hwnd: HWND, city: String) {
         }
         let state = &mut *ptr;
         state.settings.weather_city = city.clone();
-        state.settings.save();
-        state.weather_str.clear();
-        trigger_weather_fetch(tb_hwnd, &city);
+        crate::window::save_weather_city(state.main_hwnd,&city);
+        state.weather.fetch(tb_hwnd,&city);
         let _ = InvalidateRect(tb_hwnd, None, false);
     }
 }
@@ -1181,7 +1164,7 @@ pub struct TaskbarState {
     viz_timer_active: bool,
     cpu_pct: u32,
     free_ram_gb: f64,
-    weather_str: String,
+    weather: forecast::Weather,
     lang_code: &'static str,
     width: u32,
     height: u32,
@@ -1770,7 +1753,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         viz_timer_active: false,
         cpu_pct: 0,
         free_ram_gb: get_free_ram_gb().0,
-        weather_str: String::new(),
+        weather: Default::default(),
         lang_code: "RU",
         width: w.max(1) as u32,
         height: h.max(1) as u32,
@@ -1822,7 +1805,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         let _ = SetTimer(hwnd, 1, 1200, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
         if settings.widget_weather {
-            trigger_weather_fetch(hwnd, &settings.weather_city);
+            (*state_ptr).weather.fetch(hwnd,&settings.weather_city);
         }
         if settings.taskbar_enabled {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1844,6 +1827,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
             return;
         }
         let state = &mut *ptr;
+        let weather_changed=state.settings.weather_city!=settings.weather_city||!state.settings.widget_weather||!state.settings.taskbar_enabled;
         state.settings = settings.clone();
         state.settings.normalize_taskbar_layout();
         sync_live_slots_from_settings(state);
@@ -1851,8 +1835,10 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         set_media_only_patefon(settings.media_only_patefon);
         crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         state.loaded_theme = None;
-        if settings.widget_weather && state.weather_str.is_empty() {
-            trigger_weather_fetch(hwnd, &settings.weather_city);
+        if !settings.widget_weather || !settings.taskbar_enabled {
+            state.weather.close(hwnd);
+        }else if weather_changed {
+            state.weather.fetch(hwnd,&settings.weather_city);
         }
 
         if !state.start_hwnd.0.is_null() {
@@ -4191,11 +4177,7 @@ impl TaskbarState {
                         if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
                     );
                 }
-                let wt_txt = if self.weather_str.is_empty() {
-                    "°C...".to_string()
-                } else {
-                    self.weather_str.clone()
-                };
+                let wt_txt = self.weather.label().to_owned();
                 self.draw_str(&target, &wt_txt, &small_fmt, wt_r, &b_text);
                 self.hits.push(TaskHit { left: wt_r.left, right: wt_r.right, action: TaskAction::RefreshWeather });
                 rx = wt_r.left - 6.0;
@@ -5212,6 +5194,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     let state = &mut *ptr;
     let scale = (state.dpi / 96.0).max(1.0);
 
+    if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_DESTROY|WM_DISPLAYCHANGE|WM_DPICHANGED)||msg==WM_SHOWWINDOW&&wparam.0==0{state.weather.close(hwnd);}
     if msg != 0 && msg == state.shellhook_msg {
         const HSHELL_FLASH_EVENT: u32 = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT
         const HSHELL_RUDEAPP_ACT: u32 = 0x8004; // HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT
@@ -5313,6 +5296,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         bars::OPTIONS=>{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));LRESULT(0)}
         WM_TIMER => {
+            if wparam.0==forecast::TIMER{forecast::tick(state);return LRESULT(0);}
             if wparam.0==bars::POLL{bars::tick(state);return LRESULT(0);}
             if wparam.0 == 6 {
                 if !state.hidden_for_fullscreen {
@@ -5337,7 +5321,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = KillTimer(hwnd, 3);
             } else if wparam.0 == 4 {
                 if state.settings.widget_weather && !crate::sys_controls::is_fullscreen_game_active() {
-                    trigger_weather_fetch(hwnd, &state.settings.weather_city);
+                    state.weather.fetch(hwnd,&state.settings.weather_city);
                 }
                 return LRESULT(0);
             }
@@ -5383,9 +5367,8 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_APP_WEATHER => {
-            if lparam.0 != 0 {
-                let txt = *Box::from_raw(lparam.0 as *mut String);
-                state.weather_str = txt;
+            {
+                state.weather.receive();
                 if !state.hidden_for_fullscreen {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -5456,6 +5439,8 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     break;
                 }
             }
+            let on_weather=h_idx.is_some_and(|i|matches!(state.hits[i].action,TaskAction::RefreshWeather));
+            state.weather.hover(hwnd,on_weather);
             if h_idx != state.hover_hit {
                 state.hover_hit = h_idx;
                 let _ = InvalidateRect(hwnd, None, false);
@@ -6175,8 +6160,8 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         );
                     }
                     TaskAction::RefreshWeather => {
-                        state.weather_str.clear();
-                        trigger_weather_fetch(hwnd, &state.settings.weather_city);
+                        state.weather.close(hwnd);
+                        state.weather.fetch(hwnd,&state.settings.weather_city);
                     }
                     TaskAction::RefreshPeriphBattery => {
                         trigger_periph_refresh();

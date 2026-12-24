@@ -3264,6 +3264,17 @@ pub fn apply_settings_from_window(main_hwnd: HWND, new_settings: AppSettings) {
     }
 }
 
+pub fn save_weather_city(main_hwnd:HWND,city:&str){
+    unsafe {
+        let ptr=GetWindowLongPtrW(main_hwnd,GWLP_USERDATA) as *mut AppState;
+        if let Some(st)=ptr.as_mut(){
+            st.settings.weather_city=city.to_owned();
+            st.settings.save();
+            sync_settings_window(st.settings_hwnd,&st.settings,&st.update_label,st.pending_release.is_some());
+        }
+    }
+}
+
 pub fn save_desktop_widget_pos(main_hwnd: HWND, kind: WidgetKind, x: i32, y: i32) {
     if main_hwnd.0.is_null() {
         return;

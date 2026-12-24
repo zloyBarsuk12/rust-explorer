@@ -32,8 +32,9 @@ pub enum WidgetKind {
 }
 
 impl WidgetKind {
-    fn logical_size(self) -> (i32, i32) {
+    fn logical_size(self, analog:bool) -> (i32, i32) {
         match self {
+            Self::Clock if analog => (136,136),
             Self::Clock => (232, 126),
             Self::Hardware => (264, 196),
             Self::Drives => (232, 154),
@@ -148,12 +149,22 @@ pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: 
                 continue;
             }
             let st = &mut *ptr;
+            let resize=kind==WidgetKind::Clock && st.settings.analog_clock!=settings.analog_clock;
             let prev_pos = kind.saved_pos(&st.settings);
             let next_pos = kind.saved_pos(settings);
             st.settings = settings.clone();
             st.loaded_theme = None;
             apply_widget_backdrop(hwnd, settings);
-            if next_pos != prev_pos && !st.dragging {
+            if resize {
+                let (w,h)=kind.logical_size(settings.analog_clock);
+                let scale=(st.dpi/96.).max(1.);
+                st.width=(w as f32*scale).round() as u32;
+                st.height=(h as f32*scale).round() as u32;
+                st.release_surface();
+                let _=SetWindowPos(hwnd,HWND_BOTTOM,0,0,st.width as i32,st.height as i32,SWP_NOMOVE|SWP_NOACTIVATE);
+                clock_region(hwnd,settings.analog_clock,st.width,st.height);
+            }
+            if (resize || next_pos != prev_pos) && !st.dragging {
                 let (vx, vy, vw, vh) = virtual_desktop_bounds();
                 let nx = next_pos.0.clamp(vx + 8, (vx + vw - st.width as i32 - 8).max(vx + 8));
                 let ny = next_pos.1.clamp(vy + 8, (vy + vh - st.height as i32 - 58).max(vy + 8));
@@ -262,7 +273,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         if d > 0 { d as f32 } else { 96.0 }
     };
     let scale = (init_dpi / 96.0).max(1.0);
-    let (lw, lh) = kind.logical_size();
+    let (lw, lh) = kind.logical_size(settings.analog_clock);
     let pw = ((lw as f32) * scale).round() as i32;
     let ph = ((lh as f32) * scale).round() as i32;
 
@@ -349,6 +360,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
     };
     apply_widget_backdrop(hwnd, settings);
     unsafe {
+        if kind==WidgetKind::Clock && settings.analog_clock{clock_region(hwnd,true,pw as u32,ph as u32);}
         let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
         if kind.is_enabled(settings) {
             if kind == WidgetKind::Drives {
@@ -359,6 +371,18 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         }
     }
     Ok(hwnd)
+}
+
+unsafe fn clock_region(hwnd: HWND, analog:bool, w:u32,h:u32){
+    use windows::Win32::Graphics::Gdi::*;
+    let region=if analog{CreateEllipticRgn(0,0,w as i32+1,h as i32+1)}else{HRGN::default()};
+    // A successful SetWindowRgn transfers ownership to Windows.
+    if SetWindowRgn(hwnd,region,false)==0 && !region.is_invalid(){let _=DeleteObject(region);}
+}
+
+fn dial_point(center:f32, turns:f32, length:f32)->D2D_POINT_2F{
+    let (sin,cos)=(std::f32::consts::TAU*turns).sin_cos();
+    D2D_POINT_2F{x:center+sin*length,y:center-cos*length}
 }
 
 fn apply_widget_backdrop(hwnd: HWND, settings: &AppSettings) {
@@ -533,6 +557,39 @@ impl WidgetState {
         }
 
         match self.kind {
+            WidgetKind::Clock if self.settings.analog_clock => {
+                let now=unsafe{GetLocalTime()};
+                self.last_clock_stamp=(now.wHour,now.wMinute);
+                let r=w.min(h)*0.5;
+                let circle=|p,radius| D2D1_ELLIPSE{point:p,radiusX:radius,radiusY:radius};
+                let center=D2D_POINT_2F{x:r,y:r};
+                unsafe{
+                    target.DrawEllipse(&circle(center,r-2.),&b_border,2.,None);
+                    for i in 0..60 {
+                        let hour=i%5==0;
+                        let a=i as f32/60.;
+                        target.DrawLine(dial_point(r,a,r-7.),dial_point(r,a,r-if hour{14.}else{10.}),
+                            if hour{&b_accent}else{&b_muted},if hour{2.3}else{0.9},None);
+                    }
+                }
+                for (i,label) in ["12","3","6","9"].iter().enumerate(){
+                    let p=dial_point(r,i as f32/4.,r-23.);
+                    self.draw_str(&target,label,&badge_fmt,D2D_RECT_F{left:p.x-12.,top:p.y-9.,right:p.x+12.,bottom:p.y+9.},&b_text);
+                }
+                let date=format!("{:02}.{:02}",now.wDay,now.wMonth);
+                self.draw_str(&target,&date,&badge_fmt,D2D_RECT_F{left:r-23.,top:r+15.,right:r+23.,bottom:r+31.},&b_muted);
+                let minute=now.wMinute as f32/60.;
+                let hour=((now.wHour%12) as f32+minute)/12.;
+                unsafe {
+                    for (turns,length,width,brush) in [(hour,r*0.46,4.4,&b_text),(minute,r*0.73,2.7,&b_accent)] {
+                        let end=dial_point(r,turns,length);
+                        target.DrawLine(dial_point(r,turns,-5.),end,brush,width,None);
+                        target.FillEllipse(&circle(end,width/2.),brush);
+                    }
+                    target.FillEllipse(&circle(center,4.2),&b_accent);
+                    target.FillEllipse(&circle(center,1.8),&b_text);
+                }
+            }
             WidgetKind::Clock => {
                 let st = unsafe { GetLocalTime() };
                 self.last_clock_stamp = (st.wHour, st.wMinute);
@@ -668,12 +725,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 st.dpi = new_dpi as f32;
             }
             let new_scale = (st.dpi / 96.0).max(1.0);
-            let (lw, lh) = st.kind.logical_size();
+            let (lw, lh) = st.kind.logical_size(st.settings.analog_clock);
             let pw = ((lw as f32) * new_scale).round().max(1.0) as i32;
             let ph = ((lh as f32) * new_scale).round().max(1.0) as i32;
             st.width = pw as u32;
             st.height = ph as u32;
             st.release_surface();
+            if st.kind==WidgetKind::Clock && st.settings.analog_clock{clock_region(hwnd,true,st.width,st.height);}
             if lparam.0 != 0 {
                 let rc = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -809,4 +867,41 @@ fn disabled_desktop_widgets_allocate_no_windows() {
     };
     let dw = create_desktop_widgets(HWND::default(), &settings);
     assert!(dw.clock.0.is_null() && dw.hw.0.is_null() && dw.drives.0.is_null());
+}
+
+#[test]
+fn clock_geometry(){
+ assert_eq!(WidgetKind::Clock.logical_size(true),(136,136));
+ assert_eq!(WidgetKind::Clock.logical_size(false),(232,126));
+ for (turn,x,y) in [(0.,68.,18.),(0.25,118.,68.),(0.5,68.,118.),(0.75,18.,68.)]{
+ let p=dial_point(68.,turn,50.);
+ assert!((p.x-x).abs()<0.001 && (p.y-y).abs()<0.001);
+ }
+}
+
+#[test]
+#[ignore="creates an isolated clock window and switches faces"]
+fn live_clock()->Result<()>{
+ use windows::Win32::Graphics::Gdi::*;
+ let _apt=crate::shot::ImagingApartment::enter();
+ let mut settings=AppSettings{desk_widget_clock:false,desk_widget_drives:false,desk_widget_hw:false,analog_clock:true,..Default::default()};
+ let h=create_one_widget(HWND::default(),WidgetKind::Clock,&settings)?;
+ unsafe{
+ let state=GetWindowLongPtrW(h,GWLP_USERDATA)as *mut WidgetState;
+ let r=CreateRectRgn(0,0,1,1);
+ assert!(GetWindowRgn(h,r).0>0);
+ assert!(!PtInRegion(r,0,0).as_bool());assert!(PtInRegion(r,68,68).as_bool());
+ (*state).render()?;
+ (*state).buffer.snapshot_clock()?;
+ let mut dw=DesktopWidgets{clock:h,..Default::default()};
+ settings.desk_widget_clock=true;
+ for analog in [false,true]{
+ settings.analog_clock=analog;
+ sync_desktop_widgets(HWND::default(),&mut dw,&settings);
+ assert_eq!(GetWindowRgn(h,r).0>0,analog);
+ (*state).render()?;
+ }
+ let _=DeleteObject(r);destroy_desktop_widgets(&dw);
+ }
+ Ok(())
 }

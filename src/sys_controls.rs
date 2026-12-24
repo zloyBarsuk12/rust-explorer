@@ -2025,12 +2025,13 @@ pub fn send_media_key(kind: u8) {
 
 /// Fetches current city temperature in Celsius (e.g. `-4°C` or `+12°C`) via lightweight WinHTTP
 /// request to `wttr.in`. Always passes `&m` (metric) so VPN/US exit IPs never return Fahrenheit.
-pub fn fetch_weather_short(city: &str) -> Option<String> {
+pub fn fetch_weather(city: &str, detail:bool) -> Option<String> {
+    let format=if detail{"j1"}else{"%t"};
     let trimmed = city.trim();
     let path_str = if trimmed.is_empty() {
-        "/?format=%t&m".to_string()
+        format!("/?format={format}&m")
     } else {
-        format!("/{}?format=%t&m", trimmed.replace(' ', "+"))
+        format!("/{}?format={format}&m", trimmed.replace(' ', "+"))
     };
     let path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -2068,13 +2069,13 @@ pub fn fetch_weather_short(city: &str) -> Option<String> {
         if WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_ok()
         {
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 4096];
             let mut read: u32 = 0;
             while WinHttpReadData(h_request, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read).is_ok()
                 && read > 0
             {
                 body.extend_from_slice(&buf[..read as usize]);
-                if body.len() > 64 {
+                if body.len() > 256*1024 {
                     break;
                 }
             }
@@ -2084,6 +2085,7 @@ pub fn fetch_weather_short(city: &str) -> Option<String> {
         let _ = WinHttpCloseHandle(h_session);
 
         let raw = String::from_utf8_lossy(&body).trim().to_string();
+        if detail {return (body.len()<=256*1024 && raw.starts_with('{')).then_some(raw);}
         if raw.is_empty() || raw.len() > 16 || raw.contains('<') || raw.contains("Unknown") {
             None
         } else {

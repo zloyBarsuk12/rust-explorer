@@ -176,3 +176,19 @@ fn shell_bitmap_releases_and_recreates_at_new_size() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+impl ShellBuffer {
+    pub(crate) fn snapshot_clock(&self) -> Result<()> {
+        let Some(dir) = std::env::var_os("RUST_WIDGET_PREVIEW") else { return Ok(()) };
+        let p = self.pixels.as_ref().unwrap();
+        let mut bytes = vec![0; (p.width * p.height * 4) as usize];
+        p.read_rows(&mut bytes)?;
+        let r = p.width as f32 * 0.5;
+        for (i,pixel) in bytes.chunks_exact_mut(4).enumerate() {
+            let x=(i as u32%p.width) as f32+0.5-r;
+            let y=(i as u32/p.width) as f32+0.5-r;
+            if x*x+y*y <= r*r { pixel[3]=255; } else { pixel.fill(0); }
+        }
+        crate::shot::capture::CapturedImage{width:p.width,height:p.height,bgra:bytes.into()}.save_png(&std::path::Path::new(&dir).join("clock.png"))
+    }
+}
