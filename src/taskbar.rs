@@ -5605,7 +5605,9 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                                 if short.is_empty() { crate::lang::t("Окно","Window") } else { &short }
                                             ),
                                             danger: false,
-                                            action: TmAction::Restore(*wh),
+                                            action: crate::task_menu::close::Target::capture(*wh, dpid)
+                                                .map(TmAction::WindowRow)
+                                                .unwrap_or(TmAction::Restore(*wh)),
                                         });
                                     }
                                     crate::task_menu::close::group(&mut items, &wins, dpid);

@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,6 +36,7 @@ use crate::window::{
 #[derive(Clone)]
 pub enum TmAction {
     Restore(HWND),
+    WindowRow(close::Target),
     Minimize(HWND),
     ToggleTopMost(HWND),
     TogglePin(String),
@@ -85,7 +87,7 @@ struct TaskMenuState {
     b_danger: Option<ID2D1SolidColorBrush>,
     settings: AppSettings,
     items: Vec<TmItem>,
-    hover_idx: Option<usize>,
+    hover: Option<(usize, bool)>,
     width: u32,
     height: u32,
     utf16_buf: Vec<u16>,
@@ -93,6 +95,24 @@ struct TaskMenuState {
 
 const TM_W: i32 = 272;
 const TM_ROW_H: i32 = 30;
+const CLOSE_RIGHT: f32 = 6.0;
+const CLOSE_WIDTH: f32 = 30.0;
+
+impl TaskMenuState {
+    fn hit(&self, pos: LPARAM) -> Option<(usize, bool)> {
+        let scale = (self.dpi / 96.0).max(1.0);
+        let x = pos.0 as i16 as f32 / scale;
+        let y = (pos.0 >> 16) as i16 as f32 / scale;
+        let w = self.width as f32 / scale;
+        if x < 0.0 || x >= w || y < 7.0 { return None; }
+        let i = ((y - 7.0) / TM_ROW_H as f32) as usize;
+        let row = self.items.get(i)?;
+        let right = w - CLOSE_RIGHT;
+        let close = matches!(row.action, TmAction::WindowRow(_))
+            && (right - CLOSE_WIDTH..right).contains(&x);
+        Some((i, close))
+    }
+}
 
 pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     let instance = unsafe { GetModuleHandleW(None)? };
@@ -151,7 +171,7 @@ pub fn create_task_menu(main_hwnd: HWND, tb_hwnd: HWND, settings: &AppSettings) 
         b_danger: None,
         settings: settings.clone(),
         items: Vec::new(),
-        hover_idx: None,
+        hover: None,
         width: init_w as u32,
         height: init_h as u32,
         utf16_buf: Vec::with_capacity(128),
@@ -225,7 +245,7 @@ pub fn show_task_menu(tm_hwnd: HWND, screen_x: i32, tb_top: i32, items: Vec<TmIt
         let phys_w = ((TM_W as f32) * scale).round() as i32;
         let phys_h = ((log_h as f32) * scale).round() as i32;
         st.items = items;
-        st.hover_idx = None;
+        st.hover = None;
         st.width = phys_w.max(1) as u32;
         st.height = phys_h.max(1) as u32;
         if let Some(ref target) = st.target {
@@ -334,13 +354,30 @@ impl TaskMenuState {
             target.DrawRectangle(&D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 }, &b_border, 1.0, None);
         }
 
-        let items = self.items.clone();
-        for (i, it) in items.iter().enumerate() {
+        for (i, it) in self.items.iter().enumerate() {
             let y = 7.0 + (i as f32) * (TM_ROW_H as f32);
             let r = D2D_RECT_F { left: 6.0, top: y, right: w - 6.0, bottom: y + TM_ROW_H as f32 };
-            if self.hover_idx == Some(i) {
+            let window = matches!(it.action, TmAction::WindowRow(_));
+            let text_right = w - 12.0 - if window { CLOSE_WIDTH } else { 0.0 };
+            if self.hover.map(|h| h.0) == Some(i) {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 }, &b_soft);
+                    if window {
+                        let cx = w - CLOSE_RIGHT - CLOSE_WIDTH / 2.0;
+                        let cy = y + TM_ROW_H as f32 / 2.0;
+                        let hot = self.hover == Some((i, true));
+                        if hot {
+                            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: cx - 12.0, top: cy - 12.0, right: cx + 12.0, bottom: cy + 12.0 },
+                                radiusX: 6.0, radiusY: 6.0,
+                            }, &b_danger);
+                        }
+                        let ink = if hot { &b_card } else { &b_text };
+                        for dy in [-4.0, 4.0] {
+                            target.DrawLine(D2D_POINT_2F { x: cx - 4.0, y: cy - dy },
+                                D2D_POINT_2F { x: cx + 4.0, y: cy + dy }, ink, 1.6, None);
+                        }
+                    }
                 }
             }
             self.utf16_buf.clear();
@@ -349,7 +386,7 @@ impl TaskMenuState {
                 target.DrawText(
                     &self.utf16_buf,
                     &fmt,
-                    &D2D_RECT_F { left: 14.0, top: y, right: w - 12.0, bottom: y + TM_ROW_H as f32 },
+                    &D2D_RECT_F { left: 14.0, top: y, right: text_right, bottom: y + TM_ROW_H as f32 },
                     if it.danger { &b_danger } else { &b_text },
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
@@ -371,8 +408,6 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let st = &mut *ptr;
-    let scale = (st.dpi / 96.0).max(1.0);
-
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
@@ -382,33 +417,40 @@ unsafe extern "system" fn tm_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let w = st.width as f32 / scale;
-            let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
-            let h = if x >= 0.0 && x <= w && idx >= 0 && (idx as usize) < st.items.len() {
-                Some(idx as usize)
-            } else {
-                None
-            };
-            if h != st.hover_idx {
-                st.hover_idx = h;
+            let hit = st.hit(lparam);
+            if hit != st.hover {
+                if st.hover.is_none() {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default()
+                    });
+                }
+                st.hover = hit;
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
+        WM_MOUSELEAVE => {
+            st.hover = None;
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-            let w = st.width as f32 / scale;
-            let idx = ((y - 7.0) / TM_ROW_H as f32).floor() as isize;
-            if x >= 0.0 && x <= w && idx >= 0 && (idx as usize) < st.items.len() {
-                let act = st.items[idx as usize].action.clone();
+            if let Some((idx, close)) = st.hit(lparam) {
+                let act = st.items[idx].action.clone();
+                if let TmAction::WindowRow(ref t) = act {
+                    if close && msg == WM_LBUTTONDOWN {
+                        let tb = st.tb_hwnd;
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        close::request(tb, std::slice::from_ref(t));
+                        return LRESULT(0);
+                    }
+                }
                 if msg == WM_RBUTTONDOWN && !matches!(act, TmAction::Close(_)) {
                     return LRESULT(0);
                 }
                 match act {
-                    TmAction::Restore(t) => {
+                    TmAction::Restore(t) | TmAction::WindowRow(close::Target { hwnd: t, .. }) => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         let _ = AllowSetForegroundWindow(ASFW_ANY);
                         if !IsWindowVisible(t).as_bool() {

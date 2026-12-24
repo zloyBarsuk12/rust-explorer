@@ -5,7 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, PartialEq)]
 pub struct Target {
-    hwnd: HWND,
+    pub(super) hwnd: HWND,
     pid: u32,
     thread: u32,
     class: String,
@@ -151,7 +151,7 @@ mod tests {
                 .unwrap();
             let ptr = GetWindowLongPtrW(menu, GWLP_USERDATA) as *mut TaskMenuState;
             (*ptr).dpi = 96.;
-            let click = |items: Vec<TmItem>, msg| {
+            let click = move |items: Vec<TmItem>, msg| {
                 let y = 7 + TM_ROW_H * (items.len() as i32 - 1) + 15;
                 (*ptr).items = items;
                 SendMessageW(menu, msg, WPARAM(0), LPARAM(((y << 16) | 20) as isize));
@@ -167,6 +167,51 @@ mod tests {
             group(&mut items, &wins, pid);
             assert_eq!(items.len(), 8);
             assert!(items[7].label.ends_with("(7)"));
+            (*ptr).items = items.clone();
+            for dpi in [96., 120., 144., 192.] {
+                (*ptr).dpi = dpi;
+                (*ptr).width = (272. * dpi / 96.) as u32;
+                let pos = |x: i32, y: i32| {
+                    LPARAM((((y * dpi as i32 / 96) << 16) | (x * dpi as i32 / 96)) as isize)
+                };
+                assert_eq!((*ptr).hit(pos(251, 22)), Some((0, false)));
+                assert_eq!((*ptr).hit(pos(251, 232)), Some((7, false)));
+                let selected = make(cls);
+                (&mut (*ptr).items)[3].action =
+                    TmAction::WindowRow(Target::capture(selected, pid).unwrap());
+                for (x, hot) in [
+                    (20, false),
+                    (235, false),
+                    (251, true),
+                    (269, false),
+                    (251, true),
+                ] {
+                    SendMessageW(menu, WM_MOUSEMOVE, WPARAM(0), pos(x, 112));
+                    assert_eq!((*ptr).hover, Some((3, hot)));
+                }
+                SendMessageW(menu, super::super::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+                assert_eq!((*ptr).hover, None);
+                SendMessageW(menu, WM_MOUSEMOVE, WPARAM(0), pos(251, 112));
+                SendMessageW(menu, WM_LBUTTONDOWN, WPARAM(0), pos(251, 112));
+                let mut m = MSG::default();
+                assert!(!IsWindowVisible(selected).as_bool());
+                assert!(
+                    PeekMessageW(&mut m, selected, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE)
+                        .as_bool()
+                );
+                assert_eq!(m.wParam.0, SC_CLOSE as usize);
+                DispatchMessageW(&m);
+                assert!(!IsWindow(selected).as_bool());
+                for &(h, _) in &wins {
+                    assert!(IsWindow(h).as_bool());
+                    assert!(
+                        !PeekMessageW(&mut m, h, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE).as_bool()
+                    );
+                    assert!(!PeekMessageW(&mut m, h, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+                }
+            }
+            (*ptr).dpi = 96.;
+            (*ptr).width = 272;
             click(items, WM_LBUTTONDOWN);
             let mut m = MSG::default();
             for &(h, _) in &wins[..7] {
