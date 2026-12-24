@@ -22,6 +22,7 @@ use crate::listing::{scan_drives, scan_drives_fast, DriveInfo};
 use crate::settings::{AppSettings, ThemeId};
 use crate::sys_controls::get_uptime_string;
 
+mod network;
 const WM_APP_WIDGET_DRIVES: u32 = WM_APP + 41;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub enum WidgetKind {
     Clock,
     Hardware,
     Drives,
+    Network,
 }
 
 impl WidgetKind {
@@ -38,6 +40,7 @@ impl WidgetKind {
             Self::Clock => (232, 126),
             Self::Hardware => (264, 196),
             Self::Drives => (232, 154),
+            Self::Network => (256,132),
         }
     }
 
@@ -46,6 +49,7 @@ impl WidgetKind {
             Self::Clock => 5000,
             Self::Hardware => 3000,
             Self::Drives => 20000,
+            Self::Network => 1000,
         }
     }
 
@@ -54,6 +58,7 @@ impl WidgetKind {
             Self::Clock => s.desk_widget_clock,
             Self::Hardware => s.desk_widget_hw,
             Self::Drives => s.desk_widget_drives,
+            Self::Network => s.desk_network,
         }
     }
 
@@ -62,6 +67,7 @@ impl WidgetKind {
             Self::Clock => s.desk_clock_pos,
             Self::Hardware => s.desk_hw_pos,
             Self::Drives => s.desk_drives_pos,
+            Self::Network => s.desk_network_pos,
         }
     }
 }
@@ -71,6 +77,7 @@ pub struct DesktopWidgets {
     pub clock: HWND,
     pub hw: HWND,
     pub drives: HWND,
+    pub network: HWND,
 }
 
 struct DriveHit {
@@ -107,6 +114,7 @@ struct WidgetState {
     drives: Vec<DriveInfo>,
     drives_refresh_in_flight: Arc<AtomicBool>,
     drive_hits: Vec<DriveHit>,
+    meter:network::Meter,
     dragging: bool,
     moved: bool,
     drag_start_cursor: POINT,
@@ -128,6 +136,7 @@ pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: 
         (&mut dw.clock, WidgetKind::Clock),
         (&mut dw.hw, WidgetKind::Hardware),
         (&mut dw.drives, WidgetKind::Drives),
+        (&mut dw.network,WidgetKind::Network),
     ] {
         if !kind.is_enabled(settings) {
             if !slot.0.is_null() {
@@ -154,7 +163,7 @@ pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: 
             let next_pos = kind.saved_pos(settings);
             st.settings = settings.clone();
             st.loaded_theme = None;
-            apply_widget_backdrop(hwnd, settings);
+            apply_widget_backdrop(hwnd, kind, settings);
             if resize {
                 let (w,h)=kind.logical_size(settings.analog_clock);
                 let scale=(st.dpi/96.).max(1.);
@@ -172,6 +181,7 @@ pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: 
             }
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
+                if kind==WidgetKind::Network{st.meter.tick();}
                 if kind == WidgetKind::Drives {
                     spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
                 }
@@ -184,7 +194,7 @@ pub fn sync_desktop_widgets(main_hwnd: HWND, dw: &mut DesktopWidgets, settings: 
 }
 
 pub fn destroy_desktop_widgets(dw: &DesktopWidgets) {
-    for h in [dw.clock, dw.hw, dw.drives] {
+    for h in [dw.clock, dw.hw, dw.drives,dw.network] {
         if !h.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(h);
@@ -317,6 +327,7 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
         drives,
         drives_refresh_in_flight: Arc::clone(&drives_refresh_in_flight),
         drive_hits: Vec::new(),
+        meter:Default::default(),
         dragging: false,
         moved: false,
         drag_start_cursor: POINT::default(),
@@ -358,11 +369,12 @@ fn create_one_widget(main_hwnd: HWND, kind: WidgetKind, settings: &AppSettings) 
             return Err(e);
         }
     };
-    apply_widget_backdrop(hwnd, settings);
+    apply_widget_backdrop(hwnd, kind, settings);
     unsafe {
         if kind==WidgetKind::Clock && settings.analog_clock{clock_region(hwnd,true,pw as u32,ph as u32);}
         let _ = SetTimer(hwnd, 1, kind.timer_ms(), None);
         if kind.is_enabled(settings) {
+            if kind==WidgetKind::Network{(*ptr).meter.tick();}
             if kind == WidgetKind::Drives {
                 spawn_widget_drives_refresh(hwnd, &drives_refresh_in_flight);
             }
@@ -385,8 +397,17 @@ fn dial_point(center:f32, turns:f32, length:f32)->D2D_POINT_2F{
     D2D_POINT_2F{x:center+sin*length,y:center-cos*length}
 }
 
-fn apply_widget_backdrop(hwnd: HWND, settings: &AppSettings) {
+fn apply_widget_backdrop(hwnd: HWND, kind: WidgetKind, settings: &AppSettings) {
     unsafe {
+        // The DWM material extends beyond a custom elliptic window region.
+        if kind == WidgetKind::Clock && settings.analog_clock {
+            let value = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &value as *const _ as _, 4);
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+            return;
+        }
         let dark: BOOL = if settings.theme.is_light() { FALSE } else { TRUE };
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let corner: u32 = 2; // DWMWCP_ROUND
@@ -557,6 +578,7 @@ impl WidgetState {
         }
 
         match self.kind {
+            WidgetKind::Network => self.draw_network(&target,w),
             WidgetKind::Clock if self.settings.analog_clock => {
                 let now=unsafe{GetLocalTime()};
                 self.last_clock_stamp=(now.wHour,now.wMinute);
@@ -715,6 +737,8 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
                 let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                #[cfg(test)]
+                if wp.hwndInsertAfter==HWND_TOPMOST{return LRESULT(0);}
                 wp.hwndInsertAfter = HWND_BOTTOM;
             }
             LRESULT(0)
@@ -771,11 +795,15 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     WidgetKind::Drives => {
                         spawn_widget_drives_refresh(hwnd, &st.drives_refresh_in_flight);
                     }
+                    WidgetKind::Network => {
+                        st.meter.tick();
+                        let _ = InvalidateRect(hwnd,None,false);
+                    }
                     WidgetKind::Hardware => {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
-            }
+            }else if st.kind==WidgetKind::Network{st.meter=Default::default();}
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -837,6 +865,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_SHOWWINDOW if wparam.0 == 0 => {
+            st.meter=Default::default();
             st.release_surface();
             LRESULT(0)
         }
@@ -866,7 +895,7 @@ fn disabled_desktop_widgets_allocate_no_windows() {
         ..AppSettings::default()
     };
     let dw = create_desktop_widgets(HWND::default(), &settings);
-    assert!(dw.clock.0.is_null() && dw.hw.0.is_null() && dw.drives.0.is_null());
+    assert!(dw.clock.0.is_null() && dw.hw.0.is_null() && dw.drives.0.is_null() && dw.network.0.is_null());
 }
 
 #[test]
@@ -892,7 +921,7 @@ fn live_clock()->Result<()>{
  assert!(GetWindowRgn(h,r).0>0);
  assert!(!PtInRegion(r,0,0).as_bool());assert!(PtInRegion(r,68,68).as_bool());
  (*state).render()?;
- (*state).buffer.snapshot_clock()?;
+
  let mut dw=DesktopWidgets{clock:h,..Default::default()};
  settings.desk_widget_clock=true;
  for analog in [false,true]{
@@ -904,4 +933,127 @@ fn live_clock()->Result<()>{
  let _=DeleteObject(r);destroy_desktop_widgets(&dw);
  }
  Ok(())
+}
+#[test]
+#[ignore = "checks desktop composition on a test background"]
+fn composed_clock() -> Result<()> {
+    use windows::Win32::Graphics::Gdi::*;
+    let _apt = crate::shot::ImagingApartment::enter();
+    let settings = AppSettings {
+        desk_widget_clock: false,
+        analog_clock: true,
+        backdrop: crate::settings::BackdropMode::Acrylic,
+        ..Default::default()
+    };
+    let h = create_one_widget(HWND::default(), WidgetKind::Clock, &settings)?;
+    unsafe {
+        let st = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut WidgetState;
+        let w = (*st).width as i32;
+        let x = 100;
+        let y = 100;
+        let bg = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("RustShellDesktopWidgetClass"),
+            None,
+            WS_POPUP,
+            x - 10,
+            y - 10,
+            w + 20,
+            w + 20,
+            None,
+            None,
+            GetModuleHandleW(None)?,
+            None,
+        )?;
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        SetWindowPos(bg, HWND_TOPMOST, x - 10, y - 10, w + 20, w + 20, flags)?;
+        let _ = UpdateWindow(bg);
+        let dc = GetDC(bg);
+        let brush = CreateSolidBrush(COLORREF(0x71412d));
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: w + 20,
+                bottom: w + 20,
+            },
+            brush,
+        );
+        let _ = DeleteObject(brush);
+        ReleaseDC(bg, dc);
+
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, w, flags)?;
+        SetWindowPos(bg, h, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+        let _ = UpdateWindow(h);
+        (*st).render()?;
+        let _ = DwmFlush();
+        std::thread::sleep(std::time::Duration::from_millis(330));
+
+        let middle = WindowFromPoint(POINT {
+            x: x + w / 2,
+            y: y + w / 2,
+        });
+        let corner = WindowFromPoint(POINT {
+            x: x + 10,
+            y: y + 10,
+        });
+
+        let visible = middle == h && corner == bg;
+        let img = if visible {
+            crate::shot::capture::capture_rect(x - 5, y - 5, w + 10, w + 10)
+        } else {
+            None
+        };
+        let _ = DestroyWindow(h);
+        let _ = DestroyWindow(bg);
+        let img = img.expect("test surface obscured");
+        if let Some(dir) = std::env::var_os("RUST_WIDGET_PREVIEW") {
+            img.save_png(&std::path::Path::new(&dir).join("composed.png"))?;
+        }
+        let rgb = |x: i32, y: i32| {
+            let i = ((y * (w + 10) + x) * 4) as usize;
+            &img.bgra[i..i + 3]
+        };
+        for x in [15, w - 5] {
+            for y in [15, w - 5] {
+                assert_eq!(rgb(x, y), rgb(1, 1), "outside dial");
+            }
+        }
+        assert_ne!(rgb(5 + w / 2, 5 + w / 2), rgb(1, 1));
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "renders a demo network widget"]
+fn live_network() -> Result<()> {
+    let _apt = crate::shot::ImagingApartment::enter();
+    let settings = AppSettings {
+        desk_network: false,
+        ..Default::default()
+    };
+    let h = create_one_widget(HWND::default(), WidgetKind::Network, &settings)?;
+    unsafe {
+        let st = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut WidgetState;
+        (*st).meter.demo();
+        (*st).render()?;
+        (*st).buffer.snapshot_network()?;
+        let _ = DestroyWindow(h);
+    }
+    Ok(())
+}
+
+#[test]
+fn widget_preferences_roundtrip() {
+    let old = AppSettings::parse_ini("desk_widget_clock=true\n");
+    assert!(!old.desk_network);
+    let settings = AppSettings {
+        desk_network: true,
+        desk_network_pos: (-500, 138),
+        ..old
+    };
+    let new = AppSettings::parse_ini(&settings.to_ini_string());
+    assert!(new.desk_network);
+    assert_eq!(new.desk_network_pos, (-500, 138));
 }

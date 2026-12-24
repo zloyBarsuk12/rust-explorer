@@ -3287,6 +3287,7 @@ pub fn save_desktop_widget_pos(main_hwnd: HWND, kind: WidgetKind, x: i32, y: i32
                 WidgetKind::Clock => st.settings.desk_clock_pos = (x, y),
                 WidgetKind::Hardware => st.settings.desk_hw_pos = (x, y),
                 WidgetKind::Drives => st.settings.desk_drives_pos = (x, y),
+                WidgetKind::Network => st.settings.desk_network_pos = (x,y),
             }
             st.settings.save();
         }

@@ -331,6 +331,8 @@ pub struct AppSettings {
     pub analog_clock: bool,
     pub desk_widget_hw: bool,
     pub desk_widget_drives: bool,
+    pub desk_network: bool,
+    pub desk_network_pos: (i32,i32),
     pub desk_widgets_locked: bool,
     pub desk_clock_pos: (i32, i32),
     pub desk_hw_pos: (i32, i32),
@@ -425,6 +427,8 @@ impl Default for AppSettings {
             analog_clock: true,
             desk_widget_hw: true,
             desk_widget_drives: true,
+            desk_network: false,
+            desk_network_pos: (24,544),
             desk_widgets_locked: false,
             desk_clock_pos: (24, 24),
             desk_hw_pos: (24, 168),
@@ -673,6 +677,8 @@ impl AppSettings {
                             s.desk_hw_pos = pos;
                         }
                     }
+                    "desk_network" => s.desk_network = v=="true",
+                    "desk_network_pos" => if let Some(pos)=parse_xy(v){s.desk_network_pos=pos;},
                     "desk_drives_pos" => {
                         if let Some(pos) = parse_xy(v) {
                             s.desk_drives_pos = pos;
@@ -744,7 +750,7 @@ impl AppSettings {
             TaskbarStyle::FloatingDock => "dock",
         };
         let mut data = format!(
-            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\nhide_delay={}\nhide_except={}\nquiet={}\nextra_panels={}\nlauncher_key={}\nshortcuts={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\nanalog_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
+            "theme={}\nbackdrop={}\nview_mode={}\nshow_inspector={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_enabled={}\nhide_native_taskbar={}\nauto_check_updates={}\nfont_scale={:.2}\nicon_scale={:.2}\nshow_hidden={}\nhide_known_extensions={}\nmark_recent={}\ndisable_visits={}\nrestore_workspace={}\nhide_delay={}\nhide_except={}\nquiet={}\nextra_panels={}\nlauncher_key={}\nshortcuts={}\npunto_auto={}\ntaskbar_opacity={:.2}\nwidget_cpu_ram={}\nwidget_media={}\nwidget_weather={}\nweather_city={}\nmedia_only_patefon={}\nwidget_thermal={}\nwidget_periph_battery={}\nsilent_shell_start={}\nexplorer_watchdog={}\nauto_restore_desktop_icons={}\ndesk_widget_clock={}\nanalog_clock={}\ndesk_widget_hw={}\ndesk_widget_drives={}\ndesk_network={}\ndesk_network_pos={},{}\ndesk_widgets_locked={}\ndesk_clock_pos={},{}\ndesk_hw_pos={},{}\ndesk_drives_pos={},{}\nfan_control_path={}\nfan_active_profile={}\nfan_dataserver_port={}\nlayout_hotkey_mods={}\nlayout_hotkey_vk={}\npunto_hotkey_mods={}\npunto_hotkey_vk={}\nshot_hotkey_mods={}\nshot_hotkey_vk={}\n",
             self.theme.as_str(),
             self.backdrop.as_str(),
             self.view_mode.as_str(),
@@ -780,6 +786,9 @@ impl AppSettings {
             self.analog_clock,
             self.desk_widget_hw,
             self.desk_widget_drives,
+            self.desk_network,
+            self.desk_network_pos.0,
+            self.desk_network_pos.1,
             self.desk_widgets_locked,
             self.desk_clock_pos.0,
             self.desk_clock_pos.1,

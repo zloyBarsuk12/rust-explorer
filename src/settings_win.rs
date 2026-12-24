@@ -61,6 +61,7 @@ enum SwAction {
     ToggleAnalog,
     ToggleDeskHw,
     ToggleDeskDrives,
+    ToggleDeskNetwork,
     ToggleDeskLocked,
     ResetDeskPositions,
     SaveDesktopIcons,
@@ -995,6 +996,8 @@ impl SettingsWinState {
                 cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Виджет «Диски» (C:, D:…)","Drives (C:, D:…)"), crate::lang::t("Свободное место на накопителях — клик открывает диск в Explorer","Show free space and click to open a drive"), self.settings.desk_widget_drives, SwAction::ToggleDeskDrives);
                 cy += 56.0;
+                self.draw_toggle_row(&target,cx,cy,cw,crate::lang::t("Виджет «Скорость сети»","Network speed widget"),crate::lang::t("Загрузка и отдача за минуту, включая локальную сеть","Download and upload over the last minute, including LAN"),self.settings.desk_network,SwAction::ToggleDeskNetwork);
+                cy += 56.0;
                 self.draw_toggle_row(&target, cx, cy, cw, crate::lang::t("Закрепить позиции виджетов","Lock widgets"), crate::lang::t("Блокирует перетаскивание, чтобы случайно не сдвинуть карточки","Prevent dragging widgets by accident"), self.settings.desk_widgets_locked, SwAction::ToggleDeskLocked);
                 cy += 60.0;
 
@@ -1499,12 +1502,14 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SwAction::ToggleAnalog => { st.settings.analog_clock = !st.settings.analog_clock; changed = true; }
                     SwAction::ToggleDeskClock => { st.settings.desk_widget_clock = !st.settings.desk_widget_clock; changed = true; }
                     SwAction::ToggleDeskHw => { st.settings.desk_widget_hw = !st.settings.desk_widget_hw; changed = true; }
+                    SwAction::ToggleDeskNetwork => { st.settings.desk_network = !st.settings.desk_network; changed = true; }
                     SwAction::ToggleDeskDrives => { st.settings.desk_widget_drives = !st.settings.desk_widget_drives; changed = true; }
                     SwAction::ToggleDeskLocked => { st.settings.desk_widgets_locked = !st.settings.desk_widgets_locked; changed = true; }
                     SwAction::ResetDeskPositions => {
                         st.settings.desk_clock_pos = (24, 24);
                         st.settings.desk_hw_pos = (24, 168);
                         st.settings.desk_drives_pos = (24, 376);
+                        st.settings.desk_network_pos = (24, 544);
                         changed = true;
                     }
                     SwAction::SaveDesktopIcons => {
