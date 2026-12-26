@@ -1147,11 +1147,32 @@ pub(crate) fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPrem
     if meta.len() == 0 || meta.len() > 45 * 1024 * 1024 {
         return None;
     }
-    let wide: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    decode_picture(path,max_side,false).map(|p|p.0)
+}
+
+// Preserve the cheap thumbnail policy above. An explicit open also works on UNC paths.
+fn picture_limit(w: u32, h: u32, requested: u32) -> u32 {
+    let edge = (3_000_000.0 * w.max(h) as f64 / w.min(h) as f64).sqrt() as u32;
+    requested.min(edge.max(1)).min(4096)
+}
+
+#[test]
+fn picture_memory_budget() {
+    for (w, h) in [(4000, 3000), (5000, 8000), (40000, 100), (8000, 8000)] {
+        let side = picture_limit(w, h, 4096);
+        let short = (u64::from(side) * u64::from(w.min(h)) / u64::from(w.max(h))).max(1);
+        assert!(side <= 4096 && u64::from(side) * short <= 3_000_000);
+    }
+}
+
+pub(crate) fn decode_picture(
+    path: &Path,
+    max_side: u32,
+    viewer: bool,
+) -> Option<(RawPremulBitmap, u32, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Graphics::Imaging::{IWICBitmapSource, WICBitmapTransformOptions};
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1170,6 +1191,36 @@ pub(crate) fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPrem
         if w == 0 || h == 0 {
             return None;
         }
+        let max_side = max_side.clamp(1, 4096);
+        if u64::from(w) * u64::from(h) > 200_000_000 {
+            return None;
+        }
+        let orientation = if viewer {
+            frame
+                .GetMetadataQueryReader()
+                .ok()
+                .and_then(|reader| {
+                    for tag in [
+                        windows::core::w!("/app1/ifd/{ushort=274}"),
+                        windows::core::w!("/ifd/{ushort=274}"),
+                    ] {
+                        let mut v = windows::core::PROPVARIANT::default();
+                        if reader.GetMetadataByName(tag, &mut v).is_ok() {
+                            return u16::try_from(&v).ok();
+                        }
+                    }
+                    None
+                })
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        // At most three megapixels of BGRA stay resident in the viewer.
+        let max_side = if viewer {
+            picture_limit(w, h, max_side)
+        } else {
+            max_side
+        };
         let (tw, th) = if w <= max_side && h <= max_side {
             (w, h)
         } else if w >= h {
@@ -1185,10 +1236,34 @@ pub(crate) fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPrem
             .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
             .ok()?;
 
+        let flags = match orientation {
+            2 => 8,
+            3 => 2,
+            4 => 16,
+            5 => 1 | 8,
+            6 => 1,
+            7 => 3 | 8,
+            8 => 3,
+            _ => 0,
+        };
+        let source: IWICBitmapSource = if flags != 0 {
+            let rotate = factory.CreateBitmapFlipRotator().ok()?;
+            rotate
+                .Initialize(&scaler, WICBitmapTransformOptions(flags))
+                .ok()?;
+            rotate.cast().ok()?
+        } else {
+            scaler.cast().ok()?
+        };
+        let (tw, th, w, h) = if (5..=8).contains(&orientation) {
+            (th, tw, h, w)
+        } else {
+            (tw, th, w, h)
+        };
         let converter = factory.CreateFormatConverter().ok()?;
         converter
             .Initialize(
-                &scaler,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -1199,13 +1274,19 @@ pub(crate) fn decode_wic_thumbnail(path: &Path, max_side: u32) -> Option<RawPrem
 
         let stride = tw * 4;
         let mut pbgra = vec![0u8; (stride * th) as usize];
-        converter.CopyPixels(std::ptr::null(), stride, &mut pbgra).ok()?;
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut pbgra)
+            .ok()?;
 
-        Some(RawPremulBitmap {
-            width: tw,
-            height: th,
-            pbgra,
-        })
+        Some((
+            RawPremulBitmap {
+                width: tw,
+                height: th,
+                pbgra,
+            },
+            w,
+            h,
+        ))
     }
 }
 

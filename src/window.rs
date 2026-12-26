@@ -387,6 +387,7 @@ struct HotkeyRegState {
 
 struct AppState {
     renderer: Option<Renderer>,
+    viewer: Option<Box<viewer::View>>,
     last_paint: Option<std::time::Instant>,
     settings: AppSettings,
     hotkeys: HotkeyRegState,
@@ -447,6 +448,7 @@ pub(crate) mod integrations;
 mod disks;
 mod main_menu;
 mod network;
+pub(crate) mod viewer;
 pub(crate) mod controls;
 mod batch;
 mod actions;
@@ -1717,6 +1719,7 @@ impl AppState {
     }
 
     fn navigate_pane(&mut self, pane_idx: usize, path: PathBuf, push_history: bool) {
+        viewer::close(self);
         let p_idx = if self.settings.dual_pane {
             pane_idx.min(1)
         } else {
@@ -1745,6 +1748,15 @@ impl AppState {
             self.navigate_active(target, true);
         } else {
             if !self.settings.disable_visits { self.visits.record(&target,false); }
+            if viewer::supported(&target){
+                viewer::open(self,hwnd,target);
+            }else{
+                Self::open_external(hwnd,target);
+            }
+        }
+    }
+
+    fn open_external(hwnd:HWND,target:PathBuf){
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || {
                 let wide: Vec<u16> = target
@@ -1767,7 +1779,6 @@ impl AppState {
                     );
                 }
             });
-        }
     }
 
     fn go_back(&mut self) {
@@ -2732,6 +2743,7 @@ pub fn run(
 
     let mut state = Box::new(AppState {
         renderer: None,
+        viewer: None,
         last_paint: None,
         settings: settings.clone(),
         hotkeys: HotkeyRegState::default(),
@@ -3508,6 +3520,9 @@ unsafe fn wnd_proc_inner(
     }
     let state = &mut *ptr;
 
+    if state.viewer.is_some(){
+        if let Some(result)=viewer::handle(state,hwnd,msg,wparam,lparam){return result;}
+    }
     if let Some(drag) = state.marquee.as_ref() {
         let invalid = drag.tab != state.tab().id
             || drag.pane != state.active_pane_idx()
@@ -4246,6 +4261,7 @@ unsafe fn wnd_proc_inner(
 
             let cur_pane = &active_tab.panes[if dual { active_tab.active_pane } else { 0 }];
             let frame = RenderFrame {
+                viewer:state.viewer.as_deref(),
                 marquee: state.marquee.as_ref().and_then(|d|d.overlay(state.pane().scroll_y)),
                 settings: &state.settings,
                 tabs: &tab_views,

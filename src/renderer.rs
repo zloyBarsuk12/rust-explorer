@@ -318,7 +318,11 @@ pub struct InspectorData<'a> {
     pub preview_text: &'a str,
 }
 
+#[path = "viewer_paint.rs"]
+mod viewer_paint;
+
 pub struct RenderFrame<'a> {
+    pub viewer:Option<&'a crate::window::viewer::View>,
     pub marquee: Option<D2D_RECT_F>,
     pub settings: &'a AppSettings,
     pub tabs: &'a [TabViewInfo],
@@ -351,6 +355,7 @@ pub struct RenderFrame<'a> {
 }
 
 pub struct Renderer {
+    picture: Option<ID2D1Bitmap>,
     // The target owns its factory. Keep only DPI-independent source pixels
     // and text formats for the first paint after idle.
     stock: [Option<RawPremulBitmap>; 4],
@@ -402,6 +407,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn release_surface(&mut self) {
+        self.drop_picture();
         self.target = None;
         self.band_width = 0;
         self.strip = None;
@@ -485,6 +491,7 @@ impl Renderer {
             preview_format: mk_fmt(11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP)?,
             section_format: mk_fmt(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             dwrite,
+            picture: None,
             target: None,
             band_width: 0,
             frame_factory: None,
@@ -1009,6 +1016,12 @@ impl Renderer {
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&clear_col));
+            if let Some(view)=frame.viewer {
+                self.paint_viewer(&target,view,w,h,scale);
+                let hr=target.EndDraw(None,None);
+                if hr.is_err(){ self.release_surface(); }
+                return hr;
+            }
 
             // Row 1: Translucent Win11 Tab Strip (`0..TITLEBAR_H`)
             target.FillRectangle(
