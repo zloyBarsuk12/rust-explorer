@@ -323,6 +323,7 @@ enum TaskAction {
     ToggleMediaCard,
     RefreshWeather,
     NetworkSpeed,
+    Guard,
     RefreshPeriphBattery,
     ToggleFanPopover,
     TrayIconClick(TrayIconEntry),
@@ -1823,6 +1824,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         let _ = SetTimer(hwnd, 1, 1200, None);
         let _ = SetTimer(hwnd, 4, 1_800_000, None);
         (*state_ptr).network.enable(hwnd,settings.taskbar_enabled && settings.taskbar_network);
+        crate::guard::enable(hwnd,settings.taskbar_enabled && settings.taskbar_guard);
         if settings.widget_weather {
             (*state_ptr).weather.fetch(hwnd,&settings.weather_city);
         }
@@ -1855,6 +1857,7 @@ pub fn update_taskbar_settings(hwnd: HWND, settings: &AppSettings) {
         crate::sys_controls::set_media_widget_enabled(settings.widget_media);
         state.loaded_theme = None;
         state.network.enable(hwnd,settings.taskbar_network && settings.taskbar_enabled && !state.hidden_for_fullscreen);
+        crate::guard::enable(hwnd,settings.taskbar_enabled && settings.taskbar_guard);
         state.weather.close(hwnd);
         if settings.widget_weather && settings.taskbar_enabled && weather_changed {
             state.weather.fetch(hwnd,&settings.weather_city);
@@ -3192,6 +3195,7 @@ impl TaskbarState {
         let widgets_reserve = (if self.settings.widget_cpu_ram { 138.0 } else { 0.0 })
             + (if self.settings.widget_media { if has_media_meta { 206.0 } else { 90.0 } } else { 0.0 })
             + (if self.settings.widget_weather { 74.0 } else { 0.0 })
+            + (if self.settings.taskbar_guard { 50.0 } else { 0.0 })
             + (if self.settings.taskbar_network { forecast::NETWORK_WIDTH+6.0 } else { 0.0 })
             + (if self.settings.widget_thermal { 118.0 } else { 0.0 })
             + periph_reserve;
@@ -3970,6 +3974,24 @@ impl TaskbarState {
             }
         }
 
+        if self.settings.taskbar_guard {
+            let r=D2D_RECT_F{left:rx-44.,right:rx,top:4.,bottom:h-4.};
+            if r.left>x+6. {
+                let active=self.hover_hit==Some(self.hits.len());
+                let n=crate::guard::badge();
+                let center=r.left+if n>0 {14.} else {22.};
+                let pt=|(dx,dy):(f32,f32)| D2D_POINT_2F{x:center+dx,y:h*0.5+dy};
+                unsafe {
+                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:r,radiusX:8.,radiusY:8.},if active{&b_soft}else{&b_pill});
+                    for path in [&[(0.,-10.),(8.,-7.),(8.,0.),(6.,5.),(0.,10.),(-6.,5.),(-8.,0.),(-8.,-7.),(0.,-10.)][..], &[(-4.,-1.),(-1.,2.),(4.,-4.)]] {
+                        for pair in path.windows(2) { target.DrawLine(pt(pair[0]),pt(pair[1]),&b_accent,1.8,None); }
+                    }
+                }
+                if n>0 { self.draw_str(&target,&n.min(99).to_string(),&small_fmt,D2D_RECT_F{left:r.left+23.,..r},&b_danger); }
+                self.hits.push(TaskHit{left:r.left,right:r.right,action:TaskAction::Guard});
+                rx=r.left-6.;
+            }
+        }
         if self.settings.taskbar_network {
             let r=D2D_RECT_F{left:rx-forecast::NETWORK_WIDTH,right:rx,top:4.,bottom:h-4.};
             if r.left>x+6. {
@@ -5753,6 +5775,10 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
             }
             if wparam.0&4!=0{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));return LRESULT(0)}
+            if matches!(chosen,Some(TaskAction::Guard)) {
+                crate::window::open_settings_tab_from_taskbar(state.main_hwnd,1);
+                return LRESULT(0);
+            }
             let items: Vec<TmItem> = match chosen {
                 Some(TaskAction::ActivateWindow {
                     hwnd: target,
@@ -6233,6 +6259,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         state.weather.close(hwnd);
                         state.weather.fetch(hwnd,&state.settings.weather_city);
                     }
+                    TaskAction::Guard=>crate::guard::show(),
                     TaskAction::NetworkSpeed=>crate::window::open_settings_tab_from_taskbar(state.main_hwnd,1),
                     TaskAction::RefreshPeriphBattery => {
                         trigger_periph_refresh();
@@ -6283,6 +6310,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             LRESULT(0)
         }
         WM_DESTROY => {
+            crate::guard::enable(hwnd,false);
             bars::clear(state);
             let _ = DeregisterShellHookWindow(hwnd);
             destroy_tray_host();

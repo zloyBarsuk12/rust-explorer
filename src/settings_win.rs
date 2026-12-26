@@ -55,6 +55,7 @@ enum SwAction {
     ToggleWidgetMedia,
     ToggleWidgetWeather,
     ToggleTaskbarNetwork,
+    ToggleGuard,
     ToggleWidgetPeriphBattery,
     AddTaskbarDivider,
     ClearTaskbarDividers,
@@ -908,9 +909,10 @@ impl SettingsWinState {
                 self.draw_pill_btn(&target, D2D_RECT_F { left: cx + w4 * 3.0 + 18.0, top: cy, right: cx + cw, bottom: cy + 34.0 }, if self.settings.widget_periph_battery { crate::lang::t("✓ Батареи","✓ Batteries") } else { crate::lang::t("Батареи","Batteries") }, self.settings.widget_periph_battery, false, SwAction::ToggleWidgetPeriphBattery);
                 cy += 48.0;
 
-                self.draw_toggle_row(&target,cx,cy,cw,crate::lang::t("Скорость сети на панели задач","Taskbar network speed"),
-                    crate::lang::t("Загрузка и отдача. Наведите мышь для графика за минуту","Download and upload. Hover for a 60-second chart"),
-                    self.settings.taskbar_network,SwAction::ToggleTaskbarNetwork);
+                self.draw_pill_btn(&target,D2D_RECT_F{left:cx,top:cy,right:cx+cw*0.5-4.,bottom:cy+36.},
+                    if self.settings.taskbar_network{crate::lang::t("✓ Скорость сети","✓ Network speed")}else{crate::lang::t("Скорость сети","Network speed")},self.settings.taskbar_network,false,SwAction::ToggleTaskbarNetwork);
+                self.draw_pill_btn(&target,D2D_RECT_F{left:cx+cw*0.5+4.,top:cy,right:cx+cw,bottom:cy+36.},
+                    if self.settings.taskbar_guard{"✓ Rust Guard"}else{"Rust Guard"},self.settings.taskbar_guard,false,SwAction::ToggleGuard);
                 cy += 56.;
                 // Taskbar icon block dividers card
                 self.draw_str(&target, crate::lang::t("Разделители блоков значков на панели задач","Taskbar icon separators"), &h2_fmt, D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + 22.0 }, &b_text);
@@ -1514,6 +1516,7 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SwAction::ToggleWidgetThermal => { st.settings.widget_thermal = !st.settings.widget_thermal; changed = true; }
                     SwAction::ToggleWidgetCpuRam => { st.settings.widget_cpu_ram = !st.settings.widget_cpu_ram; changed = true; }
                     SwAction::ToggleWidgetMedia => { st.settings.widget_media = !st.settings.widget_media; changed = true; }
+                    SwAction::ToggleGuard => { st.settings.taskbar_guard = !st.settings.taskbar_guard; changed = true; }
                     SwAction::ToggleTaskbarNetwork => { st.settings.taskbar_network = !st.settings.taskbar_network; changed = true; }
                     SwAction::ToggleWidgetWeather => { st.settings.widget_weather = !st.settings.widget_weather; changed = true; }
                     SwAction::ToggleWidgetPeriphBattery => { st.settings.widget_periph_battery = !st.settings.widget_periph_battery; changed = true; }

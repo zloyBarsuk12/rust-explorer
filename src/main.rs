@@ -6,6 +6,7 @@ macro_rules! local_format {
     }
 }
 mod lang;
+mod guard;
 mod desktop_icons;
 mod dropfiles;
 mod selection;
@@ -270,6 +271,9 @@ fn perform_uninstall() {
 
 fn main(){
     lang::init();
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--guard-live")){
+        guard::extended();return
+    }
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--disk-analysis")){
         if let Some(path)=std::env::args_os().nth(2).map(std::path::PathBuf::from).filter(|p|p.is_absolute()){
             unsafe{let _=disk_analysis::run(path,std::env::args_os().nth(3).as_deref()==Some(std::ffi::OsStr::new("--smart")));}
