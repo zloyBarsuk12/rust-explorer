@@ -70,6 +70,8 @@ struct Queue {
 pub struct Pool(OnceLock<Mutex<Queue>>, usize);
 pub static LOCAL: Pool = Pool(OnceLock::new(), 2);
 pub static REMOTE: Pool = Pool(OnceLock::new(), 2);
+// A paused animation waits for the viewer. Keep it off the general preview pool.
+pub static GIF: Pool = Pool(OnceLock::new(), 1);
 pub static PREVIEW: Pool = Pool(OnceLock::new(), 1);
 impl Pool {
     // One waiting job per pane. Workers exit when the queue drains.

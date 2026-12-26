@@ -1,6 +1,34 @@
 use super::*;
 use crate::lang::t;
 use crate::window::viewer::{buttons, rect, Action, View, FOOT};
+use windows::Foundation::Numerics::Matrix3x2;
+// Map the source rectangle into its rotated bounds in logical coordinates.
+// The strip translation must be applied after this local rotation.
+fn rotation(b: D2D_RECT_F, turns: u8) -> (D2D_RECT_F, Matrix3x2) {
+    let (x, y) = (b.left, b.top);
+    let (w, h) = (b.right - x, b.bottom - y);
+    let (c, s, tx, ty) = match turns % 4 {
+        1 => (0., 1., b.right, y),
+        2 => (-1., 0., b.right, b.bottom),
+        3 => (0., -1., x, b.bottom),
+        _ => (1., 0., x, y),
+    };
+    (
+        if turns % 2 == 0 {
+            rect(0., 0., w, h)
+        } else {
+            rect(0., 0., h, w)
+        },
+        Matrix3x2 {
+            M11: c,
+            M12: s,
+            M21: -s,
+            M22: c,
+            M31: tx,
+            M32: ty,
+        },
+    )
+}
 impl Renderer {
     pub fn drop_picture(&mut self) {
         self.picture = None;
@@ -32,7 +60,16 @@ impl Renderer {
             target,
             &name,
             &bold,
-            rect(116., 0., w - 252., TITLEBAR_H),
+            rect(
+                110.,
+                0.,
+                w - if v.playback_label().is_some() && w >= 395. {
+                    400.
+                } else {
+                    324.
+                },
+                TITLEBAR_H,
+            ),
             &text,
         );
         if let Some((raw, iw, ih)) = &v.image {
@@ -43,13 +80,18 @@ impl Renderer {
                 let b = v.bounds(w, h, scale);
                 if !self.outside_band(b) {
                     target.PushAxisAlignedClip(&canvas, D2D1_ANTIALIAS_MODE_ALIASED);
+                    let mut original = Matrix3x2::default();
+                    target.GetTransform(&mut original);
+                    let (dst, local) = rotation(b, v.turns);
+                    target.SetTransform(&(local * original));
                     target.DrawBitmap(
                         bmp,
-                        Some(&b),
+                        Some(&dst),
                         1.,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
+                    target.SetTransform(&original);
                     target.PopAxisAlignedClip();
                 }
             } else {
@@ -90,7 +132,7 @@ impl Renderer {
             };
             self.draw_str(target, msg, &center, canvas, &text);
         }
-        for (a, b, label) in buttons(w, h) {
+        for (a, b, label) in buttons(w, h, v.playback_label()) {
             let active = a == Action::Back || (a == Action::Fit && v.zoom == 1.);
             if !matches!(a, Action::Min | Action::Max | Action::Close) {
                 target.FillRoundedRectangle(
@@ -120,7 +162,7 @@ fn viewer_repaints_after_idle() {
         let mut r = Renderer::new().unwrap();
         r.use_dc = false;
         r.prefer_hwnd = false;
-        let v = crate::window::viewer::sample();
+        let mut v = crate::window::viewer::sample();
         for dpi in [96., 144.] {
             r.ensure_target(
                 HWND::default(),
@@ -134,6 +176,7 @@ fn viewer_repaints_after_idle() {
             let target = r.target.as_ref().unwrap().clone();
             assert!(r.strip.is_some());
             for top in [0., 96., 192., 288.] {
+                v.turns = (v.turns + 1) % 4;
                 Strip::position(&target, top);
                 r.paint_range = (top - 2., top + 98.);
                 target.BeginDraw();
@@ -144,5 +187,23 @@ fn viewer_repaints_after_idle() {
             r.release_surface();
             assert!(r.picture.is_none());
         }
+    }
+}
+#[test]
+fn rotations_map_to_destination() {
+    let b = rect(30., 40., 110., 240.);
+    for turns in 0..4 {
+        let (r, m) = rotation(b, turns);
+        let mut points = vec![];
+        for x in [r.left, r.right] {
+            for y in [r.top, r.bottom] {
+                points.push((
+                    (m.M11 * x + m.M21 * y + m.M31) as i32,
+                    (m.M12 * x + m.M22 * y + m.M32) as i32,
+                ));
+            }
+        }
+        points.sort();
+        assert_eq!(points, [(30, 40), (30, 280), (140, 40), (140, 280)]);
     }
 }

@@ -4,6 +4,15 @@ use crate::lang::t;
 use std::sync::mpsc::{self, Receiver};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+#[path = "animation.rs"]
+mod animation;
+const FRAME_TIMER: usize = 89;
+struct Playback {
+    advance: mpsc::Sender<()>,
+    due: std::time::Instant,
+    paused: bool,
+    ended: bool,
+}
 const READY: u32 = WM_APP + 134;
 type Picture = (RawPremulBitmap, u32, u32);
 
@@ -14,7 +23,9 @@ pub(crate) struct View {
     pub zoom: f32,
     pub offset: (f32, f32),
     drag: Option<(f32, f32)>,
-    result: Receiver<Option<Picture>>,
+    result: Receiver<Option<(Picture, u32)>>,
+    playback: Option<Playback>,
+    pub turns: u8,
 }
 
 pub(super) fn supported(path: &Path) -> bool {
@@ -36,31 +47,60 @@ pub(super) fn open(state: &mut AppState, hwnd: HWND, path: PathBuf) {
     state.drag_group = false;
     state.search_focused = false;
     state.hits.clear();
-    state.viewer = None;
+    close(state);
     if let Some(renderer) = state.renderer.as_mut() {
         renderer.drop_picture();
     }
     let (tx, result) = mpsc::channel();
     let file = path.clone();
     let raw = hwnd.0 as isize;
-    // The pool coalesces wheel/key bursts. A stale sender cannot deliver to a new view.
-    crate::memory::PREVIEW.submit(134, move || {
-        use windows::Win32::System::Com::*;
-        let pic = unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                let r = crate::icons::decode_picture(&file, 4096, true);
-                CoUninitialize();
-                r
-            } else {
-                None
+    let animated = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"));
+    let notify = move || unsafe {
+        let _ = PostMessageW(HWND(raw as *mut _), READY, WPARAM(0), LPARAM(0));
+    };
+    let playback = if animated {
+        let (advance, requests) = mpsc::channel();
+        crate::memory::GIF.submit(134, move || {
+            if let Ok(stream) = std::fs::File::open(&file) {
+                animation::play(std::io::BufReader::new(stream), |picture, delay| {
+                    if tx.send(Some((picture, delay))).is_err() {
+                        return false;
+                    }
+                    notify();
+                    requests.recv().is_ok()
+                });
             }
-        };
-        if tx.send(pic).is_ok() {
-            unsafe {
-                let _ = PostMessageW(HWND(raw as *mut _), READY, WPARAM(0), LPARAM(0));
+            if tx.send(None).is_ok() {
+                notify();
             }
-        }
-    });
+        });
+        Some(Playback {
+            advance,
+            due: std::time::Instant::now(),
+            paused: false,
+            ended: false,
+        })
+    } else {
+        // A stale sender cannot deliver to a new view.
+        crate::memory::PREVIEW.submit(134, move || {
+            use windows::Win32::System::Com::*;
+            let pic = unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                    let r = crate::icons::decode_picture(&file, 4096, true);
+                    CoUninitialize();
+                    r
+                } else {
+                    None
+                }
+            };
+            if tx.send(pic.map(|p| (p, 0))).is_ok() {
+                notify();
+            }
+        });
+        None
+    };
     state.viewer = Some(Box::new(View {
         path,
         image: None,
@@ -69,6 +109,8 @@ pub(super) fn open(state: &mut AppState, hwnd: HWND, path: PathBuf) {
         offset: (0., 0.),
         drag: None,
         result,
+        playback,
+        turns: 0,
     }));
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
@@ -122,16 +164,26 @@ pub(crate) enum Action {
     Fit,
     Actual,
     External,
+    Clockwise,
+    Counterclockwise,
+    Play,
     Min,
     Max,
     Close,
 }
-pub(crate) fn buttons(w: f32, h: f32) -> impl Iterator<Item = (Action, D2D_RECT_F, &'static str)> {
+pub(crate) fn buttons(
+    w: f32,
+    h: f32,
+    play: Option<&'static str>,
+) -> impl Iterator<Item = (Action, D2D_RECT_F, &'static str)> {
     use Action::*;
     let y = h - FOOT + 9.;
     let mid = w / 2.;
     [
         (Back, rect(10., 5., 90., 28.), t("←  Назад", "←  Back")),
+        (Counterclockwise, rect(w - 208., 4., 36., 30.), "↶"),
+        (Clockwise, rect(w - 169., 4., 36., 30.), "↷"),
+        (Play, rect(w - 285., 4., 73., 30.), play.unwrap_or("")),
         (Min, rect(w - 126., 4., 40., 30.), "—"),
         (Max, rect(w - 85., 4., 40., 30.), "□"),
         (Close, rect(w - 44., 4., 40., 30.), "×"),
@@ -148,25 +200,53 @@ pub(crate) fn buttons(w: f32, h: f32) -> impl Iterator<Item = (Action, D2D_RECT_
         ),
     ]
     .into_iter()
-    .filter(move |(a, _, _)| *a != External || w >= 590.)
+    .filter(move |(a, _, _)| match a {
+        External => w >= 590.,
+        Play => play.is_some() && w >= 395.,
+        _ => true,
+    })
 }
 
 impl View {
+    pub fn playback_label(&self) -> Option<&'static str> {
+        self.playback.as_ref().map(|p| {
+            if p.ended {
+                t("Сначала", "Replay")
+            } else if p.paused {
+                t("Играть", "Play")
+            } else {
+                t("Пауза", "Pause")
+            }
+        })
+    }
+    fn rotate(&mut self, clockwise: bool) {
+        self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
+        self.offset = (0., 0.);
+        self.zoom = 1.;
+    }
+    fn dimensions(&self) -> Option<(f32, f32)> {
+        let (_, w, h) = self.image.as_ref()?;
+        Some(if self.turns % 2 == 0 {
+            (*w as f32, *h as f32)
+        } else {
+            (*h as f32, *w as f32)
+        })
+    }
     pub fn fit(&self, w: f32, h: f32, scale: f32) -> f32 {
-        let Some((_, iw, ih)) = &self.image else {
+        let Some((iw, ih)) = self.dimensions() else {
             return 1.;
         };
-        ((w - 16.) / *iw as f32)
-            .min((h - TITLEBAR_H - FOOT - 16.) / *ih as f32)
+        ((w - 16.) / iw)
+            .min((h - TITLEBAR_H - FOOT - 16.) / ih)
             .min(1. / scale)
             .max(0.00001)
     }
     pub fn bounds(&self, w: f32, h: f32, scale: f32) -> D2D_RECT_F {
-        let Some((_, iw, ih)) = &self.image else {
+        let Some((iw, ih)) = self.dimensions() else {
             return rect(0., 0., 0., 0.);
         };
         let z = self.zoom * self.fit(w, h, scale);
-        let (dw, dh) = (*iw as f32 * z, *ih as f32 * z);
+        let (dw, dh) = (iw * z, ih * z);
         let avail = h - TITLEBAR_H - FOOT;
         let dx = ((dw - w) / 2.).max(0.);
         let dy = ((dh - avail) / 2.).max(0.);
@@ -188,6 +268,9 @@ impl View {
 
 pub(super) fn close(state: &mut AppState) {
     if state.viewer.take().is_some() {
+        unsafe {
+            let _ = KillTimer(state.main_hwnd, FRAME_TIMER);
+        }
         if let Some(r) = state.renderer.as_mut() {
             r.drop_picture();
         }
@@ -214,11 +297,43 @@ pub(super) unsafe fn handle(
     let (x, y) = (lp.0 as i16 as f32 / s, (lp.0 >> 16) as i16 as f32 / s);
     let mut pivot = (w / 2., (h + TITLEBAR_H - FOOT) / 2.);
     let action = match msg {
-        READY => {
-            if let Ok(pic) = v.result.try_recv() {
-                v.image = pic;
-                v.loading = false;
+        WM_SIZE if v.playback.is_some() => {
+            let _ = KillTimer(hwnd, FRAME_TIMER);
+            if wp.0 != SIZE_MINIMIZED as usize {
+                let _ = PostMessageW(hwnd, READY, WPARAM(0), LPARAM(0));
             }
+            return None;
+        }
+        READY | WM_TIMER if msg == READY || wp.0 == FRAME_TIMER => {
+            let _ = KillTimer(hwnd, FRAME_TIMER);
+            if let Some(p) = &v.playback {
+                if IsIconic(hwnd).as_bool() || (p.paused && !v.loading) {
+                    return Some(LRESULT(0));
+                }
+                let wait = p
+                    .due
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u32;
+                if wait > 0 && SetTimer(hwnd, FRAME_TIMER, wait, None) != 0 {
+                    return Some(LRESULT(0));
+                }
+            }
+            let Ok(pic) = v.result.try_recv() else {
+                return Some(LRESULT(0));
+            };
+            if let Some((frame, delay)) = pic {
+                v.image = Some(frame);
+                if let Some(r) = state.renderer.as_mut() {
+                    r.drop_picture();
+                }
+                if let Some(p) = v.playback.as_mut() {
+                    p.due = std::time::Instant::now() + Duration::from_millis(delay.into());
+                    let _ = p.advance.send(());
+                }
+            } else if let Some(p) = &mut v.playback {
+                p.ended = true;
+            }
+            v.loading = false;
             None
         }
         WM_NCHITTEST => {
@@ -233,7 +348,7 @@ pub(super) unsafe fn handle(
                 && py >= 6.
                 && px >= 6.
                 && px < w - 6.
-                && (px < 105. || px > w - 130.)
+                && (px < 105. || px > w - 286.)
             {
                 return Some(LRESULT(HTCLIENT as isize));
             }
@@ -250,6 +365,18 @@ pub(super) unsafe fn handle(
         WM_SYSKEYDOWN if wp.0 as u16 == VK_LEFT.0 => Some(Back),
         WM_SYSKEYDOWN => return Some(DefWindowProcW(hwnd, msg, wp, lp)),
         WM_KEYDOWN => match wp.0 as u16 {
+            0x20 if v.playback.is_some() => {
+                if lp.0 & (1 << 30) == 0 {
+                    Some(Play)
+                } else {
+                    return Some(LRESULT(0));
+                }
+            }
+            0x52 => Some(if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                Counterclockwise
+            } else {
+                Clockwise
+            }),
             k if k == VK_ESCAPE.0 || k == VK_BACK.0 || k == 0x20 => Some(Back),
             k if k == VK_LEFT.0 || k == VK_PRIOR.0 => Some(Prev),
             k if k == VK_RIGHT.0 || k == VK_NEXT.0 => Some(Next),
@@ -273,7 +400,7 @@ pub(super) unsafe fn handle(
             Some(if v.zoom == 1. { Actual } else { Fit })
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let hit = buttons(w, h)
+            let hit = buttons(w, h, v.playback_label())
                 .find(|(_, b, _)| x >= b.left && x < b.right && y >= b.top && y < b.bottom);
             if hit.is_none() && y >= TITLEBAR_H && y < h - FOOT {
                 v.drag = Some((x, y));
@@ -306,6 +433,26 @@ pub(super) unsafe fn handle(
         _ => return None,
     };
     match action {
+        Some(Clockwise | Counterclockwise) => v.rotate(action == Some(Clockwise)),
+        Some(Play) => {
+            if let Some(p) = v.playback.as_mut() {
+                if p.ended {
+                    let path = v.path.clone();
+                    let turns = v.turns;
+                    open(state, hwnd, path);
+                    if let Some(v) = state.viewer.as_mut() {
+                        v.turns = turns;
+                    }
+                } else {
+                    p.paused = !p.paused;
+                    let _ = KillTimer(hwnd, FRAME_TIMER);
+                    if !p.paused {
+                        p.due = std::time::Instant::now();
+                        let _ = PostMessageW(hwnd, READY, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
         Some(Prev | Next) => step(state, hwnd, action == Some(Next)),
         Some(Back) => {
             let drag = v.drag.is_some();
@@ -372,6 +519,8 @@ pub(crate) fn sample() -> View {
         offset: (0., 0.),
         drag: None,
         result: mpsc::channel().1,
+        playback: None,
+        turns: 0,
     }
 }
 #[test]
@@ -410,4 +559,25 @@ fn fit_pan_and_invalid_image() {
         let p = v.bounds(720., 480., dpi);
         assert!(p.left <= 0.01 && p.bottom >= 480. - FOOT - 0.01);
     }
+}
+#[test]
+fn turns_preserve_pixels_and_swap_bounds() {
+    let _com = crate::shot::ImagingApartment::enter();
+    let mut v = sample();
+    let (w, h) = v.dimensions().unwrap();
+    let ptr = v.image.as_ref().unwrap().0.pbgra.as_ptr();
+    v.zoom = 2.;
+    v.offset = (32., 51.);
+    v.rotate(false);
+    assert_eq!(v.dimensions(), Some((h, w)));
+    assert_eq!(v.turns, 3);
+    assert_eq!((v.zoom, v.offset), (1., (0., 0.)));
+    v.rotate(true);
+    assert_eq!(v.dimensions(), Some((w, h)));
+    assert_eq!(v.turns, 0);
+    for _ in 0..4 {
+        v.rotate(true);
+    }
+    assert_eq!(v.turns, 0);
+    assert_eq!(v.image.as_ref().unwrap().0.pbgra.as_ptr(), ptr);
 }
