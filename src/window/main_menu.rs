@@ -38,6 +38,7 @@ pub(super) fn main_menu(section: u8, bindings: &str) -> ContextMenuState {
         t("Инструменты", "Tools"),
         t("RustShot и запись", "RustShot and video"),
         t("Настройки", "Settings"),
+        t("Сеть", "Network"),
     ]
     .into_iter()
     .enumerate()
@@ -238,6 +239,12 @@ pub(super) fn main_menu(section: u8, bindings: &str) -> ContextMenuState {
                 Shot(2),
             );
         }
+        9 => {
+            add(t("Обзор локальной сети", "Browse network"), "", BrowseNetwork);
+            add(t("Открыть по имени или IP", "Open by name or IP"), "Ctrl+L", NetworkPath);
+            add(t("Подключить сетевой диск…", "Map network drive…"), "", MapDrive);
+            add(t("Отключить сетевой диск…", "Disconnect network drive…"), "", DisconnectDrive);
+        }
         _ => {
             add(
                 t("Настройки Rust Explorer", "Explorer settings"),
@@ -305,9 +312,14 @@ const HINTS: [&str; 26] = [
 ];
 #[test]
 fn menu_binds_to_commands() {
-    for i in 0..9 {
+    for i in 0..10 {
         let m = main_menu(i, "QBCDEGHLPRSTV");
-        assert!(m.items.len() > 9);
+        assert!(m.items.len() > 10);
+        if i==9 {
+            for action in [BrowseNetwork,NetworkPath,MapDrive,DisconnectDrive] {
+                assert!(m.items.iter().any(|item|item.action==action));
+            }
+        }
         assert_eq!(m.items.iter().filter(|x| x.shortcut == "●").count(), 1);
         if i == 6 {
             assert!(m

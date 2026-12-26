@@ -148,6 +148,7 @@ pub const TILE_GAP: f32 = 8.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     AnalyzeSpace, DriveHealth, OpenDrive,
+    BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive,
     Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
     Open,
@@ -1766,6 +1767,16 @@ impl Renderer {
             });
             sy += 34.0;
 
+            let net = D2D_RECT_F { left: 8., top: sy, right: SIDEBAR_W - 8., bottom: sy + 30. };
+            let on_net = frame.context_menu.as_ref().is_some_and(|cm| cm.items.iter().any(|i|i.action==ContextAction::BrowseNetwork));
+            if on_net {
+                unsafe { target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: net, radiusX: 6., radiusY: 6. }, &b_soft); }
+            }
+            self.draw_str(&target, "◎", &f_bold, D2D_RECT_F {left:18.,right:42.,..net}, &b_accent);
+            self.draw_str(&target,crate::lang::t("Сеть","Network"),&f_small,D2D_RECT_F {left:44.,..net},&b_text);
+            self.draw_str(&target,"›",&f_bold,D2D_RECT_F {left:net.right-16.,..net},&b_muted);
+            hits.push(HitRegion{left:net.left,top:net.top,right:net.right,bottom:net.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::Section(9))});
+            sy += 34.0;
             let pin=D2D_RECT_F{left:8.0,top:sy,right:SIDEBAR_W-8.0,bottom:sy+24.0};
             self.draw_str(&target,crate::lang::t("  ＋  Избранное","  ＋  Favorites"),&f_small,pin,&b_muted);
             hits.push(HitRegion{left:pin.left,top:pin.top,right:pin.right,bottom:pin.bottom,is_titlebar_control:false,action:ClickAction::PinHere});

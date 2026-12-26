@@ -102,6 +102,7 @@ struct ContextMenuState {
 }
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+static NETWORK_DRIVES_CHANGED: AtomicBool = AtomicBool::new(false);
 static DRIVES_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct AsyncDirLoaded {
@@ -445,6 +446,7 @@ mod maintenance;
 pub(crate) mod integrations;
 mod disks;
 mod main_menu;
+mod network;
 pub(crate) mod controls;
 mod batch;
 mod actions;
@@ -1100,7 +1102,7 @@ impl AppState {
 
     fn clamp_sidebar_scroll(&mut self) {
         let body_h = (self.logical_height() - HEADER_TOTAL_H - STATUS_H).max(120.0);
-        let top_static_h = 10.0 + 34.0 + 26.0 + (self.favorites.len() as f32) * 30.0 + 14.0;
+        let top_static_h = 10.0 + 34.0 + 34.0 + 26.0 + (self.favorites.len() as f32) * 30.0 + 14.0;
         let drv_avail_h = (body_h - top_static_h - 6.0).max(32.0);
         let drv_content_h = (self.drives.len() as f32) * 33.0;
         let max_sb = (drv_content_h - drv_avail_h).max(0.0);
@@ -1959,6 +1961,11 @@ impl AppState {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
+            ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
+            ContextAction::NetworkPath => {
+                self.search_focused=false;
+                self.prompt=Some(PromptState{kind:PromptKind::Path,title:crate::lang::t(r"Сеть · \\сервер или \\сервер\папка",r"Network · \\server or \\server\share"),input:r"\\".to_owned()});
+            }
             ContextAction::Section(i)=>{
                 self.search_focused=false;
                 self.context_menu=Some(main_menu::main_menu(if i==99{0}else{i},&self.settings.shortcuts));
@@ -2466,6 +2473,10 @@ impl AppState {
         if matches!(pr.kind,PromptKind::Space){self.named_space(hwnd,&pr.input);return}
         if matches!(pr.kind,PromptKind::TabName){self.tab_mut().label=pr.input.trim().chars().filter(|c|!c.is_control()).take(48).collect();return}
         if matches!(pr.kind,PromptKind::Path){
+            if let Some(server)=network::browse_target(&pr.input){
+                network::start(self,hwnd,ContextAction::BrowseNetwork,server);
+                return;
+            }
             let path=address::expand(&self.pane().saved_path,&pr.input);
             if path.is_absolute(){self.navigate_active(path,true)}else{
                 self.prompt=Some(pr);self.show_toast(hwnd,crate::lang::t("Введите полный путь к папке","Enter full folder path"));
@@ -2948,6 +2959,7 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
     {
         return;
     }
+    NETWORK_DRIVES_CHANGED.store(false,Ordering::Release);
     std::thread::spawn(move || {
         // Phase 1: Deliver local drives (`C:`, `D:`, `E:`) immediately (<5ms) without waiting on SMB!
         let (local_drives, has_remote) = scan_local_drives();
@@ -2978,6 +2990,9 @@ fn spawn_async_drives_refresh(main_hwnd: HWND) {
             }
         }
         DRIVES_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        if NETWORK_DRIVES_CHANGED.swap(false,Ordering::AcqRel) {
+            spawn_async_drives_refresh(h);
+        }
     });
 }
 
@@ -3816,6 +3831,11 @@ unsafe fn wnd_proc_inner(
                 state.next_copy(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            LRESULT(0)
+        }
+        network::DONE=>{
+            network::finish(state,hwnd);
+            let _=InvalidateRect(hwnd,None,false);
             LRESULT(0)
         }
         address::READY=>{
@@ -5251,7 +5271,7 @@ unsafe fn wnd_proc_inner(
                 } else if ctrl && vk == VK_V.0 {
                     if let Some(clip) = clipboard_get_text(hwnd) {
                         if let Some(ref mut pr) = state.prompt {
-                            if matches!(pr.kind,PromptKind::Path) && std::path::Path::new(clip.trim().trim_matches('"')).is_absolute(){pr.input.clear();}
+                            if matches!(pr.kind,PromptKind::Path) && (std::path::Path::new(clip.trim().trim_matches('"')).is_absolute() || network::browse_target(&clip).is_some()){pr.input.clear();}
                             pr.input.push_str(&clip);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
