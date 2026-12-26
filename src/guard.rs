@@ -229,7 +229,44 @@ pub fn badge() -> usize {
         .and_then(|v| v.as_ref().map(|g| g.count.load(Relaxed)))
         .unwrap_or(0)
 }
-pub fn show() {
+static POPUP: AtomicIsize = AtomicIsize::new(0);
+pub fn dismiss() {
+    let raw = POPUP.load(Acquire);
+    if raw != 0 && raw != -1 {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let _ = PostMessageW(
+                HWND(raw as *mut _),
+                WM_CLOSE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+pub fn toggle(x: i32, top: i32, bottom: i32, dpi: i32) {
+    let Some(g) = INSTANCE.lock().ok().and_then(|s| s.clone()) else {
+        return;
+    };
+    if POPUP.compare_exchange(0, -1, AcqRel, Acquire).is_err() {
+        dismiss();
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = ui::run(
+            g,
+            Some(ui::flyout::Anchor {
+                x,
+                top,
+                bottom,
+                dpi,
+            }),
+            None,
+        );
+        POPUP.store(0, Release);
+    });
+}
+fn show(selection: Option<(usize, u64)>) {
     let Some(g) = INSTANCE.lock().ok().and_then(|s| s.clone()) else {
         return;
     };
@@ -238,6 +275,14 @@ pub fn show() {
         if !h.0.is_null() {
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::*;
+                if let Some((tab, id)) = selection {
+                    let _ = PostMessageW(
+                        h,
+                        ui::flyout::OPEN_TAB,
+                        windows::Win32::Foundation::WPARAM(tab),
+                        windows::Win32::Foundation::LPARAM(id as isize),
+                    );
+                }
                 let _ = ShowWindowAsync(h, SW_RESTORE);
                 let _ = SetForegroundWindow(h);
             }
@@ -245,14 +290,14 @@ pub fn show() {
         return;
     }
     std::thread::spawn(move || {
-        let _ = ui::run(g.clone());
+        let _ = ui::run(g.clone(), None, selection);
         g.window.store(0, Release);
         g.opened.store(false, Release);
     });
 }
 pub fn extended() {
     let g = new(true, 0);
-    let _ = ui::run(g.clone());
+    let _ = ui::run(g.clone(), None, None);
     g.stop.store(true, Release);
     // The trace controller is owned by the worker. Join before leaving this process.
     if let Some(handle) = TRACE_WORKER.lock().unwrap().take() {

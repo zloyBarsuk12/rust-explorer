@@ -5231,6 +5231,10 @@ unsafe fn sync_fullscreen_visibility(hwnd: HWND, state: &mut TaskbarState) {
 }
 
 unsafe fn hide_all_flyouts(state: &TaskbarState) {
+    crate::guard::dismiss();
+    hide_other_flyouts(state);
+}
+unsafe fn hide_other_flyouts(state: &TaskbarState) {
     hide_media_card();
     for h in [state.start_hwnd, state.cc_hwnd, state.cal_hwnd, state.tm_hwnd, state.tp_hwnd, state.fp_hwnd] {
         if !h.0.is_null() {
@@ -6259,7 +6263,10 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         state.weather.close(hwnd);
                         state.weather.fetch(hwnd,&state.settings.weather_city);
                     }
-                    TaskAction::Guard=>crate::guard::show(),
+                    TaskAction::Guard=>{
+                        hide_other_flyouts(state);
+                        crate::guard::toggle(tb_rect.left+((btn_left+btn_right)*0.5*scale) as i32,tb_rect.top,tb_rect.bottom,state.dpi as i32);
+                    },
                     TaskAction::NetworkSpeed=>crate::window::open_settings_tab_from_taskbar(state.main_hwnd,1),
                     TaskAction::RefreshPeriphBattery => {
                         trigger_periph_refresh();

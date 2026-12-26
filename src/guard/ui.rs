@@ -1,4 +1,6 @@
 use super::*;
+#[path = "ui_flyout.rs"]
+pub(super) mod flyout;
 use std::sync::mpsc::Receiver;
 use windows::{
     core::{w, HSTRING},
@@ -9,8 +11,8 @@ use windows::{
         UI::{HiDpi::GetDpiForWindow, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
 };
-const BG: u32 = 0x141622;
-const CARD: u32 = 0x202335;
+const BG: u32 = 0x151822;
+const CARD: u32 = 0x1e2331;
 const BTN: u32 = 0x30364f;
 const FG: u32 = 0xf1f3ff;
 const DIM: u32 = 0xadb5d4;
@@ -19,6 +21,7 @@ const GOLD: u32 = 0xffc475;
 #[derive(Clone, Copy)]
 enum Action {
     Tab(usize),
+    Event(u64),
     Row(usize),
     Ack,
     Quiet,
@@ -125,17 +128,32 @@ impl Drop for Canvas {
 }
 impl Canvas {
     fn btn(&mut self, r: RECT, title: &str, a: Action, active: bool) {
-        self.block(r, if active { 0x345672 } else { BTN }, 10);
-        self.label(
-            RECT {
-                left: r.left + 9,
-                ..r
-            },
-            title,
-            if active { GREEN } else { FG },
-            0,
-            false,
-        );
+        if matches!(a, Action::Tab(_)) {
+            flyout::center(self, r, title, if active { GREEN } else { DIM }, 1);
+            if active {
+                self.block(
+                    rect(r.left + 7, r.bottom - 2, r.right - r.left - 14, 3),
+                    GREEN,
+                    3,
+                )
+            }
+        } else {
+            self.block(r, if active { 0x1c4143 } else { 0x282e40 }, 14);
+            if matches!(a, Action::Search) {
+                self.label(
+                    RECT {
+                        left: r.left + 12,
+                        ..r
+                    },
+                    title,
+                    if active { FG } else { DIM },
+                    0,
+                    false,
+                );
+            } else {
+                flyout::center(self, r, title, if active { GREEN } else { FG }, 0);
+            }
+        }
         self.hits.push((r, a))
     }
 }
@@ -302,6 +320,9 @@ struct View {
     scale: f32,
     last: u64,
     search: bool,
+    popup: bool,
+    pointer: Option<(i32, i32)>,
+    reveal: bool,
 }
 impl View {
     fn reset(&mut self) {
@@ -317,6 +338,7 @@ impl View {
                 self.tab = i;
                 self.reset()
             }
+            Action::Event(_) => {}
             Action::Search => {}
             Action::Clear => {
                 self.q.clear();
@@ -445,9 +467,10 @@ impl View {
             self.selected = lines.first().map_or(0, Line::id)
         }
         c.block(rect(0, 0, w, h), BG, 0);
-        c.label(rect(20, 9, 155, 38), "Rust Guard", FG, 3, false);
+        flyout::shield(c);
+        c.label(rect(68, 13, 135, 38), "Rust Guard", FG, 3, false);
         c.label(
-            rect(166, 12, w - 615, 34),
+            rect(208, 16, w - 665, 34),
             &format!(
                 "●  {}   ·   {}",
                 if admin { "Live +" } else { "TCP / UDP" },
@@ -503,6 +526,7 @@ impl View {
             t("Блокировки", "Blocked").into(),
             t("Трафик", "Traffic").into(),
         ];
+        c.block(rect(20, 89, w - 40, 1), BTN, 0);
         let tw = (w - 36) / 8;
         for (i, s) in tabs.iter().enumerate() {
             c.btn(
@@ -541,6 +565,14 @@ impl View {
         let b = h - 169;
         let cap = ((b - 170) / 32).max(0) as usize;
         self.scroll = self.scroll.min(lines.len().saturating_sub(cap));
+        if self.reveal {
+            if let Some(i) = lines.iter().position(|v| v.id() == self.selected) {
+                self.scroll = i
+                    .saturating_sub(cap / 2)
+                    .min(lines.len().saturating_sub(cap));
+            }
+            self.reveal = false
+        }
         let cols = [
             28,
             110,
@@ -608,7 +640,7 @@ impl View {
             let a = rect(19, y, w - 40, 31);
             let selected = self.selected == r.id();
             if selected || i % 2 == 0 {
-                c.block(a, if selected { 0x313d59 } else { CARD }, 7)
+                c.block(a, if selected { 0x263e50 } else { CARD }, 7)
             }
             let (values, accent) = match r {
                 Line::Event(e) => (
@@ -790,7 +822,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     }
     let s = &mut *ptr;
     match msg {
-        WM_GETMINMAXINFO => {
+        flyout::OPEN_TAB if !s.popup && wp.0 < 8 => {
+            s.q.clear();
+            s.choose(h, Action::Tab(wp.0));
+            s.selected = lp.0 as u64;
+            s.reveal = s.selected != 0;
+        }
+        WM_MOUSEMOVE if s.popup => {
+            s.pointer = Some((
+                (lp.0 as i16 as f32 / s.scale) as i32,
+                ((lp.0 >> 16) as i16 as f32 / s.scale) as i32,
+            ));
+        }
+        WM_ACTIVATE if s.popup && wp.0 & 65535 == 0 => {
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            return LRESULT(0);
+        }
+        WM_CHAR if s.popup => {
+            if wp.0 == 27 {
+                let _ = DestroyWindow(h);
+            }
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO if !s.popup => {
             let info = &mut *(lp.0 as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT {
                 x: (850. * s.scale) as i32,
@@ -852,7 +906,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
                 .copied()
             {
-                if matches!(a, Action::Admin) {
+                if s.popup && !matches!(a, Action::Ack) {
+                    match a {
+                        Action::Tab(i) => super::show(Some((i, 0))),
+                        Action::Event(id) => super::show(Some((2, id))),
+                        _ => {}
+                    }
+                    let _ = DestroyWindow(h);
+                    return LRESULT(0);
+                } else if matches!(a, Action::Admin) {
                     if let Ok(p) = std::env::current_exe() {
                         let rc = ShellExecuteW(
                             h,
@@ -903,11 +965,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     SetMapMode(mem, MM_ANISOTROPIC);
                     let _ = SetWindowExtEx(mem, 96, 96, None);
                     let _ = SetViewportExtEx(mem, dpi, dpi, None);
-                    s.paint(
-                        &mut Canvas::new(mem),
-                        (w * 96 + dpi - 1) / dpi,
-                        (hg * 96 + dpi - 1) / dpi,
-                    );
+                    if s.popup {
+                        s.peek(&mut Canvas::new(mem))
+                    } else {
+                        s.paint(
+                            &mut Canvas::new(mem),
+                            (w * 96 + dpi - 1) / dpi,
+                            (hg * 96 + dpi - 1) / dpi,
+                        );
+                    }
                     SetMapMode(mem, MM_TEXT);
                     let _ = BitBlt(dc, 0, 0, w, hg, mem, 0, 0, SRCCOPY);
                     SelectObject(mem, old);
@@ -923,10 +989,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     let _ = InvalidateRect(h, None, false);
     LRESULT(0)
 }
-pub(super) fn run(g: Arc<Guard>) -> windows::core::Result<()> {
+pub(super) fn run(
+    g: Arc<Guard>,
+    anchor: Option<flyout::Anchor>,
+    selection: Option<(usize, u64)>,
+) -> windows::core::Result<()> {
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        let name = w!("RustExplorerGuard");
+        let popup = anchor.is_some();
+        let name = if popup {
+            w!("RustGuardFlyout")
+        } else {
+            w!("RustExplorerGuard")
+        };
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: instance,
@@ -937,17 +1012,27 @@ pub(super) fn run(g: Arc<Guard>) -> windows::core::Result<()> {
         let dpi = windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) as i32;
         let width = (1070 * dpi / 96).min(GetSystemMetrics(SM_CXSCREEN));
         let height = (713 * dpi / 96).min(GetSystemMetrics(SM_CYSCREEN) - 60);
+        let (x, y, width, height) = anchor.as_ref().map(|a| a.bounds()).unwrap_or((
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+        ));
         let h = CreateWindowExW(
-            Default::default(),
+            if popup {
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+            } else {
+                Default::default()
+            },
             name,
             if g.admin {
                 w!("Rust Guard   ·   Live +")
             } else {
                 w!("Rust Guard   ·   Rust Explorer")
             },
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            if popup { WS_POPUP } else { WS_OVERLAPPEDWINDOW },
+            x,
+            y,
             width,
             height,
             None,
@@ -955,7 +1040,12 @@ pub(super) fn run(g: Arc<Guard>) -> windows::core::Result<()> {
             instance,
             None,
         )?;
-        let tab = if g.admin {
+        use windows::Win32::Graphics::Dwm::*;
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &1i32 as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &2i32 as *const _ as _, 4);
+        let tab = if let Some((i, _)) = selection {
+            i
+        } else if g.admin {
             7
         } else if g.count.load(Relaxed) > 0 {
             0
@@ -969,7 +1059,10 @@ pub(super) fn run(g: Arc<Guard>) -> windows::core::Result<()> {
             q: String::new(),
             scroll: 0,
             lines: vec![],
-            selected: 0,
+            selected: selection.map_or(0, |(_, id)| id),
+            popup,
+            pointer: None,
+            reveal: selection.is_some(),
             details: String::new(),
             pending: None,
             scale: dpi as f32 / 96.,
@@ -977,7 +1070,11 @@ pub(super) fn run(g: Arc<Guard>) -> windows::core::Result<()> {
             search: false,
         });
         SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *state as *mut View) as isize);
-        g.window.store(h.0 as isize, Release);
+        if popup {
+            POPUP.store(h.0 as isize, Release)
+        } else {
+            g.window.store(h.0 as isize, Release);
+        }
         SetTimer(h, 1, 1000, None);
         let _ = ShowWindow(h, SW_SHOW);
         let _ = SetForegroundWindow(h);
@@ -1085,6 +1182,9 @@ fn guard_smoke() {
         scroll: 0,
         lines: vec![],
         selected: 0,
+        popup: false,
+        pointer: None,
+        reveal: false,
         details: String::new(),
         pending: None,
         scale: 1.,
@@ -1121,4 +1221,57 @@ fn guard_smoke() {
         "Guard standalone private working set delta (KiB) {}",
         collected.saturating_sub(before) / 1024
     );
+}
+#[test]
+#[ignore = "desktop test, opens Rust Guard without changing taskbar settings"]
+fn guard_flyout_desktop() {
+    fn wait(ok: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40))
+        }
+        panic!("Guard window transition timed out");
+    }
+    let g = new(false, 0);
+    *INSTANCE.lock().unwrap() = Some(g.clone());
+    let open = || {
+        toggle(450, 650, 700, 96);
+        wait(|| !matches!(POPUP.load(Acquire), 0 | -1));
+        std::thread::sleep(Duration::from_millis(280));
+        let h = HWND(POPUP.load(Acquire) as *mut _);
+        assert!(unsafe { IsWindowVisible(h) }.as_bool());
+        h
+    };
+    let closed = || wait(|| POPUP.load(Acquire) == 0);
+    open();
+    toggle(450, 650, 700, 96);
+    closed();
+    let h = open();
+    unsafe {
+        PostMessageW(h, WM_CHAR, WPARAM(27), LPARAM(0)).unwrap();
+    }
+    closed();
+    let h = open();
+    unsafe {
+        let d = GetDpiForWindow(h) as isize;
+        PostMessageW(
+            h,
+            WM_LBUTTONDOWN,
+            WPARAM(1),
+            LPARAM(200 * d / 96 + ((370 * d / 96) << 16)),
+        )
+        .unwrap();
+    }
+    closed();
+    wait(|| g.window.load(Acquire) != 0);
+    let monitor = HWND(g.window.load(Acquire) as *mut _);
+    std::thread::sleep(Duration::from_millis(220));
+    assert!(unsafe { IsWindowVisible(monitor) }.as_bool());
+    unsafe {
+        PostMessageW(monitor, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    wait(|| !g.opened.load(Acquire));
+    enable(HWND::default(), false);
 }
