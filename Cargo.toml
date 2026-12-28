@@ -1,6 +1,6 @@
 [package]
 name = "rust-explorer"
-version = "1.0.23"
+version = "1.0.24"
 edition = "2021"
 authors = ["zloyBarsuk12"]
 repository = "https://github.com/zloyBarsuk12/rust-explorer"
@@ -41,6 +41,11 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",

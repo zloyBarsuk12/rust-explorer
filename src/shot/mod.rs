@@ -15,6 +15,7 @@ impl Drop for ImagingApartment {
 }
 
 pub mod capture;
+mod hdr;
 pub mod editor;
 pub mod ocr;
 pub mod overlay;

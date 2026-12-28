@@ -532,12 +532,21 @@ impl CapturedImage {
 }
 
 pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
-    capture_with(x, y, w, h, |width, height, bytes| CapturedImage {
+    capture_image(x, y, w, h, false)
+}
+
+// A one-shot WGC session is appropriate for stills, not for each recorder frame.
+fn capture_still(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedImage> {
+    capture_image(x, y, w, h, true)
+}
+
+fn capture_image(x: i32, y: i32, w: i32, h: i32, hdr: bool) -> Option<CapturedImage> {
+    capture_with(x, y, w, h, hdr, |width, height, bytes| CapturedImage {
         width, height, bgra: bytes.to_vec().into(),
     })
 }
 
-fn capture_with<T>(x: i32, y: i32, w: i32, h: i32, convert: impl FnOnce(u32,u32,&[u8])->T) -> Option<T> {
+fn capture_with<T>(x: i32, y: i32, w: i32, h: i32, hdr: bool, convert: impl FnOnce(u32,u32,&[u8])->T) -> Option<T> {
     let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     if len > isize::MAX as usize { return None; }
     if w <= 0 || h <= 0 {
@@ -593,6 +602,11 @@ fn capture_with<T>(x: i32, y: i32, w: i32, h: i32, convert: impl FnOnce(u32,u32,
         // Consume its pixels directly, before dropping the bitmap.
         let bgra = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len);
         for px in bgra.chunks_exact_mut(4) { px[3] = 255; }
+        if hdr {
+            // Keep GDI for SDR monitors, desktop gaps and unavailable capture sessions.
+            let area = RECT { left: x, top: y, right: x.checked_add(w)?, bottom: y.checked_add(h)? };
+            super::hdr::correct(area, bgra);
+        }
         Some(convert(w as u32,h as u32,bgra))
     }
 }
@@ -670,11 +684,11 @@ pub fn collect_visible_window_rects() -> Vec<RECT> {
 
 /// Captures the entire virtual desktop across all monitors. Returns `(virt_x, virt_y, image)`.
 pub fn capture_virtual_screen() -> Option<(i32, i32, CapturedImage)> {
-    virtual_with(capture_rect)
+    virtual_with(capture_still)
 }
 
 pub(super) fn capture_overlay() -> Option<(i32,i32,super::screen::Screen)> {
-    virtual_with(|x,y,w,h| capture_with(x,y,w,h,super::screen::Screen::new))
+    virtual_with(|x,y,w,h| capture_with(x,y,w,h,true,super::screen::Screen::new))
 }
 
 fn virtual_with<T>(capture: impl Fn(i32,i32,i32,i32)->Option<T>) -> Option<(i32,i32,T)> {
@@ -741,7 +755,7 @@ pub fn next_shot_path(prefix: &str, ext: &str) -> PathBuf {
 pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
     let w = (rect.right - rect.left).max(1);
     let h = (rect.bottom - rect.top).max(1);
-    let first = capture_rect(rect.left, rect.top, w, h)?;
+    let first = capture_still(rect.left, rect.top, w, h)?;
 
     let mut orig_pt = POINT::default();
     let had_orig_pt = unsafe { GetCursorPos(&mut orig_pt).is_ok() };
@@ -773,7 +787,7 @@ pub fn capture_scrolling_region(rect: RECT) -> Option<CapturedImage> {
             let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
         }
         std::thread::sleep(Duration::from_millis(240));
-        let Some(next) = capture_rect(rect.left, rect.top, w, h) else {
+        let Some(next) = capture_still(rect.left, rect.top, w, h) else {
             break;
         };
         if next.bgra == prev.bgra {
