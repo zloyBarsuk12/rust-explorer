@@ -266,6 +266,7 @@ pub fn toggle(x: i32, top: i32, bottom: i32, dpi: i32) {
         POPUP.store(0, Release);
     });
 }
+pub fn open_monitor(){ show(None) }
 fn show(selection: Option<(usize, u64)>) {
     let Some(g) = INSTANCE.lock().ok().and_then(|s| s.clone()) else {
         return;

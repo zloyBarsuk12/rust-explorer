@@ -21,7 +21,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    ReleaseCapture, SetCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -29,7 +29,7 @@ use crate::fan_control::{
     create_fan_popover, get_snapshot, toggle_fan_popover, update_fan_popover_settings,
 };
 use crate::icons::{
-    detect_bgra32_badge_vs_bases, draw_file_icon, draw_folder_icon, draw_gamepad_icon,
+    detect_bgra32_badge_vs_bases, draw_folder_icon, draw_gamepad_icon,
     draw_gear_icon, draw_headset_icon, draw_keyboard_icon, draw_mouse_icon, draw_search_icon,
     draw_speaker_icon, draw_wifi_icon, hash_bgra32, hicon_overlay_to_d2d_bitmap,
     hicon_to_d2d_bitmap, hicon_to_d2d_bitmap_sized, render_hicon_bgra32, IconBgra32,
@@ -947,18 +947,10 @@ struct TaskHit {
     action: TaskAction,
 }
 
-// ---------------- START MENU V2 ----------------
-
-#[derive(Clone)]
+mod start;
+#[derive(Clone,PartialEq)]
 enum StartAction {
-    LaunchApp(PathBuf),
-    OpenDir(PathBuf),
-    OpenDesktop,
-    OpenDownloads,
-    OpenShots,
-    OpenUri(&'static str),
-    LaunchPowerShell,
-    OpenSettings,
+    Entry(usize), Tab(usize), More, Category, Do(usize),
     PowerLock,
     PowerSleep,
     PowerHibernate,
@@ -986,8 +978,7 @@ struct StartMenuState {
     loaded_theme: Option<ThemeId>,
     loaded_font_scale: f32,
     icon_cache: HashMap<isize, ID2D1Bitmap>,
-    apps: Vec<StartAppEntry>,
-    filtered: Vec<usize>,
+    menu: start::Menu,
     query: String,
     scroll_y: f32,
     selected_idx: usize,
@@ -1524,9 +1515,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
     let init_scale = (init_dpi / 96.0).max(1.0);
     let fs = settings.font_scale.clamp(0.85, 1.50);
 
-    // 1. Start Menu V2 Window
-    let apps = scan_start_menu_apps();
-    let filtered: Vec<usize> = (0..apps.len()).collect();
+    // Start catalogue is requested on first open.
     let username = std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string());
     let sm_state = Box::new(StartMenuState {
         hwnd: HWND::default(),
@@ -1538,8 +1527,7 @@ pub fn create_taskbar(main_hwnd: HWND, settings: &AppSettings) -> Result<HWND> {
         loaded_theme: None,
         loaded_font_scale: fs,
         icon_cache: HashMap::with_capacity(48),
-        apps,
-        filtered,
+        menu: Default::default(),
         query: String::new(),
         scroll_y: 0.0,
         selected_idx: 0,
@@ -4606,21 +4594,6 @@ impl CalendarState {
 // ---------------- START MENU V2 RENDER ----------------
 
 impl StartMenuState {
-    fn apply_query(&mut self) {
-        self.filtered.clear();
-        if self.query.is_empty() {
-            self.filtered.extend(0..self.apps.len());
-        } else {
-            let q = self.query.to_lowercase();
-            for (i, a) in self.apps.iter().enumerate() {
-                if a.lower_name.contains(&q) {
-                    self.filtered.push(i);
-                }
-            }
-        }
-        self.scroll_y = 0.0;
-        self.selected_idx = 0;
-    }
 
     fn ensure_target(&mut self) -> Result<()> {
         if self.target.is_none() {
@@ -4636,8 +4609,8 @@ impl StartMenuState {
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: self.hwnd,
                 pixelSize: D2D_SIZE_U {
-                    width: ((START_W as f32) * scale).round() as u32,
-                    height: ((START_H as f32) * scale).round() as u32,
+                    width: (self.menu.width * scale).round() as u32,
+                    height: (self.menu.height * scale).round() as u32,
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
@@ -4705,8 +4678,8 @@ impl StartMenuState {
         self.hits.clear();
         self.ensure_target()?;
         let target = self.target.as_ref().unwrap().clone();
-        let w = START_W as f32;
-        let h = START_H as f32;
+        let w = self.menu.width;
+        let h = self.menu.height;
 
         let b_card = self.b_card.as_ref().unwrap().clone();
         let b_pill = self.b_pill.as_ref().unwrap().clone();
@@ -4715,14 +4688,13 @@ impl StartMenuState {
         let b_text = self.b_text.as_ref().unwrap().clone();
         let b_muted = self.b_muted.as_ref().unwrap().clone();
         let b_accent = self.b_accent.as_ref().unwrap().clone();
-        let b_ffront = self.b_ffront.as_ref().unwrap().clone();
-        let b_fback = self.b_fback.as_ref().unwrap().clone();
+
         let b_danger = self.b_danger.as_ref().unwrap().clone();
 
         let bold_fmt = self.bold_fmt.clone();
         let small_fmt = self.small_fmt.clone();
         let center_fmt = self.center_fmt.clone();
-        let tiny_fmt = self.tiny_fmt.clone();
+
 
         unsafe {
             target.BeginDraw();
@@ -4738,130 +4710,14 @@ impl StartMenuState {
         }
         draw_search_icon(&target, 30.0, 31.0, &b_accent);
         if self.query.is_empty() {
-            self.draw_str(&target, crate::lang::t("Поиск установленных программ (начните печатать)...","Type to find installed apps…"), &small_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_muted);
+            self.draw_str(&target, crate::lang::t("Поиск программ, папок и окон    ·    = расчёт    ·    @ окна","Search apps and folders    ·    = calculate    ·    @ windows"), &small_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_muted);
         } else {
             let q_caret = format!("{}|", self.query);
             self.draw_str(&target, &q_caret, &bold_fmt, D2D_RECT_F { left: 46.0, top: 14.0, right: w - 24.0, bottom: 48.0 }, &b_text);
         }
 
-        // Two-Column Body: Left = Installed Programs, Right = Places & System
-        let body_top = 58.0;
         let body_bot = h - 54.0;
-        let split_x = 272.0;
-
-        self.draw_str(&target, crate::lang::t("ПРОГРАММЫ","PROGRAMS"), &tiny_fmt, D2D_RECT_F { left: 18.0, top: body_top, right: split_x - 10.0, bottom: body_top + 18.0 }, &b_muted);
-        self.draw_str(&target, crate::lang::t("МЕСТА И СИСТЕМА","PLACES AND SYSTEM"), &tiny_fmt, D2D_RECT_F { left: split_x + 12.0, top: body_top, right: w - 16.0, bottom: body_top + 18.0 }, &b_muted);
-
-        let list_top = body_top + 22.0;
-        let row_h = 34.0;
-
-        // Left scrollable installed apps
-        unsafe {
-            target.PushAxisAlignedClip(&D2D_RECT_F { left: 12.0, top: list_top, right: split_x - 6.0, bottom: body_bot }, D2D1_ANTIALIAS_MODE_ALIASED);
-        }
-
-        let total = self.filtered.len();
-        let first = ((self.scroll_y / row_h).floor() as isize).max(0) as usize;
-        let vis_n = (((body_bot - list_top) / row_h).ceil() as usize) + 2;
-        let end = (first + vis_n).min(total);
-
-        if self.icon_cache.len() > 48 {
-            self.icon_cache.clear();
-        }
-
-        for fi in first..end {
-            let app_idx = self.filtered[fi];
-            let key = app_idx as isize;
-            if !self.icon_cache.contains_key(&key) {
-                let hicon = resolve_shortcut_hicon(&self.apps[app_idx].path);
-                if hicon != 0 {
-                    if let Some(bmp) = unsafe { hicon_to_d2d_bitmap(&target, hicon) } {
-                        self.icon_cache.insert(key, bmp);
-                    }
-                    unsafe {
-                        let _ = DestroyIcon(HICON(hicon as *mut c_void));
-                    }
-                }
-            }
-
-            let y = list_top + (fi as f32) * row_h - self.scroll_y;
-            let r = D2D_RECT_F { left: 14.0, top: y + 1.0, right: split_x - 10.0, bottom: y + row_h - 1.0 };
-            let hit_i = self.hits.len();
-            let is_sel = fi == self.selected_idx || self.hover_hit == Some(hit_i);
-
-            if is_sel {
-                unsafe {
-                    target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 }, &b_soft);
-                }
-            }
-
-            if let Some(bmp) = self.icon_cache.get(&key) {
-                unsafe {
-                    target.DrawBitmap(
-                        bmp,
-                        Some(&D2D_RECT_F { left: 22.0, top: y + 7.0, right: 42.0, bottom: y + 27.0 }),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-            } else {
-                draw_file_icon(&target, 24.0, y + 8.0, 0.9, &b_accent, &b_soft, &b_muted);
-            }
-
-            let app_name = self.apps[app_idx].name.clone();
-            let app_path = self.apps[app_idx].path.clone();
-            self.draw_str(&target, &app_name, &small_fmt, D2D_RECT_F { left: 50.0, top: y, right: r.right - 6.0, bottom: y + row_h }, &b_text);
-
-            if y + row_h > list_top && y < body_bot {
-                self.hits.push(StartHit {
-                    left: r.left,
-                    top: r.top.max(list_top),
-                    right: r.right,
-                    bottom: r.bottom.min(body_bot),
-                    action: StartAction::LaunchApp(app_path),
-                });
-            }
-        }
-
-        unsafe {
-            target.PopAxisAlignedClip();
-            target.DrawLine(D2D_POINT_2F { x: split_x, y: body_top + 4.0 }, D2D_POINT_2F { x: split_x, y: body_bot - 4.0 }, &b_border, 1.0, None);
-        }
-
-        // Right Column: Quick Places & System Tools
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
-        let places: [(&str, StartAction, bool); 8] = [
-            (crate::lang::t("Домашняя папка","Home"), StartAction::OpenDir(home.clone()), true),
-            (crate::lang::t("Рабочий стол","Desktop"), StartAction::OpenDesktop, true),
-            (crate::lang::t("Загрузки","Downloads"), StartAction::OpenDownloads, true),
-            (crate::lang::t("Скриншоты (RustShot)","Screenshots (RustShot)"), StartAction::OpenShots, true),
-            (crate::lang::t("PowerShell Терминал","PowerShell terminal"), StartAction::LaunchPowerShell, false),
-            (crate::lang::t("Параметры Windows","Windows Settings"), StartAction::OpenUri("ms-settings:"), false),
-            (crate::lang::t("Панель управления","Control Panel"), StartAction::OpenUri("control.exe"), false),
-            (crate::lang::t("Настройки Rust Shell","Rust Shell Settings"), StartAction::OpenSettings, false),
-        ];
-
-        let mut py = list_top;
-        for (lbl, act, is_folder) in places {
-            let r = D2D_RECT_F { left: split_x + 10.0, top: py, right: w - 14.0, bottom: py + 32.0 };
-            let hit_i = self.hits.len();
-            unsafe {
-                target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 },
-                    if self.hover_hit == Some(hit_i) { &b_soft } else { &b_pill },
-                );
-            }
-            if is_folder {
-                draw_folder_icon(&target, r.left + 8.0, py + 9.0, 0.78, &b_fback, &b_ffront);
-            } else {
-                draw_gear_icon(&target, r.left + 15.0, py + 16.0, &b_accent);
-            }
-            self.draw_str(&target, lbl, &small_fmt, D2D_RECT_F { left: r.left + 30.0, top: py, right: r.right - 6.0, bottom: py + 32.0 }, &b_text);
-            self.hits.push(StartHit { left: r.left, top: r.top, right: r.right, bottom: r.bottom, action: act });
-            py += 36.0;
-        }
-
+        self.draw_start();
         // Bottom Footer: User Profile + Power Controls + Rollback
         unsafe {
             target.DrawLine(D2D_POINT_2F { x: 14.0, y: body_bot + 4.0 }, D2D_POINT_2F { x: w - 14.0, y: body_bot + 4.0 }, &b_border, 1.0, None);
@@ -5779,6 +5635,10 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
             }
             if wparam.0&4!=0{let _=PostMessageW(state.main_hwnd,crate::window::controls::OPEN,WPARAM(0),LPARAM(0));return LRESULT(0)}
+            if matches!(chosen,Some(TaskAction::ToggleStart)) {
+                start::quick_menu(hwnd);
+                return LRESULT(0);
+            }
             if matches!(chosen,Some(TaskAction::Guard)) {
                 crate::window::open_settings_tab_from_taskbar(state.main_hwnd,1);
                 return LRESULT(0);
@@ -6110,14 +5970,11 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         hide_all_flyouts(state);
                         if !was_vis && !state.start_hwnd.0.is_null() {
                             let sptr = GetWindowLongPtrW(state.start_hwnd, GWLP_USERDATA) as *mut StartMenuState;
-                            if !sptr.is_null() {
-                                (*sptr).query.clear();
-                                (*sptr).apply_query();
-                                (*sptr).pending_power = None;
-                                (*sptr).dpi = state.dpi;
-                            }
-                            let sw_px = ((START_W as f32) * scale).round() as i32;
-                            let sh_px = ((START_H as f32) * scale).round() as i32;
+                            if sptr.is_null(){return LRESULT(0)}
+                            (*sptr).dpi=state.dpi;
+                            (*sptr).prepare_start(hwnd,(sw-20) as f32/scale,(tb_rect.top-20) as f32/scale);
+                            let sw_px = ((*sptr).menu.width * scale).round() as i32;
+                            let sh_px = ((*sptr).menu.height * scale).round() as i32;
                             let sx = (tb_rect.left + (btn_left * scale) as i32).clamp(10, (sw - sw_px - 10).max(10));
                             let sy = (tb_rect.top - sh_px - 10).max(10);
                             let _ = SetWindowPos(state.start_hwnd, HWND_TOPMOST, sx, sy, sw_px, sh_px, SWP_SHOWWINDOW);
@@ -6607,18 +6464,15 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) == 0 {
+            if (wparam.0 & 0xFFFF) == 0 && !state.menu.modal {
                 state.pending_power = None;
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0==25=> {state.tick(); LRESULT(0)}
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as i16) as f32;
-            let list_h = (START_H as f32) - 134.0;
-            let max_s = ((state.filtered.len() as f32) * 34.0 - list_h).max(0.0);
-            state.scroll_y = (state.scroll_y - (delta / 120.0) * 68.0).clamp(0.0, max_s);
-            let _ = InvalidateRect(hwnd, None, false);
+            state.scroll(-2*((wparam.0 >> 16) as i16 as i32).signum());
             LRESULT(0)
         }
         WM_CHAR => {
@@ -6638,33 +6492,7 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u16;
-            if vk == VK_ESCAPE.0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            } else if vk == VK_DOWN.0 && !state.filtered.is_empty() {
-                state.selected_idx = (state.selected_idx + 1).min(state.filtered.len() - 1);
-                let item_bot = (state.selected_idx as f32 + 1.0) * 34.0;
-                let list_h = (START_H as f32) - 134.0;
-                if item_bot > state.scroll_y + list_h {
-                    state.scroll_y = item_bot - list_h;
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-            } else if vk == VK_UP.0 && !state.filtered.is_empty() {
-                state.selected_idx = state.selected_idx.saturating_sub(1);
-                let item_top = (state.selected_idx as f32) * 34.0;
-                if item_top < state.scroll_y {
-                    state.scroll_y = item_top;
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-            } else if vk == VK_RETURN.0 && !state.filtered.is_empty() {
-                let app_idx = state.filtered[state.selected_idx];
-                let path = state.apps[app_idx].path.clone();
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                open_shell_target(&path.to_string_lossy());
-            }
-            LRESULT(0)
-        }
+        WM_KEYDOWN => {state.key(wparam.0 as u16);LRESULT(0)}
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -6681,7 +6509,12 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             LRESULT(0)
         }
+        WM_CAPTURECHANGED=>{state.menu.press=None;LRESULT(0)}
         WM_LBUTTONDOWN => {
+            state.down((lparam.0 & 0xFFFF) as i16 as f32 / scale,((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             let mut act = None;
@@ -6691,6 +6524,11 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     break;
                 }
             }
+            if msg==WM_RBUTTONUP {
+                if let Some(StartAction::Entry(n))=act {state.context(n)}
+                return LRESULT(0)
+            }
+            if !state.up(&act){return LRESULT(0)}
             if let Some(a) = act {
                 match a {
                     StartAction::PowerRestart => {
@@ -6718,47 +6556,7 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 
                 state.pending_power = None;
                 match a {
-                    StartAction::LaunchApp(p) => {
-                        open_shell_target(&p.to_string_lossy());
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    StartAction::OpenShots => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        navigate_from_taskbar(state.main_hwnd, crate::shot::capture::shot_library_root());
-                    }
-                    StartAction::OpenDesktop => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        if let Some(path) = crate::known_folder::desktop() {
-                            navigate_from_taskbar(state.main_hwnd, path);
-                        } else {
-                            open_shell_target("shell:Desktop");
-                        }
-                    }
-                    StartAction::OpenDownloads => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        if let Some(path) = crate::listing::downloads_folder() {
-                            navigate_from_taskbar(state.main_hwnd, path);
-                        } else {
-                            open_shell_target("shell:Downloads");
-                        }
-                    }
-                    StartAction::OpenDir(p) => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        navigate_from_taskbar(state.main_hwnd, p);
-                    }
-                    StartAction::OpenUri(u) => {
-                        open_shell_target(u);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    StartAction::LaunchPowerShell => {
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        let _ = std::process::Command::new("powershell.exe").spawn();
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    StartAction::OpenSettings => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        toggle_settings_from_taskbar(state.main_hwnd);
-                    }
+
                     StartAction::PowerLock => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         lock_pc();
@@ -6775,14 +6573,16 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         trigger_rollback_from_taskbar(state.main_hwnd);
                     }
-                    _ => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
+                    _ => state.click(a),
                 }
             }
             LRESULT(0)
         }
         WM_SHOWWINDOW if wparam.0 == 0 => {
+            let _=KillTimer(hwnd,25);
+            state.menu=Default::default();
+            state.hits.clear();
+            state.query.clear();
             state.target = None;
             state.loaded_theme = None;
             state.icon_cache.clear();

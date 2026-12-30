@@ -7,6 +7,7 @@ macro_rules! local_format {
 }
 mod lang;
 mod guard;
+mod start_index;
 mod desktop_icons;
 mod dropfiles;
 mod selection;

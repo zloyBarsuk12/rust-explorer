@@ -64,6 +64,12 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     }
     TRUE
 }
+pub(crate) fn calculate(s:&str)->Option<String>{find::calc(s)}
+pub(crate) fn start_windows()->Vec<(String,isize)>{
+    let mut rows:Vec<Row>=vec![];
+    unsafe{let _=EnumWindows(Some(collect),LPARAM(std::ptr::addr_of_mut!(rows) as isize));}
+    rows.into_iter().filter_map(|Row(name,a)|if let Action::Switch(h)=a{Some((name,h))}else{None}).collect()
+}
 fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
     let text = raw.trim();
     let q = text.to_lowercase();
@@ -151,13 +157,13 @@ fn results(raw: &str, cancel: &AtomicBool) -> Vec<Row> {
     }
     rows.retain(|row| find::fuzzy(&row.0, &q));
     if !q.is_empty() {
-        for k in ["APPDATA", "ProgramData"] {
-            if let Some(p) = std::env::var_os(k) {
-                let dir = PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs");
-                rows.extend(find::scan(&dir, &q, true, cancel));
-            }
-        }
-        rows.sort_by_key(|r| !r.0.to_lowercase().contains(&q));
+        let mut apps=crate::start_index::tools();
+        apps.retain(|i|!i.path.starts_with('#'));
+        apps.extend(crate::start_index::catalogue().iter().cloned());
+        let mut matches:Vec<_>=crate::start_index::search(&apps,&q,&Default::default()).into_iter()
+            .map(|i|Row(i.name,Action::App(i.path.into()))).collect();
+        matches.append(&mut rows);
+        rows=matches;
     }
     rows.truncate(80);
     rows

@@ -2422,7 +2422,7 @@ pub fn scan_start_menu_apps() -> Vec<StartAppEntry> {
 }
 
 fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<StartAppEntry>) {
-    if depth > 3 || out.len() >= 220 {
+    if depth > 32 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -2430,7 +2430,7 @@ fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<StartAppEntry>) {
     };
     for item in rd.flatten() {
         let path = item.path();
-        if path.is_dir() {
+        if path.is_dir() && item.file_type().is_ok_and(|t|t.is_dir()) {
             collect_shortcuts(&path, depth + 1, out);
         } else if let Some(ext) = path.extension() {
             if ext.eq_ignore_ascii_case("lnk") {
