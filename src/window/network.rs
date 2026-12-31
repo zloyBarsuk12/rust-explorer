@@ -1,5 +1,10 @@
 use super::*;
+mod drive;
 pub(super) mod ftp;
+static DETACHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn detaching() -> bool {
+    DETACHING.load(std::sync::atomic::Ordering::Acquire)
+}
 use crate::lang::t;
 use windows::{
     core::{Result as WinResult, HSTRING},
@@ -23,6 +28,7 @@ pub(super) const DONE: u32 = WM_APP + 133;
 enum Reply {
     Open(PathBuf),
     Mounted(PathBuf),
+    Detached(String),
     Refresh(bool),
     Cancel,
     Error(String),
@@ -79,7 +85,8 @@ fn dialog(hwnd: HWND, action: ContextAction, server: Option<&str>) -> Reply {
             return Reply::Error(e.to_string());
         }
         let result = match action {
-            FtpMount | FtpDisconnect => ftp::dialog(hwnd,action==FtpDisconnect),
+            DetachDrive(letter, kind) => drive::dialog(hwnd, letter, kind),
+            FtpMount | FtpDisconnect => ftp::dialog(hwnd, action == FtpDisconnect),
             MapDrive | DisconnectDrive => {
                 let map = action == MapDrive;
                 let code = if map {
@@ -119,14 +126,28 @@ pub(super) fn start(
         );
         return;
     }
+    let removing = matches!(
+        action,
+        ContextAction::DetachDrive(..) | ContextAction::FtpDisconnect
+    );
+    if removing {
+        DETACHING.store(true, Ordering::Release);
+        state.watch_gen.fetch_add(1, Ordering::SeqCst);
+        state.show_toast(hwnd, t("Проверка подключения…", "Checking drive…"));
+    }
     let raw = hwnd.0 as isize;
     if std::thread::Builder::new()
         .name("network-dialog".into())
         .spawn(move || {
+            // The folder watcher releases its handle within 700 ms.
+            if removing {
+                std::thread::sleep(std::time::Duration::from_millis(750));
+            }
             let owner = HWND(raw as *mut _);
             let reply = dialog(owner, action, server.as_deref());
             *ANSWER.lock().unwrap() = Some(reply);
             if unsafe { PostMessageW(owner, DONE, WPARAM(0), LPARAM(0)) }.is_err() {
+                DETACHING.store(false, Ordering::Release);
                 ANSWER.lock().unwrap().take();
                 BUSY.store(false, Ordering::Release);
             }
@@ -134,6 +155,9 @@ pub(super) fn start(
         .is_err()
     {
         BUSY.store(false, Ordering::Release);
+        if DETACHING.swap(false, Ordering::AcqRel) {
+            state.start_dir_watcher(state.pane().saved_path.clone())
+        }
         state.show_toast(
             hwnd,
             t("Не удалось открыть окно сети", "Cannot open network dialog"),
@@ -146,11 +170,45 @@ pub(super) fn finish(state: &mut AppState, hwnd: HWND) {
         return;
     };
     BUSY.store(false, std::sync::atomic::Ordering::Release);
+    let removing = DETACHING.swap(false, std::sync::atomic::Ordering::AcqRel);
     match answer {
+        Reply::Detached(letters) => {
+            crate::listing::clear_drive_cache();
+            NETWORK_DRIVES_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+            spawn_async_drives_refresh(hwnd);
+            for ti in 0..state.tabs.len() {
+                for pi in 0..2 {
+                    let path = &state.tabs[ti].panes[pi].saved_path;
+                    if crate::listing::extract_drive_letter(path)
+                        .is_some_and(|l| letters.contains(l))
+                    {
+                        state.request_pane_load(
+                            ti,
+                            pi,
+                            PathBuf::from(THIS_PC_SENTINEL),
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+            state.show_toast(
+                hwnd,
+                format!(
+                    "{} · {}",
+                    t("Отключено", "Disconnected"),
+                    letters
+                        .chars()
+                        .map(crate::listing::Detach::letter)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
         Reply::Mounted(p) => {
             NETWORK_DRIVES_CHANGED.store(true, std::sync::atomic::Ordering::Release);
             spawn_async_drives_refresh(hwnd);
-            state.navigate_active(p,true);
+            state.navigate_active(p, true);
         }
         Reply::Open(p) => state.navigate_active(p, true),
         Reply::Refresh(map) => {
@@ -165,8 +223,21 @@ pub(super) fn finish(state: &mut AppState, hwnd: HWND) {
                 },
             );
         }
-        Reply::Error(e) => state.show_toast(hwnd, format!("{} · {e}", t("Сеть", "Network"))),
+        Reply::Error(e) => state.show_toast(
+            hwnd,
+            format!(
+                "{} · {e}",
+                if removing {
+                    t("Диски", "Drives")
+                } else {
+                    t("Сеть", "Network")
+                }
+            ),
+        ),
         Reply::Cancel => {}
+    }
+    if removing && !state.pane().loading {
+        state.start_dir_watcher(state.pane().saved_path.clone());
     }
 }
 

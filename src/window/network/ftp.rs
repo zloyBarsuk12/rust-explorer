@@ -97,6 +97,17 @@ struct Settings {
     letter: char,
     mode: usize,
     readonly: bool,
+    pasv: bool,
+    ca: String,
+}
+fn saved_cert(host: &str, port: u16) -> Option<PathBuf> {
+    // Scoped to the exact endpoint. Never add anything to Windows' trusted roots.
+    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
+    let p = PathBuf::from(crate::lang::base()?)
+        .join("rust-explorer")
+        .join("ftp-certs")
+        .join(format!("{ip}-{port}.pem"));
+    p.is_file().then_some(p)
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
@@ -126,20 +137,39 @@ impl Settings {
     }
     fn client(&self, pass: &str) -> Result<Command> {
         let mut c = command()?;
-        c.env("RCLONE_CONFIG_RX_TYPE", "ftp")
-            .env("RCLONE_CONFIG_RX_HOST", &self.host)
-            .env("RCLONE_CONFIG_RX_USER", &self.user)
-            .env("RCLONE_CONFIG_RX_PORT", self.port.to_string())
-            .env("RCLONE_CONFIG_RX_PASS", pass)
-            .env(
-                "RCLONE_CONFIG_RX_EXPLICIT_TLS",
-                if self.mode == 0 { "true" } else { "false" },
-            )
-            .env(
-                "RCLONE_CONFIG_RX_TLS",
-                if self.mode == 1 { "true" } else { "false" },
-            )
-            .args(["--contimeout=8s", "--retries=1", "--low-level-retries=1"]);
+        let cert = if self.ca.is_empty() {
+            saved_cert(&self.host, self.port)
+        } else {
+            Some(PathBuf::from(&self.ca))
+        };
+        if let Some(path) = cert.filter(|_| self.mode != 2) {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(t(
+                    "Укажите полный путь к сертификату PEM",
+                    "Specify the absolute PEM file path",
+                )
+                .into());
+            }
+            c.arg("--ca-cert").arg(path);
+        }
+        c.env(
+            "RCLONE_CONFIG_RX_DISABLE_EPSV",
+            if self.pasv { "true" } else { "false" },
+        )
+        .env("RCLONE_CONFIG_RX_TYPE", "ftp")
+        .env("RCLONE_CONFIG_RX_HOST", &self.host)
+        .env("RCLONE_CONFIG_RX_USER", &self.user)
+        .env("RCLONE_CONFIG_RX_PORT", self.port.to_string())
+        .env("RCLONE_CONFIG_RX_PASS", pass)
+        .env(
+            "RCLONE_CONFIG_RX_EXPLICIT_TLS",
+            if self.mode == 0 { "true" } else { "false" },
+        )
+        .env(
+            "RCLONE_CONFIG_RX_TLS",
+            if self.mode == 1 { "true" } else { "false" },
+        )
+        .args(["--contimeout=8s", "--retries=1", "--low-level-retries=1"]);
         Ok(c)
     }
 }
@@ -189,12 +219,45 @@ fn connect(s: Settings) -> Result<PathBuf> {
     let mut probe = s
         .client(&pass)?
         .args(["lsf", "rx:", "--max-depth=1", "--timeout=12s"])
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(err)?;
+    let mut pipe = probe.stderr.take().unwrap();
+    // Drain in parallel. Never show or persist remote error strings or credentials.
+    let diagnostic = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut b = [0; 8192];
+        let mut n = 0;
+        while n < b.len() {
+            match pipe.read(&mut b[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => n += count,
+            }
+        }
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        let msg = String::from_utf8_lossy(&b[..n]).to_ascii_lowercase();
+
+        if msg.contains("x509:") || msg.contains("certificate") {
+            Some(t(
+                "Сертификат FTPS не прошёл проверку. Сверьте адрес и доверенный сертификат PEM.",
+                "FTPS certificate rejected. Check host and trusted PEM file.",
+            ))
+        } else if msg.contains("530 ") {
+            Some(t(
+                "FTP отклонил логин или пароль",
+                "FTP rejected credentials",
+            ))
+        } else {
+            None
+        }
+    });
     let start = Instant::now();
     loop {
         if let Some(status) = probe.try_wait().map_err(err)? {
             if !status.success() {
+                if let Ok(Some(message)) = diagnostic.join() {
+                    return Err(message.into());
+                }
                 return Err(t(
                     "Сервер не открыл каталог. Проверьте адрес, порт, TLS и данные входа",
                     "Cannot list folder. Check server, port, TLS and credentials",
@@ -278,7 +341,7 @@ pub(crate) fn managed(path: &std::path::Path) -> bool {
     list.iter()
         .any(|(l, _)| *l == disk.to_ascii_uppercase() as char)
 }
-fn disconnect(letter: char) -> Result<()> {
+pub(super) fn disconnect(letter: char) -> Result<()> {
     let mut list = MOUNTS.lock().unwrap();
     let i = list
         .iter()
@@ -308,6 +371,29 @@ const USER: i32 = 103;
 const PASSWORD: i32 = 104;
 const DRIVE: i32 = 105;
 const READONLY: i32 = 106;
+const PASSIVE: i32 = 107;
+const CERT: i32 = 108;
+const PICK: i32 = 109;
+unsafe fn choose_ca(h: HWND) -> windows::core::Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    d.SetOptions(
+        d.GetOptions()?
+            | FOS_DONTADDTORECENT
+            | FOS_FORCEFILESYSTEM
+            | FOS_NOCHANGEDIR
+            | FOS_FILEMUSTEXIST,
+    )?;
+    d.SetTitle(&HSTRING::from(t(
+        "Доверенный сертификат FTPS (PEM)",
+        "Trusted FTPS certificate (PEM)",
+    )))?;
+    d.Show(h)?;
+    let p = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+    let result = SetDlgItemTextW(h, CERT, p);
+    CoTaskMemFree(Some(p.0.cast()));
+    result
+}
 struct Form {
     remove: bool,
     letters: Vec<char>,
@@ -324,7 +410,7 @@ fn template(remove: bool) -> Vec<u32> {
         0,
         0,
         290,
-        if remove { 119 } else { 233 },
+        if remove { 119 } else { 273 },
         0,
         0,
     ];
@@ -379,12 +465,28 @@ fn template(remove: bool) -> Vec<u32> {
             READONLY,
             t("Только чтение", "Read only"),
             0x10003,
-            12,
+            184,
             126,
-            262,
+            96,
             15,
         );
-        item(label,-1,t("Пароль не сохраняется. Диск доступен до выхода из Rust Explorer. Для передачи файлов дождитесь завершения копирования.","Password is not saved. The drive stays connected until Rust Explorer exits. Wait for transfers to finish."),0,12,148,266,48);
+        item(combo, PASSIVE, "", dropdown, 12, 126, 164, 64);
+        item(
+            label,
+            -1,
+            t(
+                "Доверенный сертификат PEM · необязательно",
+                "Trusted certificate (PEM) · optional",
+            ),
+            0,
+            12,
+            152,
+            266,
+            12,
+        );
+        item(edit, CERT, "", input, 12, 166, 224, 17);
+        item(button, PICK, "…", 0x10000, 240, 165, 38, 19);
+        item(label,-1,t("Пароль не сохраняется. Диск доступен до выхода из Rust Explorer. Для передачи файлов дождитесь завершения копирования.","Password is not saved. The drive stays connected until Rust Explorer exits. Wait for transfers to finish."),0,12,191,266,45);
     } else {
         item(
             label,
@@ -422,7 +524,7 @@ fn template(remove: bool) -> Vec<u32> {
         if remove { 180 } else { 62 },
         130,
     );
-    let bottom = if remove { 86 } else { 200 };
+    let bottom = if remove { 86 } else { 240 };
     item(
         button,
         1,
@@ -494,6 +596,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
             ] {
                 add(h, MODE, s);
             }
+            add(
+                h,
+                PASSIVE,
+                t("Пассивный · авто (EPSV/PASV)", "Passive · auto (EPSV/PASV)"),
+            );
+            add(
+                h,
+                PASSIVE,
+                t("Пассивный · только PASV", "Passive · PASV only"),
+            );
+            SendDlgItemMessageW(h, PASSIVE, CB_SETCURSEL, WPARAM(0), LPARAM(0));
             SendDlgItemMessageW(h, MODE, CB_SETCURSEL, WPARAM(0), LPARAM(0));
             for (id, n) in [(PORT, 5), (HOST, 253), (USER, 255), (PASSWORD, 1024)] {
                 SendDlgItemMessageW(h, id, 0xc5, WPARAM(n), LPARAM(0));
@@ -505,6 +618,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         return 0;
     }
     let id = wp.0 as u16 as i32;
+    if id == PICK {
+        let _ = choose_ca(h);
+        return 1;
+    }
     if id == 2 {
         let _ = EndDialog(h, 0);
         return 1;
@@ -538,6 +655,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
             password: text(h, PASSWORD),
             letter,
             mode: selected(MODE),
+            pasv: selected(PASSIVE) == 1,
+            ca: text(h, CERT).trim().trim_matches('"').to_owned(),
             readonly: SendDlgItemMessageW(h, READONLY, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1,
         };
         if let Err(e) = s.validate() {
@@ -617,7 +736,7 @@ pub(super) fn dialog(h: HWND, remove: bool) -> Reply {
         -1 => Reply::Error(std::io::Error::last_os_error().to_string()),
         0 => Reply::Cancel,
         _ if remove => match disconnect(result as u8 as char) {
-            Ok(()) => Reply::Refresh(false),
+            Ok(()) => Reply::Detached((result as u8 as char).to_string()),
             Err(e) => Reply::Error(e),
         },
         _ => match form.value.map(connect) {
@@ -679,9 +798,16 @@ fn loopback_mount() {
         letter,
         mode: 2,
         readonly: false,
+        pasv: true,
+        ca: String::new(),
     };
     let path = connect(settings).unwrap();
     println!("Mounted {:?}", path);
+    let list = crate::listing::scan_drives_fast();
+    assert_eq!(
+        list.iter().find(|d| d.path == path).and_then(|d| d.detach),
+        Some(crate::listing::Detach::Ftp)
+    );
     assert_eq!(std::fs::read(path.join("read.txt")).unwrap(), data);
     let src = dir.join("Фильм 01.mkv");
     std::fs::write(&src, &data).unwrap();
@@ -711,6 +837,8 @@ fn loopback_mount() {
         letter,
         mode: 2,
         readonly: true,
+        pasv: false,
+        ca: String::new(),
     };
     let path = connect(settings).unwrap();
     assert!(std::fs::write(path.join("forbidden"), "no").is_err());
@@ -734,6 +862,8 @@ fn connection_validation() {
         letter,
         mode: 0,
         readonly: true,
+        pasv: false,
+        ca: String::new(),
     };
     assert!(s.validate().is_ok());
     for name in ["", "ftp://u:p@server", "host:21", "host/folder", "foo\nbar"] {
@@ -770,6 +900,15 @@ fn form_controls() {
             );
             if !remove {
                 assert_eq!(text(h, PORT), "21");
+                assert_eq!(
+                    SendDlgItemMessageW(h, PASSIVE, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0,
+                    2
+                );
+                assert_eq!(
+                    SendDlgItemMessageW(h, PASSIVE, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0,
+                    0
+                );
+                assert!(GetDlgItem(h, CERT).is_ok());
                 assert_eq!(
                     SendDlgItemMessageW(h, MODE, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0,
                     3

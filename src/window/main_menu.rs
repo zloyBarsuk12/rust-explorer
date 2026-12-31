@@ -54,6 +54,7 @@ pub(super) fn main_menu(section: u8, bindings: &str) -> ContextMenuState {
     let key = |k: u8| CommandKey(k as u16, false, false);
     match section {
         0 => {
+            add(t("Отключить или извлечь диск…","Disconnect or eject drive…"),"",PickDetach);
             add(t("Анализ занятого места", "Disk usage"), "", DiskTool(1));
             add(
                 t(
@@ -317,6 +318,7 @@ fn menu_binds_to_commands() {
     for i in 0..10 {
         let m = main_menu(i, "QBCDEGHLPRSTV");
         assert!(m.items.len() > 10);
+        if i==0 {assert!(m.items.iter().any(|item|item.action==PickDetach));}
         if i==9 {
             for action in [BrowseNetwork,NetworkPath,MapDrive,DisconnectDrive,FtpMount,FtpDisconnect] {
                 assert!(m.items.iter().any(|item|item.action==action));

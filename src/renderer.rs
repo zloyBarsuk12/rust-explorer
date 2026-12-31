@@ -148,6 +148,7 @@ pub const TILE_GAP: f32 = 8.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     AnalyzeSpace, DriveHealth, OpenDrive,
+    PickDetach, DetachDrive(char,crate::listing::Detach),
     BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive, FtpMount, FtpDisconnect,
     Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
@@ -1533,6 +1534,13 @@ impl Renderer {
         };
         let sort_r = D2D_RECT_F { left: view_r.left - 80.0, top: cmd_y0, right: view_r.left - 6.0, bottom: cmd_y1 };
 
+        let detach_drive = if on_this_pc {
+            active_pane.selected_vis.and_then(|i|frame.drives.get(i))
+        }else{
+            crate::listing::extract_drive_letter(&active_pane.listing.current_path)
+                .and_then(|l|frame.drives.iter().find(|d|crate::listing::extract_drive_letter(&d.path)==Some(l)))
+        }.and_then(|d|Some((crate::listing::extract_drive_letter(&d.path)?,d.detach?)));
+        let detach_width=if detach_drive.is_some() && sort_r.left>305. {if compact_cmd{86.}else{125.}}else{0.};
         // Left-side command controls: [⊕ Создать] | [Вырезать] [Копировать] [Вставить] [Имя] [В ZIP] [Удалить]
         let menu_r=D2D_RECT_F{left:12.,top:cmd_y0,right:104.,bottom:cmd_y1};
         unsafe{target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:menu_r,radiusX:6.,radiusY:6.},&b_soft);}
@@ -1579,7 +1587,7 @@ impl Renderer {
             } else {
                 (lbl.chars().count() as f32 * 7.6 + 39.0).clamp(58.0, 120.0)
             };
-            if lx + bw > sort_r.left - 8.0 {
+            if lx + bw > sort_r.left - 8.0 - detach_width {
                 break;
             }
             let br = D2D_RECT_F { left: lx, top: cmd_y0, right: lx + bw, bottom: cmd_y1 };
@@ -1612,6 +1620,21 @@ impl Renderer {
                 });
             }
             lx += bw + 4.0;
+        }
+
+        if let Some((letter,kind))=detach_drive.filter(|_|detach_width>0.) {
+            use crate::listing::Detach;
+            let r=D2D_RECT_F{left:sort_r.left-detach_width-4.,right:sort_r.left-8.,top:cmd_y0,bottom:cmd_y1};
+            let caption=if compact_cmd{format!("⏏  {letter}:")}else{
+                let verb=match kind{
+                    Detach::Usb|Detach::Optical=>crate::lang::t("Извлечь","Eject"),
+                    _=>crate::lang::t("Отключить","Disconnect"),
+                };
+                format!("{verb}  {letter}:")
+            };
+            unsafe{target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:r,radiusX:5.,radiusY:5.},&b_pill);}
+            self.draw_str(&target,&caption,&f_csmall,r,&b_accent);
+            hits.push(HitRegion{left:r.left,top:r.top,right:r.right,bottom:r.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::DetachDrive(letter,kind))});
         }
 
         // Right Command Bar Controls

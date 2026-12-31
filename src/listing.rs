@@ -46,8 +46,52 @@ pub struct FileEntry {
     pub modified_secs: u64,
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Detach { Network, Ftp, Optical, Virtual, Usb }
+impl Detach {
+    pub fn label(self)->&'static str {
+        use crate::lang::t;
+        match self {
+            Self::Network=>t("Отключить сетевой диск","Disconnect network drive"),
+            Self::Ftp=>t("Отключить FTP-диск","Disconnect FTP drive"),
+            Self::Optical=>t("Извлечь DVD / ISO","Eject DVD / ISO"),
+            Self::Virtual=>t("Отключить VHD / VHDX","Detach VHD / VHDX"),
+            Self::Usb=>t("Безопасно извлечь USB","Safely eject USB"),
+        }
+    }
+    pub fn letter(l:char)->&'static str{
+        static NAMES:[&str;26]=["A:","B:","C:","D:","E:","F:","G:","H:","I:","J:","K:","L:","M:","N:","O:","P:","Q:","R:","S:","T:","U:","V:","W:","X:","Y:","Z:"];
+        if l.is_ascii_uppercase(){NAMES[l as usize-'A' as usize]}else{""}
+    }
+}
+pub fn clear_drive_cache(){
+    if let Ok(mut c)=last_drive_cache().lock(){c.clear()}
+    if let Ok(mut c)=drive_hw_cache().lock(){c.clear()}
+    if let Ok(mut c)=drive_phys_num_cache().lock(){c.clear()}
+}
+fn detachable(dtype:u32,bus:u32,ftp:bool)->Option<Detach>{
+    match (dtype,bus) {
+        (DRIVE_REMOTE_U32,_)=>Some(if ftp{Detach::Ftp}else{Detach::Network}),
+        (DRIVE_CDROM_U32,_)=>Some(Detach::Optical),
+        (DRIVE_FIXED_U32,15)=>Some(Detach::Virtual),
+        (DRIVE_FIXED_U32,7)|(DRIVE_REMOVABLE_U32,7|0)=>Some(Detach::Usb),
+        _=>None,
+    }
+}
+#[test]
+fn drive_commands_exclude_internal_disks(){
+    for bus in [0,1,3,8,10,11,14,16,17]{assert_eq!(detachable(3,bus,false),None)}
+    assert_eq!(detachable(3,7,false),Some(Detach::Usb));
+    assert_eq!(detachable(2,7,false),Some(Detach::Usb));
+    assert_eq!(detachable(3,15,false),Some(Detach::Virtual));
+    assert_eq!(detachable(5,0,false),Some(Detach::Optical));
+    assert_eq!(detachable(4,0,false),Some(Detach::Network));
+    assert_eq!(detachable(4,0,true),Some(Detach::Ftp));
+}
+
 #[derive(Clone)]
 pub struct DriveInfo {
+    pub detach: Option<Detach>,
     pub label: String,
     pub volume_name: String,
     pub stats: String,
@@ -314,7 +358,7 @@ const DRIVE_REMOTE_U32: u32 = 4;
 const DRIVE_CDROM_U32: u32 = 5;
 const DRIVE_RAMDISK_U32: u32 = 6;
 
-static DRIVE_HW_CACHE: OnceLock<Mutex<HashMap<char, String>>> = OnceLock::new();
+static DRIVE_HW_CACHE: OnceLock<Mutex<HashMap<char, (String,u32)>>> = OnceLock::new();
 static LAST_DRIVE_CACHE: OnceLock<Mutex<HashMap<char, DriveInfo>>> = OnceLock::new();
 static DRIVE_PHYS_NUM_CACHE: OnceLock<Mutex<HashMap<char, Option<u32>>>> = OnceLock::new();
 
@@ -405,7 +449,7 @@ pub fn scan_drives() -> Vec<DriveInfo> {
     scan_drives_impl(true, true).0
 }
 
-fn drive_hw_cache() -> &'static Mutex<HashMap<char, String>> {
+fn drive_hw_cache() -> &'static Mutex<HashMap<char, (String,u32)>> {
     DRIVE_HW_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -494,7 +538,7 @@ fn read_cstr_at(buf: &[u8], offset: u32) -> String {
 
 /// Queries physical storage model + bus type (`NVMe SSD`, `SATA SSD`, `SATA HDD`, `USB`, `RAID`)
 /// using zero-admin (`dwDesiredAccess = 0`) `IOCTL_STORAGE_QUERY_PROPERTY`.
-fn query_device_storage_desc(dev_path: &str) -> Option<(String, String, bool)> {
+fn query_device_storage_desc(dev_path: &str) -> Option<(String, String, bool, u32)> {
     const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
     let wide: Vec<u16> = dev_path.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -631,7 +675,7 @@ fn query_device_storage_desc(dev_path: &str) -> Option<(String, String, bool)> {
         if model.is_empty() && bus_label.is_empty() {
             None
         } else {
-            Some((model, bus_label.to_string(), is_hdd))
+            Some((model, bus_label.to_string(), is_hdd, bus_type))
         }
     }
 }
@@ -696,34 +740,34 @@ fn get_cached_volume_disk_number(letter: char) -> Option<u32> {
     res
 }
 
-fn resolve_drive_hw_summary(letter: char, dtype: u32, fs_name: &str, allow_ioctl: bool) -> String {
+fn resolve_drive_hw_summary(letter: char, dtype: u32, fs_name: &str, allow_ioctl: bool) -> (String,u32) {
     if let Ok(cache) = drive_hw_cache().lock() {
         if let Some(existing) = cache.get(&letter) {
-            if fs_name.is_empty() || existing.contains(fs_name) {
+            if fs_name.is_empty() || existing.0.contains(fs_name) {
                 return existing.clone();
             }
         }
     }
     if dtype == DRIVE_REMOTE_U32 {
-        return if fs_name.is_empty() {
+        return (if fs_name.is_empty() {
             "Сетевой том SMB".to_string()
         } else {
             format!("Сетевой том · {}", fs_name)
-        };
+        },0);
     }
     if dtype == DRIVE_RAMDISK_U32 {
-        return if fs_name.is_empty() {
+        return (if fs_name.is_empty() {
             "RAM-диск".to_string()
         } else {
             format!("RAM-диск · {}", fs_name)
-        };
+        },0);
     }
     if !allow_ioctl || !is_real_harddisk_volume(letter) {
-        return if fs_name.is_empty() {
+        return (if fs_name.is_empty() {
             "Виртуальный / облачный том".to_string()
         } else {
             fs_name.to_string()
-        };
+        },0);
     }
 
     let hw_opt = get_cached_volume_disk_number(letter)
@@ -731,7 +775,8 @@ fn resolve_drive_hw_summary(letter: char, dtype: u32, fs_name: &str, allow_ioctl
         .or_else(|| query_device_storage_desc(&format!(r"\\.\{}:", letter)));
 
     let mut parts: Vec<String> = Vec::with_capacity(3);
-    if let Some((model, bus, is_hdd)) = hw_opt {
+    let bus_id=hw_opt.as_ref().map_or(0,|v|v.3);
+    if let Some((model, bus, is_hdd,_)) = hw_opt {
         set_drive_hdd_bit(letter, is_hdd);
         if !model.is_empty() {
             parts.push(model);
@@ -746,10 +791,10 @@ fn resolve_drive_hw_summary(letter: char, dtype: u32, fs_name: &str, allow_ioctl
     let summary = parts.join(" · ");
     if !summary.is_empty() {
         if let Ok(mut cache) = drive_hw_cache().lock() {
-            cache.insert(letter, summary.clone());
+            cache.insert(letter, (summary.clone(),bus_id));
         }
     }
-    summary
+    (summary,bus_id)
 }
 
 fn query_fast_volume_meta(wide_root: &[u16], dtype: u32) -> (String, String) {
@@ -833,6 +878,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
             if is_floppy {
                 continue;
             }
+            let ftp=dtype==DRIVE_REMOTE_U32 && crate::window::ftp_drive(Path::new(&root_str));
+            let bus = 0;
             if dtype == DRIVE_REMOTE_U32 {
                 has_remote = true;
             }
@@ -841,7 +888,9 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
             if !include_local_io || (dtype == DRIVE_REMOTE_U32 && !include_remote_io) {
                 if let Ok(cache) = last_drive_cache().lock() {
                     if let Some(cached) = cache.get(&letter) {
-                        out.push(cached.clone());
+                        let mut drive=cached.clone();
+                        if dtype==DRIVE_REMOTE_U32 {drive.detach=detachable(dtype,0,ftp);}
+                        out.push(drive);
                         continue;
                     }
                 }
@@ -852,6 +901,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     _ => "Локальный диск",
                 };
                 out.push(DriveInfo {
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name: def_vname.to_string(),
                     stats: if dtype == DRIVE_REMOTE_U32 {
@@ -887,7 +937,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                     let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                     DriveInfo {
-                        label: format!("{}:", letter),
+                        detach: detachable(dtype,bus,ftp),
+                    label: format!("{}:", letter),
                         volume_name: "Сетевой диск".to_string(),
                         stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
                         free_line: format!("Свободно {:.0} ГБ из {:.0} ГБ", free_gb, total_gb),
@@ -898,7 +949,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     }
                 } else {
                     DriveInfo {
-                        label: format!("{}:", letter),
+                        detach: detachable(dtype,bus,ftp),
+                    label: format!("{}:", letter),
                         volume_name: "Сетевой диск".to_string(),
                         stats: "Сеть (нет связи)".to_string(),
                         free_line: "Сетевой ресурс недоступен".to_string(),
@@ -917,7 +969,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
 
             // Background local scan: check if a real physical HDD is spun down BEFORE calling GetVolumeInformationW / GetDiskFreeSpaceExW!
             if dtype == DRIVE_FIXED_U32 && probe_volume_sleeping_bg(letter) {
-                let hw_only = resolve_drive_hw_summary(letter, dtype, "", true);
+                let (hw_only,bus) = resolve_drive_hw_summary(letter, dtype, "", true);
                 set_drive_hdd_bit(letter, true);
                 if let Ok(cache) = last_drive_cache().lock() {
                     if let Some(prev) = cache.get(&letter) {
@@ -931,6 +983,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     }
                 }
                 out.push(DriveInfo {
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name: "Локальный диск".to_string(),
                     stats: "Спящий режим".to_string(),
@@ -948,7 +1001,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
             }
 
             let (volume_name, fs_name) = query_fast_volume_meta(&wide, dtype);
-            let hw_info = resolve_drive_hw_summary(letter, dtype, &fs_name, true);
+            let (hw_info,bus) = resolve_drive_hw_summary(letter, dtype, &fs_name, true);
             let mut free_avail = 0u64;
             let mut total = 0u64;
             let mut total_free = 0u64;
@@ -967,6 +1020,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                 let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                 let info = DriveInfo {
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name,
                     stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
@@ -982,6 +1036,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 out.push(info);
             } else if dtype == DRIVE_FIXED_U32 || dtype == DRIVE_RAMDISK_U32 {
                 out.push(DriveInfo {
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name,
                     stats: "—".to_string(),

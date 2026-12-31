@@ -1322,7 +1322,7 @@ impl AppState {
     }
 
     fn start_dir_watcher(&self, dir: PathBuf) {
-        if self.main_hwnd.0.is_null() {
+        if self.main_hwnd.0.is_null() || network::detaching() {
             return;
         }
         let gen = self.watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1703,7 +1703,7 @@ impl AppState {
     ) where
         F: FnOnce(u64, Arc<FileOpProgress>) -> AsyncFileOpOutcome + Send + 'static,
     {
-        if self.active_file_op.is_some() || (self.update_checking && self.pending_release.is_some()) {
+        if self.active_file_op.is_some() || network::detaching() || (self.update_checking && self.pending_release.is_some()) {
             self.show_toast(
                 hwnd,
                 "Дождитесь завершения текущей операции (или нажмите «Отмена»)",
@@ -1916,6 +1916,12 @@ impl AppState {
         }
     }
 
+    fn detach_item(d:&DriveInfo)->Option<ContextMenuItem>{
+        let kind=d.detach?;
+        let letter=crate::listing::extract_drive_letter(&d.path)?;
+        Some(ContextMenuItem{label:kind.label(),shortcut:crate::listing::Detach::letter(letter),
+            danger:false,separator_above:false,action:ContextAction::DetachDrive(letter,kind)})
+    }
     fn open_context_menu(&mut self, lx: f32, ly: f32, target: Option<(PathBuf, bool)>) {
         let has_clip = clipboard_has_files();
         let mut items = Vec::with_capacity(14);
@@ -1924,6 +1930,9 @@ impl AppState {
             let drive=path.is_absolute() && path.parent().is_none();
             items.push(ContextMenuItem { label: crate::lang::t("Анализ занятого места","Disk usage"), shortcut: "", danger: false, separator_above: false, action: ContextAction::AnalyzeSpace });
             if drive {
+                if let Some(d)=self.drives.iter().find(|d|d.path==*path){
+                    if let Some(item)=Self::detach_item(d){items.insert(0,item);items[1].separator_above=true;}
+                }
                 if has_clip {
                     items.push(ContextMenuItem { label: crate::lang::t("Вставить на диск","Paste into drive"), shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
                 }
@@ -2028,6 +2037,14 @@ impl AppState {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
+            ContextAction::PickDetach=>{
+                let items=self.drives.iter().filter_map(Self::detach_item).collect::<Vec<_>>();
+                if items.is_empty(){self.show_toast(hwnd,crate::lang::t("Нет дисков для отключения","No drives to disconnect"))}
+                else{self.context_menu=Some(ContextMenuState{x:18.,y:HEADER_TOTAL_H,target_path:None,target_is_dir:false,items,hover_idx:None});}
+            }
+            ContextAction::DetachDrive(_,_) if self.active_file_op.is_some() || self.jobs.len()!=0 =>
+                self.show_toast(hwnd,crate::lang::t("Дождитесь завершения операций","Wait for transfers to finish")),
+            ContextAction::DetachDrive(_,_)=>network::start(self,hwnd,act,None),
             ContextAction::FtpDisconnect if self.active_file_op.is_some() => self.show_toast(hwnd, crate::lang::t("Дождитесь завершения операции","Wait for transfers to finish")),
             ContextAction::FtpMount | ContextAction::FtpDisconnect | ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
             ContextAction::NetworkPath => {
@@ -3849,6 +3866,8 @@ unsafe fn wnd_proc_inner(
         WM_DEVICECHANGE => {
             // Auto-refresh drive list asynchronously when a USB flash drive / external SSD is plugged or unplugged
             if wparam.0 == 0x8000 || wparam.0 == 0x8004 {
+                crate::listing::clear_drive_cache();
+                NETWORK_DRIVES_CHANGED.store(true,Ordering::Release);
                 spawn_async_drives_refresh(hwnd);
             }
             LRESULT(0)
