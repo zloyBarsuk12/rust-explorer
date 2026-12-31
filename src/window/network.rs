@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod ftp;
 use crate::lang::t;
 use windows::{
     core::{Result as WinResult, HSTRING},
@@ -21,6 +22,7 @@ use windows::{
 pub(super) const DONE: u32 = WM_APP + 133;
 enum Reply {
     Open(PathBuf),
+    Mounted(PathBuf),
     Refresh(bool),
     Cancel,
     Error(String),
@@ -77,6 +79,7 @@ fn dialog(hwnd: HWND, action: ContextAction, server: Option<&str>) -> Reply {
             return Reply::Error(e.to_string());
         }
         let result = match action {
+            FtpMount | FtpDisconnect => ftp::dialog(hwnd,action==FtpDisconnect),
             MapDrive | DisconnectDrive => {
                 let map = action == MapDrive;
                 let code = if map {
@@ -144,6 +147,11 @@ pub(super) fn finish(state: &mut AppState, hwnd: HWND) {
     };
     BUSY.store(false, std::sync::atomic::Ordering::Release);
     match answer {
+        Reply::Mounted(p) => {
+            NETWORK_DRIVES_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+            spawn_async_drives_refresh(hwnd);
+            state.navigate_active(p,true);
+        }
         Reply::Open(p) => state.navigate_active(p, true),
         Reply::Refresh(map) => {
             NETWORK_DRIVES_CHANGED.store(true, std::sync::atomic::Ordering::Release);

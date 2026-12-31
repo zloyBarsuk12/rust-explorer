@@ -148,7 +148,7 @@ pub const TILE_GAP: f32 = 8.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     AnalyzeSpace, DriveHealth, OpenDrive,
-    BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive,
+    BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive, FtpMount, FtpDisconnect,
     Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
     Open,

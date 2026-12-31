@@ -482,6 +482,7 @@ pub(crate) mod integrations;
 mod disks;
 mod main_menu;
 mod network;
+pub(crate) use network::ftp::managed as ftp_drive;
 pub(crate) mod viewer;
 pub(crate) mod controls;
 mod batch;
@@ -2027,7 +2028,8 @@ impl AppState {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
-            ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
+            ContextAction::FtpDisconnect if self.active_file_op.is_some() => self.show_toast(hwnd, crate::lang::t("Дождитесь завершения операции","Wait for transfers to finish")),
+            ContextAction::FtpMount | ContextAction::FtpDisconnect | ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
             ContextAction::NetworkPath => {
                 self.search_focused=false;
                 self.prompt=Some(PromptState{kind:PromptKind::Path,title:crate::lang::t(r"Сеть · \\сервер или \\сервер\папка",r"Network · \\server or \\server\share"),input:r"\\".to_owned()});
@@ -5404,6 +5406,7 @@ unsafe fn wnd_proc_inner(
         WM_DESTROY => {
 
             let _=windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
+            network::ftp::shutdown();
             drop(state.drop_registration.take());
             let _ = KillTimer(hwnd, TIMER_HOTKEY_WATCHDOG);
             let _ = KillTimer(hwnd, TIMER_SETTLE);

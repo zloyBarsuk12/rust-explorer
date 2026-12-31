@@ -244,6 +244,8 @@ pub(super) fn main_menu(section: u8, bindings: &str) -> ContextMenuState {
             add(t("Открыть по имени или IP", "Open by name or IP"), "Ctrl+L", NetworkPath);
             add(t("Подключить сетевой диск…", "Map network drive…"), "", MapDrive);
             add(t("Отключить сетевой диск…", "Disconnect network drive…"), "", DisconnectDrive);
+            add(t("Подключить FTP / FTPS…", "Mount FTP / FTPS…"), "", FtpMount);
+            add(t("Отключить FTP-диск…", "Disconnect FTP drive…"), "", FtpDisconnect);
         }
         _ => {
             add(
@@ -316,7 +318,7 @@ fn menu_binds_to_commands() {
         let m = main_menu(i, "QBCDEGHLPRSTV");
         assert!(m.items.len() > 10);
         if i==9 {
-            for action in [BrowseNetwork,NetworkPath,MapDrive,DisconnectDrive] {
+            for action in [BrowseNetwork,NetworkPath,MapDrive,DisconnectDrive,FtpMount,FtpDisconnect] {
                 assert!(m.items.iter().any(|item|item.action==action));
             }
         }

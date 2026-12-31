@@ -1712,6 +1712,9 @@ pub fn copy_or_move_paths_with_progress(
         };
     }
 
+    // Network providers may acknowledge close before FTP has committed the upload.
+    // Allow a server-side rename but never delete a source after an unconfirmed upload.
+    let to_ftp = is_move && crate::window::ftp_drive(dest_dir);
     // 2. Fast same-volume `rename` pass for moves (`Ctrl+X` / `F6` on the same SSD takes <0.5ms!)
     let mut completed = 0usize;
     let mut need_stream: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
@@ -1727,6 +1730,9 @@ pub fn copy_or_move_paths_with_progress(
         if is_move && transfer::rename_exclusive(&src, &dst) {
             crate::history::transfer(&src,&dst,true);
             completed += 1;
+        } else if to_ftp {
+            partial_errors += 1;
+            first_error.get_or_insert_with(|| crate::lang::t("На FTP используйте копирование (F5). Удалите оригинал после проверки загрузки", "Use Copy (F5) for FTP. Verify the upload before deleting the original").to_string());
         } else {
             need_stream.push((src, dst, is_dir));
         }
