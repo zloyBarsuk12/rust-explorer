@@ -92,6 +92,7 @@ fn drive_commands_exclude_internal_disks(){
 #[derive(Clone)]
 pub struct DriveInfo {
     pub detach: Option<Detach>,
+    pub alias_key: Option<String>,
     pub label: String,
     pub volume_name: String,
     pub stats: String,
@@ -836,9 +837,11 @@ fn query_fast_volume_meta(wide_root: &[u16], dtype: u32) -> (String, String) {
 
 /// Timeout-protected `GetDiskFreeSpaceExW` for `DRIVE_REMOTE` mapped SMB shares (1.5s cap)
 /// so disconnected office shares when running at home without VPN never stall for 60–180s!
-fn query_remote_space_with_timeout(root_str: String) -> Option<(u64, u64)> {
+fn query_remote_space_with_timeout(root_str: String,letter:char,ftp:bool) -> (Option<(u64,u64)>,Option<String>) {
+    let (key_tx,key_rx)=std::sync::mpsc::sync_channel(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
+        let _=key_tx.send(crate::window::remote_key(letter,ftp));
         let wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
         let mut free_avail = 0u64;
         let mut total = 0u64;
@@ -858,7 +861,8 @@ fn query_remote_space_with_timeout(root_str: String) -> Option<(u64, u64)> {
         };
         let _ = tx.send(res);
     });
-    rx.recv_timeout(Duration::from_millis(1500)).ok().flatten()
+    let space=rx.recv_timeout(Duration::from_millis(1500)).ok().flatten();
+    (space,key_rx.try_recv().ok().flatten())
 }
 
 fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<DriveInfo>, bool) {
@@ -901,6 +905,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     _ => "Локальный диск",
                 };
                 out.push(DriveInfo {
+                    alias_key: None,
                     detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name: def_vname.to_string(),
@@ -928,8 +933,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
 
             // Remote SMB share with strict 1.5s timeout guard
             if dtype == DRIVE_REMOTE_U32 {
-                let info = if let Some((total, total_free)) =
-                    query_remote_space_with_timeout(root_str.clone())
+                let (space,alias_key)=query_remote_space_with_timeout(root_str.clone(),letter,ftp);
+                let mut info = if let Some((total, total_free)) = space
                 {
                     let used = total.saturating_sub(total_free);
                     let total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -937,7 +942,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                     let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                     DriveInfo {
-                        detach: detachable(dtype,bus,ftp),
+                        alias_key: None,
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                         volume_name: "Сетевой диск".to_string(),
                         stats: format!("{:.0} / {:.0} ГБ", used_gb, total_gb),
@@ -949,7 +955,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     }
                 } else {
                     DriveInfo {
-                        detach: detachable(dtype,bus,ftp),
+                        alias_key: None,
+                    detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                         volume_name: "Сетевой диск".to_string(),
                         stats: "Сеть (нет связи)".to_string(),
@@ -960,6 +967,8 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                         used_ratio: 0.05,
                     }
                 };
+                info.alias_key=alias_key;
+                if ftp {info.volume_name="FTP".into();info.hw_info="FTP / FTPS".into();}
                 if let Ok(mut cache) = last_drive_cache().lock() {
                     cache.insert(letter, info.clone());
                 }
@@ -983,6 +992,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     }
                 }
                 out.push(DriveInfo {
+                    alias_key: None,
                     detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name: "Локальный диск".to_string(),
@@ -1020,6 +1030,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
                 let ratio = ((used as f64 / total as f64) as f32).clamp(0.02, 1.0);
                 let info = DriveInfo {
+                    alias_key: None,
                     detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name,
@@ -1036,6 +1047,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 out.push(info);
             } else if dtype == DRIVE_FIXED_U32 || dtype == DRIVE_RAMDISK_U32 {
                 out.push(DriveInfo {
+                    alias_key: None,
                     detach: detachable(dtype,bus,ftp),
                     label: format!("{}:", letter),
                     volume_name,

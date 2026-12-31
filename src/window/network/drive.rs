@@ -33,7 +33,7 @@ fn root(l: char) -> PathBuf {
 fn win(e: WIN32_ERROR) -> String {
     crate::ops::explain_io_error_ru(&std::io::Error::from_raw_os_error(e.0 as i32))
 }
-fn mapping(l: char) -> Result<String> {
+pub(super) fn mapping(l: char) -> Result<String> {
     let mut buf = vec![0u16; 32768];
     let mut n = buf.len() as u32;
     let rc = unsafe {

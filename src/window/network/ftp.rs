@@ -19,7 +19,7 @@ use windows::{
     },
 };
 type Result<T> = std::result::Result<T, String>;
-static MOUNTS: Mutex<Vec<(char, Child)>> = Mutex::new(Vec::new());
+static MOUNTS: Mutex<Vec<(char, Child, String)>> = Mutex::new(Vec::new());
 static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn drives() -> u32 {
     unsafe { GetLogicalDrives() }
@@ -110,6 +110,18 @@ fn saved_cert(host: &str, port: u16) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 impl Settings {
+    fn alias_key(&self) -> String {
+        crate::ops::sha256_bytes_hex(
+            format!(
+                "ftp\0{}\0{}\0{}\0{}",
+                self.mode,
+                self.host.to_lowercase(),
+                self.port,
+                self.user
+            )
+            .as_bytes(),
+        )
+    }
     fn validate(&self) -> Result<()> {
         if self.host.is_empty()
             || self.host.len() > 253
@@ -208,7 +220,7 @@ fn stop(child: &mut Child) -> Result<()> {
 pub(crate) fn shutdown() {
     CLOSING.store(true, std::sync::atomic::Ordering::Release);
     if let Ok(mut list) = MOUNTS.lock() {
-        for (_, child) in list.iter_mut() {
+        for (_, child, _) in list.iter_mut() {
             let _ = stop(child);
         }
     }
@@ -314,7 +326,7 @@ fn connect(s: Settings) -> Result<PathBuf> {
                 let _ = stop(&mut child);
                 return Err("Closing".into());
             }
-            list.push((s.letter, child));
+            list.push((s.letter, child, s.alias_key()));
             return Ok(root);
         }
         if start.elapsed() > Duration::from_secs(15) {
@@ -337,15 +349,21 @@ pub(crate) fn managed(path: &std::path::Path) -> bool {
         return false;
     };
     let mut list = MOUNTS.lock().unwrap();
-    list.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+    list.retain_mut(|(_, child, _)| matches!(child.try_wait(), Ok(None)));
     list.iter()
-        .any(|(l, _)| *l == disk.to_ascii_uppercase() as char)
+        .any(|(l, _, _)| *l == disk.to_ascii_uppercase() as char)
+}
+pub(super) fn alias_key(letter: char) -> Option<String> {
+    let mut list = MOUNTS.lock().ok()?;
+    list.iter_mut().find_map(|(l, child, key)| {
+        (*l == letter && matches!(child.try_wait(), Ok(None))).then(|| key.clone())
+    })
 }
 pub(super) fn disconnect(letter: char) -> Result<()> {
     let mut list = MOUNTS.lock().unwrap();
     let i = list
         .iter()
-        .position(|(l, _)| *l == letter)
+        .position(|(l, _, _)| *l == letter)
         .ok_or_else(|| t("Нет FTP-диска", "No FTP drive").to_owned())?;
     let child = &mut list[i].1;
     stop(child)?;
@@ -684,8 +702,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
 pub(super) fn dialog(h: HWND, remove: bool) -> Reply {
     let letters = if remove {
         let mut list = MOUNTS.lock().unwrap();
-        list.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
-        list.iter().map(|(l, _)| *l).collect::<Vec<_>>()
+        list.retain_mut(|(_, child, _)| matches!(child.try_wait(), Ok(None)));
+        list.iter().map(|(l, _, _)| *l).collect::<Vec<_>>()
     } else {
         let driver = ["ProgramFiles(x86)", "ProgramFiles"]
             .into_iter()
@@ -817,7 +835,69 @@ fn loopback_mount() {
         crate::ops::copy_or_move_paths_with_progress(std::slice::from_ref(&src), &sub, true, None);
     assert_eq!(denied.completed, 0);
     assert!(src.exists() && denied.first_error.unwrap().contains("FTP"));
-    let result = crate::ops::copy_or_move_paths_with_progress(&[src], &sub, false, None);
+    if std::env::var_os("RX_LARGE").is_some() {
+        use std::io::Read;
+        let large_dir = dir.join("Папка 1");
+        std::fs::create_dir(&large_dir).unwrap();
+        let big = large_dir.join("Тест 01.mkv");
+        let block: Vec<u8> = (0..1_048_576).map(|i| (i % 251) as u8).collect();
+        let mut file = std::fs::File::create_new(&big).unwrap();
+        for _ in 0..3144 {
+            file.write_all(&block).unwrap()
+        }
+        file.write_all(&block[..16385]).unwrap();
+        drop(file);
+        let start = Instant::now();
+        let progress = crate::ops::FileOpProgress::new("test", false);
+        let rep = crate::ops::copy_or_move_paths_with_progress(
+            std::slice::from_ref(&large_dir),
+            &sub,
+            false,
+            Some(&progress),
+        );
+        println!(
+            "Large result {} errors {} {:?}, {:?}, bytes {}",
+            rep.completed,
+            rep.partial_errors,
+            rep.first_error,
+            start.elapsed(),
+            progress
+                .bytes_done
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        let out = dir.join("dest/Папка 1/Тест 01.mkv");
+        let size = std::fs::metadata(&big).unwrap().len();
+        let mut matched = false;
+        if rep.completed == 1 {
+            for _ in 0..50 {
+                if out.metadata().is_ok_and(|m| m.len() == size) {
+                    break;
+                }
+                sleep(Duration::from_millis(100));
+            }
+            if let Ok(mut f) = std::fs::File::open(&out) {
+                let mut buf = vec![0u8; block.len()];
+                matched = f.metadata().unwrap().len() == size
+                    && (0..3144).all(|_| f.read_exact(&mut buf).is_ok() && buf == block)
+                    && f.read_exact(&mut buf[..16385]).is_ok()
+                    && buf[..16385] == block[..16385];
+            }
+        }
+        println!("Large bytes verified {matched}");
+        disconnect(letter).unwrap();
+        drop(_guard);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matched);
+        return;
+    }
+    let mut verify = crate::ops::FileOpProgress::new("test", false);
+    verify.verify = true;
+    let result = crate::ops::copy_or_move_paths_with_progress(
+        std::slice::from_ref(&src),
+        &sub,
+        false,
+        Some(&verify),
+    );
     assert_eq!(result.completed, 1, "{:?}", result.first_error);
     for _ in 0..50 {
         if std::fs::read(dir.join("dest/Фильм 01.mkv")).is_ok_and(|v| v == data) {
@@ -827,6 +907,24 @@ fn loopback_mount() {
     }
     assert_eq!(std::fs::read(dir.join("dest/Фильм 01.mkv")).unwrap(), data);
     println!("Read and copy verified");
+    let empty = dir.join("empty");
+    std::fs::write(&empty, []).unwrap();
+    let result = crate::ops::copy_or_move_paths_with_progress(&[empty], &sub, false, None);
+    assert_eq!(result.completed, 1, "{:?}", result.first_error);
+    assert_eq!(std::fs::metadata(dir.join("dest/empty")).unwrap().len(), 0);
+    std::fs::write(&src, b"another file").unwrap();
+    let result = crate::ops::copy_or_move_paths_with_progress(&[src], &sub, false, None);
+    assert_eq!(result.completed, 1, "{:?}", result.first_error);
+    assert_eq!(std::fs::read(dir.join("dest/Фильм 01.mkv")).unwrap(), data);
+    assert_eq!(
+        std::fs::read(dir.join("dest/Фильм 01 - копия.mkv")).unwrap(),
+        b"another file"
+    );
+    assert!(std::fs::read_dir(dir.join("dest")).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".part")));
     disconnect(letter).unwrap();
     assert!(free(letter));
     let settings = Settings {
@@ -866,6 +964,13 @@ fn connection_validation() {
         ca: String::new(),
     };
     assert!(s.validate().is_ok());
+    let key = s.alias_key();
+    s.letter = 'M';
+    s.password = "new".into();
+    assert_eq!(key, s.alias_key());
+    s.letter = letter;
+    s.user.push('2');
+    assert_ne!(key, s.alias_key());
     for name in ["", "ftp://u:p@server", "host:21", "host/folder", "foo\nbar"] {
         s.host = name.into();
         assert!(s.validate().is_err());

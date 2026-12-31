@@ -334,6 +334,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     pub font_scale: f32,
     pub icon_scale: f32,
+    pub sidebar_width: u16,
+    pub drive_names: std::collections::BTreeMap<String,String>,
     pub show_hidden: bool,
     pub hide_known_extensions: bool,
     pub mark_recent: bool,
@@ -433,6 +435,8 @@ impl Default for AppSettings {
             auto_check_updates: true,
             font_scale: 1.15,
             icon_scale: 1.25,
+            sidebar_width: crate::renderer::SIDEBAR_W as u16,
+            drive_names: Default::default(),
             show_hidden: false,
             hide_known_extensions: false,
             mark_recent: false,
@@ -668,6 +672,13 @@ impl AppSettings {
                             s.icon_scale = val.clamp(0.85, 1.65);
                         }
                     }
+                    "sidebar_width" => if let Ok(width)=v.parse::<u16>(){
+                        s.sidebar_width=width.clamp(168,540);
+                    },
+                    "drive_names" => if let Ok(mut names)=serde_json::from_str::<std::collections::BTreeMap<String,String>>(v){
+                        names.retain(|k,n|k.len()==64 && k.bytes().all(|c|c.is_ascii_hexdigit()) && !n.trim().is_empty() && n.chars().count()<=64 && !n.chars().any(char::is_control));
+                        s.drive_names=names;
+                    },
                     "show_hidden" => s.show_hidden = v == "true",
                     "hide_known_extensions" => s.hide_known_extensions = v == "true",
                     "mark_recent" => s.mark_recent = v == "true",
@@ -896,6 +907,10 @@ impl AppSettings {
             data.push_str(&encoded.join(","));
             data.push('\n');
         }
+        data.push_str(&format!("sidebar_width={}\n",self.sidebar_width));
+        if !self.drive_names.is_empty(){
+            data.push_str(&format!("drive_names={}\n",serde_json::to_string(&self.drive_names).unwrap_or_default()));
+        }
         data
     }
 
@@ -1114,4 +1129,17 @@ fn shortcuts_roundtrip(){
  let parsed=AppSettings::parse_ini(&settings.to_ini_string());
  assert_eq!(parsed.shortcuts,settings.shortcuts);assert_eq!(parsed.launcher_key,75);
  assert_eq!(AppSettings::parse_ini("shortcuts=ABCD").shortcuts,AppSettings::default().shortcuts);
+}
+
+#[test]
+fn sidebar_preferences_roundtrip(){
+    let mut settings=AppSettings::default();
+    assert_eq!(settings.sidebar_width,206);
+    assert_eq!(AppSettings::parse_ini("sidebar_width=9999").sidebar_width,540);
+    let key="f".repeat(64);
+    settings.sidebar_width=331;
+    settings.drive_names.insert(key.clone(),"Архив = FTP | Фото".into());
+    let copy=AppSettings::parse_ini(&settings.to_ini_string());
+    assert_eq!(copy.sidebar_width,331);
+    assert_eq!(copy.drive_names.get(&key),settings.drive_names.get(&key));
 }

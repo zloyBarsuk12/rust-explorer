@@ -82,6 +82,7 @@ enum PromptKind {
     Path,
     Mask,
     Rename(PathBuf),
+    DriveName(String),
     NewFolder,
     NewTextFile,
 }
@@ -458,6 +459,7 @@ struct AppState {
     sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
+    sidebar_drag: Option<(f32,u16)>,
     drag_group: bool,
     drag_file: bool,
     drop_registration: Option<crate::dropfiles::Registration>,
@@ -483,6 +485,7 @@ mod disks;
 mod main_menu;
 mod network;
 pub(crate) use network::ftp::managed as ftp_drive;
+pub(crate) use network::remote_key;
 pub(crate) mod viewer;
 pub(crate) mod controls;
 mod batch;
@@ -894,13 +897,19 @@ impl AppState {
         (self.logical_height() - HEADER_TOTAL_H - STATUS_H - extra).max(32.0)
     }
 
+    fn sidebar_hit(&self,x:f32,y:f32)->bool{
+        let left=self.content_x_bounds().0;
+        left>0. && (x-left).abs()<=5. && y>=HEADER_TOTAL_H && y<self.logical_height()-STATUS_H &&
+            !self.settings_open && self.prompt.is_none() && self.context_menu.is_none() && self.marquee.is_none() && !self.dragging_dual_split
+    }
     fn content_x_bounds(&self) -> (f32, f32) {
         let w = self.logical_width();
         let show_sidebar = !self.sidebar_collapsed && w >= 620.0;
-        let left = if show_sidebar { SIDEBAR_W } else { 0.0 };
+
         let min_for_insp = if self.settings.dual_pane { 1060.0 } else { 820.0 };
         let show_insp = self.settings.show_inspector && w >= min_for_insp && self.inspector_cache.is_some();
         let right = if show_insp { w - INSPECTOR_W } else { w };
+        let left=if show_sidebar {sidebar_width(self.settings.sidebar_width as f32,right,self.settings.dual_pane)}else{0.};
         (left, right.max(left + 80.0))
     }
 
@@ -1932,6 +1941,12 @@ impl AppState {
             if drive {
                 if let Some(d)=self.drives.iter().find(|d|d.path==*path){
                     if let Some(item)=Self::detach_item(d){items.insert(0,item);items[1].separator_above=true;}
+                    if matches!(d.detach,Some(crate::listing::Detach::Network|crate::listing::Detach::Ftp)){
+                        if d.alias_key.as_ref().is_some_and(|k|self.settings.drive_names.contains_key(k)){
+                            items.insert(0,ContextMenuItem{label:crate::lang::t("Сбросить имя диска","Reset drive name"),shortcut:"",danger:false,separator_above:false,action:ContextAction::DriveName(true)});
+                        }
+                        items.insert(0,ContextMenuItem{label:crate::lang::t("Задать имя диска…","Set drive name…"),shortcut:"",danger:false,separator_above:false,action:ContextAction::DriveName(false)});
+                    }
                 }
                 if has_clip {
                     items.push(ContextMenuItem { label: crate::lang::t("Вставить на диск","Paste into drive"), shortcut: "", danger: false, separator_above: false, action: ContextAction::PasteIntoFolder });
@@ -2037,6 +2052,19 @@ impl AppState {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
             ContextAction::Invert=>self.apply_selection(None),
+            ContextAction::DriveName(reset)=>{
+                let key=cm_target.and_then(|(path,_)|self.drives.iter().find(|d|d.path==path)?.alias_key.clone());
+                if let Some(key)=key{
+                    if reset{self.set_drive_name(hwnd,key,"");}
+                    else{
+                        let input=self.settings.drive_names.get(&key).cloned().unwrap_or_default();
+                        self.prompt=Some(PromptState{kind:PromptKind::DriveName(key),title:crate::lang::t("Имя диска в Rust Explorer","Drive name in Rust Explorer"),input});
+                    }
+                }else{
+                    spawn_async_drives_refresh(hwnd);
+                    self.show_toast(hwnd,crate::lang::t("Подключение ещё не определено. Повторите после обновления списка","Waiting for the connection. Retry after refresh"));
+                }
+            }
             ContextAction::PickDetach=>{
                 let items=self.drives.iter().filter_map(Self::detach_item).collect::<Vec<_>>();
                 if items.is_empty(){self.show_toast(hwnd,crate::lang::t("Нет дисков для отключения","No drives to disconnect"))}
@@ -2546,8 +2574,22 @@ impl AppState {
         }
     }
 
+    fn set_drive_name(&mut self,hwnd:HWND,key:String,input:&str){
+        let name:String=input.trim().chars().filter(|c|!c.is_control()).take(64).collect();
+        if name.is_empty(){self.settings.drive_names.remove(&key);}
+        else{self.settings.drive_names.insert(key.clone(),name.clone());}
+        for d in &mut self.drives{
+            if d.alias_key.as_ref()==Some(&key){
+                d.volume_name=if !name.is_empty(){name.clone()}else if d.detach==Some(crate::listing::Detach::Ftp){"FTP".into()}else{crate::lang::t("Сетевой диск","Network drive").into()};
+            }
+        }
+        self.settings.save();
+        self.refresh_inspector();
+        unsafe{let _=InvalidateRect(hwnd,None,false);}
+    }
     fn confirm_prompt(&mut self, hwnd: HWND) {
         let Some(pr) = self.prompt.take() else { return };
+        if let PromptKind::DriveName(key)=pr.kind{self.set_drive_name(hwnd,key,&pr.input);return}
         if matches!(pr.kind,PromptKind::Recipe){unsafe{self.recipe(hwnd,&pr.input)}return}
         if matches!(pr.kind,PromptKind::Clips){unsafe{self.search_clips(hwnd,&pr.input)}return}
         if matches!(pr.kind,PromptKind::Except){
@@ -2583,7 +2625,7 @@ impl AppState {
         };
         let cur_dir = self.pane().listing.current_path.clone();
         match pr.kind {
-            PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except|PromptKind::Clips|PromptKind::Recipe=>return,
+            PromptKind::DriveName(_)|PromptKind::Path|PromptKind::Mask|PromptKind::Space|PromptKind::TabName|PromptKind::Icon(_)|PromptKind::Batch(_)|PromptKind::Except|PromptKind::Clips|PromptKind::Recipe=>return,
             PromptKind::Rename(ref old_path) => {
                 let old_name = old_path
                     .file_name()
@@ -2856,6 +2898,7 @@ pub fn run(
         sidebar_scroll_y: 0.0,
         dual_split: 0.50,
         dragging_dual_split: false,
+        sidebar_drag: None,
         marquee: None,
         hover_paste_armed: false,
         loading_anim_tick: 0,
@@ -3598,6 +3641,11 @@ unsafe fn wnd_proc_inner(
     if state.viewer.is_some(){
         if let Some(result)=viewer::handle(state,hwnd,msg,wparam,lparam){return result;}
     }
+    if state.sidebar_drag.is_some() && (matches!(msg,WM_CANCELMODE|WM_KILLFOCUS|WM_SIZE|WM_DPICHANGED)
+        || (msg==WM_KEYDOWN && wparam.0 as u16==VK_ESCAPE.0)){
+        let _=ReleaseCapture();
+        if msg==WM_KEYDOWN{return LRESULT(0)}
+    }
     if let Some(drag) = state.marquee.as_ref() {
         let invalid = drag.tab != state.tab().id
             || drag.pane != state.active_pane_idx()
@@ -3818,6 +3866,11 @@ unsafe fn wnd_proc_inner(
             if lparam.0 != 0 {
                 let drives = *Box::from_raw(lparam.0 as *mut Vec<DriveInfo>);
                 state.drives = drives;
+                for d in &mut state.drives{
+                    if let Some(name)=d.alias_key.as_ref().and_then(|k|state.settings.drive_names.get(k)){
+                        d.volume_name.clone_from(name);
+                    }else if d.detach==Some(crate::listing::Detach::Ftp){d.volume_name="FTP".into();}
+                }
                 state.clamp_sidebar_scroll();
                 state.refresh_inspector();
                 let _ = InvalidateRect(hwnd, None, false);
@@ -4149,6 +4202,14 @@ unsafe fn wnd_proc_inner(
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
+        WM_SETCURSOR if lparam.0 as u16==HTCLIENT as u16 => {
+            let mut p=POINT::default();
+            if state.sidebar_drag.is_some() || (GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd,&mut p).as_bool()
+                && state.sidebar_hit(p.x as f32/state.scale(),p.y as f32/state.scale())){
+                if let Ok(cursor)=LoadCursorW(None,IDC_SIZEWE){SetCursor(cursor);return LRESULT(1)}
+            }
+            DefWindowProcW(hwnd,msg,wparam,lparam)
+        }
         WM_NCHITTEST => {
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -4378,6 +4439,7 @@ unsafe fn wnd_proc_inner(
                 update_available: state.pending_release.is_some(),
                 notify_hwnd: hwnd,
                 sidebar_collapsed: state.sidebar_collapsed,
+                sidebar_resizing: state.sidebar_drag.is_some(),
                 sidebar_scroll_y: state.sidebar_scroll_y,
                 dual_split: state.dual_split,
                 active_view_mode: state.active_view_mode(),
@@ -4425,7 +4487,7 @@ unsafe fn wnd_proc_inner(
                 };
 
                 let show_sidebar = !state.sidebar_collapsed && state.logical_width() >= 620.0;
-                if show_sidebar && client_lx.is_some_and(|lx| lx >= 0.0 && lx < SIDEBAR_W) {
+                if show_sidebar && client_lx.is_some_and(|lx| lx >= 0.0 && lx < state.content_x_bounds().0) {
                     state.sidebar_scroll_y -= (delta / 120.0) * 66.0;
                     state.clamp_sidebar_scroll();
                     let _ = InvalidateRect(hwnd, None, false);
@@ -4609,6 +4671,12 @@ unsafe fn wnd_proc_inner(
             let lx = phys_x / state.scale();
             let ly = phys_y / state.scale();
 
+            if let Some((offset,_))=state.sidebar_drag{
+                let right=state.content_x_bounds().1;
+                state.settings.sidebar_width=sidebar_width(lx-offset,right,state.settings.dual_pane) as u16;
+                let _=InvalidateRect(hwnd,None,false);
+                return LRESULT(0);
+            }
             if state.dragging_dual_split {
                 let (c_left, c_right) = state.content_x_bounds();
                 let span = (c_right - c_left).max(160.0);
@@ -4728,6 +4796,12 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if let Some((_,old))=state.sidebar_drag.take(){
+                let _=ReleaseCapture();
+                if old!=state.settings.sidebar_width{state.settings.save();}
+                let _=InvalidateRect(hwnd,None,false);
+                return LRESULT(0);
+            }
             if state.dragging_dual_split {
                 state.dragging_dual_split = false;
                 let _ = ReleaseCapture();
@@ -4736,6 +4810,10 @@ unsafe fn wnd_proc_inner(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            if let Some((_,old))=state.sidebar_drag.take(){
+                state.settings.sidebar_width=old;
+                let _=InvalidateRect(hwnd,None,false);
+            }
             if state.dragging_dual_split {
                 state.dragging_dual_split = false;
                 let _ = InvalidateRect(hwnd, None, false);
@@ -4748,6 +4826,14 @@ unsafe fn wnd_proc_inner(
             let lx = phys_x / state.scale();
             let ly = phys_y / state.scale();
 
+            if state.sidebar_hit(lx,ly){
+                SetCapture(hwnd);
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()==hwnd{
+                    state.sidebar_drag=Some((lx-state.content_x_bounds().0,state.settings.sidebar_width));
+                    let _=InvalidateRect(hwnd,None,false);
+                }
+                return LRESULT(0);
+            }
             if state.settings.dual_pane
                 && !state.settings_open
                 && state.context_menu.is_none()
@@ -5204,6 +5290,12 @@ unsafe fn wnd_proc_inner(
                 let phys_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let lx = phys_x / state.scale();
                 let ly = phys_y / state.scale();
+                if state.sidebar_hit(lx,ly){
+                    state.settings.sidebar_width=SIDEBAR_W as u16;
+                    state.settings.save();
+                    let _=InvalidateRect(hwnd,None,false);
+                    return LRESULT(0);
+                }
                 for h in state.hits.iter().rev() {
                     if h.contains(lx, ly) {
                         match h.action {
@@ -5239,7 +5331,7 @@ unsafe fn wnd_proc_inner(
                     let _ = InvalidateRect(hwnd, None, false);
                 } else if ch_code >= 32 {
                     if let Some(ch) = char::from_u32(ch_code) {
-                        if !ch.is_control() {
+                        if !ch.is_control() && (!matches!(pr.kind,PromptKind::DriveName(_)) || pr.input.chars().count()<64) {
                             pr.input.push(ch);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -5358,7 +5450,9 @@ unsafe fn wnd_proc_inner(
                     if let Some(clip) = clipboard_get_text(hwnd) {
                         if let Some(ref mut pr) = state.prompt {
                             if matches!(pr.kind,PromptKind::Path) && (std::path::Path::new(clip.trim().trim_matches('"')).is_absolute() || network::browse_target(&clip).is_some()){pr.input.clear();}
-                            pr.input.push_str(&clip);
+                            if matches!(pr.kind,PromptKind::DriveName(_)){
+                                pr.input.extend(clip.chars().filter(|c|!c.is_control()).take(64usize.saturating_sub(pr.input.chars().count())));
+                            }else{pr.input.push_str(&clip);}
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }

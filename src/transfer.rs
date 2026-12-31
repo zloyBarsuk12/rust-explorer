@@ -118,12 +118,108 @@ unsafe extern "system" fn progress(
     0
 }
 
+// Win32 CopyFileEx can preallocate and issue out-of-order writes. A streaming
+// WinFsp FTP mount only accepts contiguous writes, even for large files.
+fn ftp_upload(src: &Path, dst: &Path, prog: Option<&FileOpProgress>) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = locked(src, false)?;
+    let _ = stamp(&input)?;
+    let size = input.metadata()?.len();
+    let dst = to_long_win_path(dst);
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid()? };
+    let temp = dst.with_file_name(format!("rx-{id:?}.part"));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
+        .open(&temp)?;
+    struct Partial(PathBuf, bool);
+    impl Drop for Partial {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut partial = Partial(temp, false);
+    let cancelled = || -> io::Result<()> {
+        if prog.is_some_and(FileOpProgress::is_cancelled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    let upload = (|| -> io::Result<()> {
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut sent = 0u64;
+        loop {
+            cancelled()?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            sent += n as u64;
+            if let Some(p) = prog {
+                p.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        if sent != size {
+            return Err(io::Error::other("FTP: исходный файл изменился"));
+        }
+        out.flush()?;
+        out.sync_all()
+    })();
+    drop(out);
+    upload?;
+    cancelled()?;
+    if let Some(p) = prog {
+        p.set_current("FTP · проверка загрузки");
+    }
+    if std::fs::metadata(&partial.0)?.len() != size {
+        return Err(io::Error::other("FTP: размер копии не совпадает"));
+    }
+    if prog.is_some_and(|p| p.verify) {
+        use std::io::Seek;
+        input.rewind()?;
+        let mut remote = File::open(&partial.0)?;
+        let mut a = vec![0u8; 256 * 1024];
+        let mut b = vec![0u8; a.len()];
+        loop {
+            cancelled()?;
+            let n = input.read(&mut a)?;
+            if n == 0 {
+                break;
+            }
+            remote.read_exact(&mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Err(io::Error::other("FTP: содержимое копии отличается"));
+            }
+        }
+    }
+    cancelled()?;
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(partial.0.as_os_str()),
+            &HSTRING::from(dst.as_os_str()),
+            MOVE_FILE_FLAGS(0),
+        )?;
+    }
+    partial.1 = true;
+    Ok(())
+}
+
 pub(super) fn copy(
     src: &Path,
     dst: &Path,
     prog: Option<&FileOpProgress>,
     journal: &mut Journal,
 ) -> io::Result<()> {
+    if crate::window::ftp_drive(dst) {
+        if journal.moving {
+            return Err(io::Error::other("На FTP используйте копирование"));
+        }
+        return ftp_upload(src, dst, prog);
+    }
     let verify = prog.is_some_and(|p| p.verify);
     let guard = if journal.moving || verify {
         Some(locked(src, false)?)
@@ -206,4 +302,25 @@ fn verified_copy_with_pause_and_cancel() {
     std::fs::remove_file(a).unwrap();
     std::fs::remove_file(b).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn sequential_upload_cancel_and_no_overwrite() {
+    let dir = std::env::temp_dir().join(format!("rx-upload-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let src = dir.join("src");
+    let dst = dir.join("dst");
+    std::fs::write(&src, b"upload").unwrap();
+    let p = FileOpProgress::new("test", false);
+    p.cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        ftp_upload(&src, &dst, Some(&p)).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::write(&dst, b"keep").unwrap();
+    assert!(ftp_upload(&src, &dst, None).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
 }

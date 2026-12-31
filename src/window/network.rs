@@ -1,5 +1,11 @@
 use super::*;
 mod drive;
+
+pub(crate) fn remote_key(letter:char, ftp:bool)->Option<String>{
+    if ftp {return ftp::alias_key(letter)}
+    let unc=drive::mapping(letter).ok()?;
+    Some(crate::ops::sha256_bytes_hex(format!("smb\0{}",unc.trim_end_matches('\\').to_lowercase()).as_bytes()))
+}
 pub(super) mod ftp;
 static DETACHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) fn detaching() -> bool {

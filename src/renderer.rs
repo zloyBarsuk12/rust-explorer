@@ -65,6 +65,10 @@ pub const PANE_CRUMB_BAR_H: f32 = 28.0;
 pub const PANE_UP_ROW_H: f32 = 28.0;
 pub const STATUS_H: f32 = 26.0;
 pub const SIDEBAR_W: f32 = 206.0;
+pub fn sidebar_width(requested:f32,content_right:f32,dual:bool)->f32{
+    let reserve=if dual {410.0}else{330.0};
+    requested.round().clamp(168.0,(content_right-reserve).clamp(168.0,540.0))
+}
 pub const INSPECTOR_W: f32 = 256.0;
 pub const ROW_H: f32 = 32.0;
 
@@ -148,7 +152,7 @@ pub const TILE_GAP: f32 = 8.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
     AnalyzeSpace, DriveHealth, OpenDrive,
-    PickDetach, DetachDrive(char,crate::listing::Detach),
+    PickDetach, DetachDrive(char,crate::listing::Detach), DriveName(bool),
     BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive, FtpMount, FtpDisconnect,
     Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
@@ -350,6 +354,7 @@ pub struct RenderFrame<'a> {
     pub update_available: bool,
     pub notify_hwnd: HWND,
     pub sidebar_collapsed: bool,
+    pub sidebar_resizing: bool,
     pub sidebar_scroll_y: f32,
     pub dual_split: f32,
     pub active_view_mode: ViewMode,
@@ -1420,7 +1425,7 @@ impl Renderer {
                         .iter()
                         .find(|d| d.label.eq_ignore_ascii_case(&raw_drive))
                     {
-                        *first_lbl = format!("{} ({})", d.volume_name, d.label);
+                        *first_lbl = format!("{}  {}", d.label, d.volume_name);
                     }
                 }
             }
@@ -1740,19 +1745,19 @@ impl Renderer {
         let min_for_insp = if frame.settings.dual_pane { 1060.0 } else { 820.0 };
         let show_insp = frame.settings.show_inspector && w >= min_for_insp && frame.inspector.is_some();
 
-        let content_left = if show_sidebar { SIDEBAR_W } else { 0.0 };
         let content_right = if show_insp { w - INSPECTOR_W } else { w };
+        let content_left=if show_sidebar {sidebar_width(frame.settings.sidebar_width as f32,content_right,frame.settings.dual_pane)} else {0.0};
 
         // Left Navigation Tree (Borderless Mica Surface + 1px hairline)
         if show_sidebar {
             unsafe {
                 target.FillRectangle(
-                    &D2D_RECT_F { left: 0.0, top: body_top, right: SIDEBAR_W, bottom: body_bot },
+                    &D2D_RECT_F { left: 0.0, top: body_top, right: content_left, bottom: body_bot },
                     &b_sidebar,
                 );
                 target.DrawLine(
-                    D2D_POINT_2F { x: SIDEBAR_W, y: body_top },
-                    D2D_POINT_2F { x: SIDEBAR_W, y: body_bot },
+                    D2D_POINT_2F { x: content_left, y: body_top },
+                    D2D_POINT_2F { x: content_left, y: body_bot },
                     &b_border,
                     1.0,
                     None,
@@ -1762,7 +1767,7 @@ impl Renderer {
             let mut sy = body_top + 10.0;
 
             // Top item: `💻 Этот компьютер`
-            let tpc_r = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 30.0 };
+            let tpc_r = D2D_RECT_F { left: 8.0, top: sy, right: content_left - 8.0, bottom: sy + 30.0 };
             if on_this_pc {
                 unsafe {
                     target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tpc_r, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
@@ -1791,7 +1796,7 @@ impl Renderer {
                 &target,
                 crate::lang::t("Этот компьютер","This PC"),
                 if on_this_pc { &f_bold } else { &f_small },
-                D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 30.0 },
+                D2D_RECT_F { left: 44.0, top: sy, right: content_left - 12.0, bottom: sy + 30.0 },
                 &b_text,
             );
             hits.push(HitRegion {
@@ -1804,7 +1809,7 @@ impl Renderer {
             });
             sy += 34.0;
 
-            let net = D2D_RECT_F { left: 8., top: sy, right: SIDEBAR_W - 8., bottom: sy + 30. };
+            let net = D2D_RECT_F { left: 8., top: sy, right: content_left - 8., bottom: sy + 30. };
             let on_net = frame.context_menu.as_ref().is_some_and(|cm| cm.items.iter().any(|i|i.action==ContextAction::BrowseNetwork));
             if on_net {
                 unsafe { target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: net, radiusX: 6., radiusY: 6. }, &b_soft); }
@@ -1814,7 +1819,7 @@ impl Renderer {
             self.draw_str(&target,"›",&f_bold,D2D_RECT_F {left:net.right-16.,..net},&b_muted);
             hits.push(HitRegion{left:net.left,top:net.top,right:net.right,bottom:net.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::Section(9))});
             sy += 34.0;
-            let pin=D2D_RECT_F{left:8.0,top:sy,right:SIDEBAR_W-8.0,bottom:sy+24.0};
+            let pin=D2D_RECT_F{left:8.0,top:sy,right:content_left-8.0,bottom:sy+24.0};
             self.draw_str(&target,crate::lang::t("  ＋  Избранное","  ＋  Favorites"),&f_small,pin,&b_muted);
             hits.push(HitRegion{left:pin.left,top:pin.top,right:pin.right,bottom:pin.bottom,is_titlebar_control:false,action:ClickAction::PinHere});
             sy+=26.0;
@@ -1824,7 +1829,7 @@ impl Renderer {
                     break;
                 }
                 let is_cur = !on_this_pc && active_listing.current_path == fav.path;
-                let fr = D2D_RECT_F { left: 8.0, top: sy, right: SIDEBAR_W - 8.0, bottom: sy + 29.0 };
+                let fr = D2D_RECT_F { left: 8.0, top: sy, right: content_left - 8.0, bottom: sy + 29.0 };
                 if is_cur {
                     unsafe {
                         target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr, radiusX: 6.0, radiusY: 6.0 }, &b_soft);
@@ -1853,7 +1858,7 @@ impl Renderer {
                     &target,
                     &fav.label,
                     if is_cur { &f_bold } else { &f_small },
-                    D2D_RECT_F { left: 44.0, top: sy, right: SIDEBAR_W - 12.0, bottom: sy + 29.0 },
+                    D2D_RECT_F { left: 44.0, top: sy, right: content_left - 12.0, bottom: sy + 29.0 },
                     &b_text,
                 );
                 hits.push(HitRegion {
@@ -1872,7 +1877,7 @@ impl Renderer {
             unsafe {
                 target.DrawLine(
                     D2D_POINT_2F { x: 16.0, y: sy },
-                    D2D_POINT_2F { x: SIDEBAR_W - 16.0, y: sy },
+                    D2D_POINT_2F { x: content_left - 16.0, y: sy },
                     &b_border,
                     1.0,
                     None,
@@ -1885,7 +1890,7 @@ impl Renderer {
             let drv_clip_r = D2D_RECT_F {
                 left: 0.0,
                 top: drv_top,
-                right: SIDEBAR_W,
+                right: content_left,
                 bottom: drv_bot,
             };
             unsafe {
@@ -1901,7 +1906,7 @@ impl Renderer {
                     let dr = D2D_RECT_F {
                         left: 8.0,
                         top: dy_drv,
-                        right: SIDEBAR_W - 8.0,
+                        right: content_left - 8.0,
                         bottom: row_bot,
                     };
                     if on_this_drive {
@@ -1940,9 +1945,9 @@ impl Renderer {
                         || drv.hw_info.contains("UDF")
                         || drv.hw_info.contains("CDFS");
                     let nav_title = if drv.volume_name == crate::lang::t("Оптический привод","Optical drive") {
-                        format!("DVD/ISO ({})", drv.label)
+                        format!("{}  DVD/ISO", drv.label)
                     } else {
-                        format!("{} ({})", drv.volume_name, drv.label)
+                        format!("{}  {}", drv.label, drv.volume_name)
                     };
                     self.draw_str(
                         &target,
@@ -1951,7 +1956,7 @@ impl Renderer {
                         D2D_RECT_F {
                             left: 44.0,
                             top: dy_drv,
-                            right: SIDEBAR_W - 44.0,
+                            right: content_left - 44.0,
                             bottom: dy_drv + 26.0,
                         },
                         &b_text,
@@ -1969,9 +1974,9 @@ impl Renderer {
                         &pct_txt,
                         &f_right,
                         D2D_RECT_F {
-                            left: SIDEBAR_W - 44.0,
+                            left: content_left - 44.0,
                             top: dy_drv,
-                            right: SIDEBAR_W - 14.0,
+                            right: content_left - 14.0,
                             bottom: dy_drv + 26.0,
                         },
                         if is_high { &b_danger } else { &b_muted },
@@ -1981,7 +1986,7 @@ impl Renderer {
                     let bar_bg = D2D_RECT_F {
                         left: 44.0,
                         top: dy_drv + 25.5,
-                        right: SIDEBAR_W - 14.0,
+                        right: content_left - 14.0,
                         bottom: dy_drv + 27.5,
                     };
                     let fill_w =
@@ -2024,9 +2029,9 @@ impl Renderer {
                 let ratio = (frame.sidebar_scroll_y / max_sc).clamp(0.0, 1.0);
                 let ty = drv_top + ratio * (drv_avail_h - thumb_h);
                 let sb_r = D2D_RECT_F {
-                    left: SIDEBAR_W - 4.5,
+                    left: content_left - 4.5,
                     top: ty,
-                    right: SIDEBAR_W - 1.8,
+                    right: content_left - 1.8,
                     bottom: ty + thumb_h,
                 };
                 unsafe {
@@ -2039,6 +2044,11 @@ impl Renderer {
 
             unsafe {
                 target.PopAxisAlignedClip();
+                let cy=(body_top+body_bot)*0.5;
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{
+                    rect:D2D_RECT_F{left:content_left-3.,right:content_left,top:cy-16.,bottom:cy+16.},
+                    radiusX:1.5,radiusY:1.5
+                },if frame.sidebar_resizing{&b_accent}else{&b_muted});
             }
         }
 
@@ -2610,7 +2620,7 @@ impl Renderer {
             }
 
             let title_right = if tile_w >= 230.0 { badge_r.left - 6.0 } else { tr.right - 12.0 };
-            let title = format!("{} ({})", drv.volume_name, drv.label);
+            let title = format!("{}  {}", drv.label, drv.volume_name);
             self.draw_str(
                 target,
                 &title,
@@ -4791,4 +4801,13 @@ mod surface_tests {
     fn presented_frame_survives_idle() {
         unsafe { cycle(true).unwrap() }
     }
+}
+
+#[test]
+fn sidebar_leaves_room_for_both_panes(){
+    assert_eq!(sidebar_width(206.,620.,true),206.);
+    assert_eq!(sidebar_width(355.,900.,true),355.);
+    assert_eq!(sidebar_width(540.,810.,true),400.);
+    assert_eq!(sidebar_width(45.,850.,false),168.);
+    assert_eq!(sidebar_width(740.,1750.,false),540.);
 }
