@@ -138,7 +138,10 @@ impl AppState {
     fn save_pins(&mut self, paths: Vec<PathBuf>) -> windows::core::Result<()> {
         crate::selection::save_pins(&paths).map_err(|_| windows::core::Error::from(E_FAIL))?;
         self.favorites = crate::selection::favorites();
-        self.show_toast(self.main_hwnd, crate::lang::t("Избранное обновлено","Favorites updated"));
+        self.show_toast(
+            self.main_hwnd,
+            crate::lang::t("Избранное обновлено", "Favorites updated"),
+        );
         unsafe {
             let _ = InvalidateRect(self.main_hwnd, None, false);
         }
@@ -149,7 +152,13 @@ impl AppState {
         if saved.contains(&dir) {
             saved.retain(|p| p != &dir);
         } else if self.favorites.iter().any(|f| f.path == dir) {
-            self.show_toast(self.main_hwnd, crate::lang::t("Папка уже в быстром доступе","Folder already in quick access"));
+            self.show_toast(
+                self.main_hwnd,
+                crate::lang::t(
+                    "Папка уже в быстром доступе",
+                    "Folder already in quick access",
+                ),
+            );
             return;
         } else if dir.is_absolute() {
             saved.insert(0, dir)
@@ -157,8 +166,53 @@ impl AppState {
             return;
         }
         if self.save_pins(saved).is_err() {
-            self.show_toast(self.main_hwnd, crate::lang::t("Не удалось сохранить избранное","Could not save favorite"));
+            self.show_toast(
+                self.main_hwnd,
+                crate::lang::t("Не удалось сохранить избранное", "Could not save favorite"),
+            );
         }
+    }
+    pub(super) fn other_destination(&self) -> Option<(usize, PathBuf)> {
+        if !self.settings.dual_pane
+            || self.pane().loading
+            || self.pane().in_benchmark
+            || is_this_pc_path(&self.pane().listing.current_path)
+        {
+            return None;
+        }
+        let other = 1 - self.active_pane_idx();
+        let p = &self.tab().panes[other];
+        let path = &p.listing.current_path;
+        (!p.loading && !p.in_benchmark && path.is_absolute() && !is_this_pc_path(path))
+            .then(|| (other, path.clone()))
+    }
+    pub(super) fn transfer_to_other(&mut self, hwnd: HWND, moving: bool) {
+        let Some((other, dest)) = self.other_destination() else {
+            self.show_toast(
+                hwnd,
+                crate::lang::t(
+                    "Откройте папку в соседней панели",
+                    "Open a folder in the other pane",
+                ),
+            );
+            return;
+        };
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if paths.iter().all(|p| p.parent() == Some(&dest)) {
+            self.show_toast(
+                hwnd,
+                crate::lang::t("Файлы уже в этой папке", "Files already in this folder"),
+            );
+            return;
+        }
+        if !moving && self.active_file_op.is_some() {
+            self.enqueue(hwnd, paths, dest);
+            return;
+        }
+        self.run_transfer(hwnd, paths, dest, moving, Some(other));
     }
     pub(super) fn start_drag(&mut self) -> Vec<PathBuf> {
         if self.drag_group {
@@ -219,45 +273,66 @@ pub(crate) fn receive_files(
         return Ok(DROPEFFECT_NONE);
     }
     if paths.iter().all(|p| p.parent() == Some(&dest)) && moving {
-        s.show_toast(hwnd, crate::lang::t("Файлы уже в этой папке","Files already in this folder"));
+        s.show_toast(
+            hwnd,
+            crate::lang::t("Файлы уже в этой папке", "Files already in this folder"),
+        );
         return Ok(DROPEFFECT_NONE);
     }
-    s.launch_bg_file_op(
-        hwnd,
-        if moving {
-            crate::lang::t("Перемещение","Moving")
-        } else {
-            crate::lang::t("Копирование","Copying")
-        },
-        false,
-        true,
-        move |op_id, prog| {
-            let rep = copy_or_move_paths_with_progress(&paths, &dest, moving, Some(&prog));
-            let status = if rep.cancelled {
-                crate::lang::t("Отменено","Cancelled")
-            } else if moving {
-                crate::lang::t("Перемещено","Moved")
-            } else {
-                crate::lang::t("Скопировано","Copied")
-            };
-            let mut msg = format!("{}: {}", status, rep.completed);
-            if let Some(err) = rep.first_error {
-                msg.push_str(&format!(" • Ошибок: {} • {}", rep.partial_errors, err));
-            }
-            AsyncFileOpOutcome {
-                op_id,
-                toast_msg: Some(msg),
-                clipboard_text: None,
-                clear_clipboard_hdrop: None,
-                reload_active: rep.completed > 0,
-                reload_other_pane: None,
-                refresh_drives: rep.completed > 0,
-            }
-        },
-    );
+    let other = s
+        .other_destination()
+        .filter(|(_, path)| path == &dest)
+        .map(|(i, _)| i);
+    s.run_transfer(hwnd, paths, dest, moving, other);
     Ok(if s.active_file_op.is_some() {
         effect
     } else {
         DROPEFFECT_NONE
     })
+}
+
+impl AppState {
+    fn run_transfer(
+        &mut self,
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        moving: bool,
+        other: Option<usize>,
+    ) {
+        let tab = self.active_tab;
+        self.launch_bg_file_op(
+            hwnd,
+            if moving {
+                crate::lang::t("Перемещение", "Moving")
+            } else {
+                crate::lang::t("Копирование", "Copying")
+            },
+            false,
+            true,
+            move |op_id, prog| {
+                let rep = copy_or_move_paths_with_progress(&paths, &dest, moving, Some(&prog));
+                let status = if rep.cancelled {
+                    crate::lang::t("Отменено", "Cancelled")
+                } else if moving {
+                    crate::lang::t("Перемещено", "Moved")
+                } else {
+                    crate::lang::t("Скопировано", "Copied")
+                };
+                let mut msg = format!("{}: {}", status, rep.completed);
+                if let Some(err) = rep.first_error {
+                    msg.push_str(&format!(" • Ошибок: {} • {}", rep.partial_errors, err));
+                }
+                AsyncFileOpOutcome {
+                    op_id,
+                    toast_msg: Some(msg),
+                    clipboard_text: None,
+                    clear_clipboard_hdrop: None,
+                    reload_active: rep.completed > 0,
+                    reload_other_pane: other.map(|i| (tab, i, dest)),
+                    refresh_drives: rep.completed > 0,
+                }
+            },
+        );
+    }
 }

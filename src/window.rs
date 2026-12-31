@@ -262,6 +262,40 @@ impl PaneState {
         p
     }
 
+    fn drag_selection(&self, idx: usize, icon: bool) -> (bool, bool) {
+        let selected = self.selected_set.contains(&idx)
+            || (self.selected_set.is_empty() && self.selected_vis == Some(idx));
+        (selected, (selected || icon) && !self.in_benchmark)
+    }
+
+    fn click_row(&mut self, visible_idx: usize, ctrl: bool, shift: bool) {
+        let p = self;
+        if shift {
+            let anchor = p.selected_vis.unwrap_or(visible_idx);
+            let lo = anchor.min(visible_idx);
+            let hi = anchor.max(visible_idx);
+            if !ctrl {
+                p.selected_set.clear();
+            }
+            for idx in lo..=hi {
+                p.selected_set.insert(idx);
+            }
+            p.selected_vis = Some(visible_idx);
+        } else if ctrl {
+            if p.selected_set.contains(&visible_idx) {
+                p.selected_set.remove(&visible_idx);
+                if p.selected_vis == Some(visible_idx) {
+                    p.selected_vis = p.selected_set.iter().next().copied();
+                }
+            } else {
+                p.selected_set.insert(visible_idx);
+                p.selected_vis = Some(visible_idx);
+            }
+        } else {
+            p.select_single(visible_idx);
+        }
+    }
+
     fn select_single(&mut self, vi: usize) {
         self.selected_vis = Some(vi);
         self.selected_set.clear();
@@ -993,7 +1027,12 @@ impl AppState {
                 set.shrink_to_fit();
             }
         }
-        if drag.active || cancel {
+        if !cancel {
+            if let Some(idx) = drag.pending_click {
+                self.pane_mut().click_row(idx, drag.ctrl, drag.shift);
+            }
+        }
+        if drag.active || cancel || drag.pending_click.is_some() {
             self.refresh_inspector();
         }
     }
@@ -1366,6 +1405,11 @@ impl AppState {
         };
         let sh = self.settings.show_hidden;
         let loaded_path = listing.current_path.clone();
+        if tab_idx == self.active_tab && !listing.entries.is_empty() {
+            if let Some(reason) = &listing.read_error {
+                self.show_toast(self.main_hwnd, format!("Список неполный · {reason}"));
+            }
+        }
         let mut focus_vis_after_load: Option<usize> = None;
         {
             let pane = &mut self.tabs[tab_idx].panes[p_idx];
@@ -1893,7 +1937,20 @@ impl AppState {
             }
         }
         if let Some((ref path, is_dir)) = target {
-            items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "Enter", danger: false, separator_above: false, action: ContextAction::Open });
+            let other = self.other_destination().is_some();
+            if other {
+                let right = self.active_pane_idx() == 0;
+                let t = crate::lang::t;
+                items.push(ContextMenuItem {
+                    label: if right { t("Копировать вправо →","Copy to right pane →") } else { t("← Копировать влево","← Copy to left pane") },
+                    shortcut: "F5", danger: false, separator_above: false, action: ContextAction::ToOtherPane(false)
+                });
+                items.push(ContextMenuItem {
+                    label: if right { t("Переместить вправо →","Move to right pane →") } else { t("← Переместить влево","← Move to left pane") },
+                    shortcut: "F6", danger: false, separator_above: false, action: ContextAction::ToOtherPane(true)
+                });
+            }
+            items.push(ContextMenuItem { label: crate::lang::t("Открыть","Open"), shortcut: "Enter", danger: false, separator_above: other, action: ContextAction::Open });
             if is_dir {
                 items.push(ContextMenuItem { label: crate::lang::t("Открыть в новой вкладке","Open in new tab"), shortcut: "", danger: false, separator_above: false, action: ContextAction::OpenNewTab });
                 items.push(ContextMenuItem { label:crate::lang::t("В избранное / убрать","Toggle favorite"), shortcut:"", danger:false, separator_above:false, action:ContextAction::PinFolder });
@@ -1921,12 +1978,10 @@ impl AppState {
             if is_archive {
                 items.push(ContextMenuItem { label: crate::lang::t("Распаковать архив","Extract archive"), shortcut: "", danger: false, separator_above: false, action: ContextAction::ZipExtract });
             }
-            items.push(ContextMenuItem { label: crate::lang::t("Копировать полный путь","Copy full path"), shortcut: "", danger: false, separator_above: true, action: ContextAction::CopyPath });
-            items.push(ContextMenuItem { label: crate::lang::t("Копировать имя","Copy name"), shortcut: "", danger: false, separator_above: false, action: ContextAction::CopyName });
-            if !is_dir {
-                items.push(ContextMenuItem { label: crate::lang::t("Вычислить SHA-256","Calculate SHA-256"), shortcut: "", danger: false, separator_above: false, action: ContextAction::ComputeSha256 });
+            // Text commands live in the Selection and links menu.
+            if self.pane().selected_set.len() > 1 {
+                items.retain(|i| !matches!(i.action, ContextAction::OpenNotepad | ContextAction::OpenNewTab | ContextAction::PinFolder | ContextAction::OpenTerminal | ContextAction::ZipExtract | ContextAction::PasteIntoFolder));
             }
-
             items.push(ContextMenuItem { label: crate::lang::t("Переименовать…","Rename…"), shortcut: "F2", danger: false, separator_above: true, action: ContextAction::Rename });
             items.push(ContextMenuItem { label: crate::lang::t("Создать папку…","New folder…"), shortcut: "Ctrl+N", danger: false, separator_above: false, action: ContextAction::NewFolder });
             items.push(ContextMenuItem { label: crate::lang::t("Удалить в Корзину","Move to Recycle Bin"), shortcut: "Del", danger: true, separator_above: true, action: ContextAction::Trash });
@@ -2121,8 +2176,8 @@ impl AppState {
                                 Some(format!("Операция отменена (выполнено: {})", rep.completed))
                             } else if rep.completed > 0 && rep.partial_errors > 0 {
                                 Some(format!(
-                                    "Выполнено {} (пропущено с ошибками: {})",
-                                    rep.completed, rep.partial_errors
+                                    "Выполнено {} (пропущено с ошибками: {}) · {}",
+                                    rep.completed, rep.partial_errors, rep.first_error.as_deref().unwrap_or_default()
                                 ))
                             } else if rep.completed > 0 {
                                 Some(if is_move {
@@ -2178,7 +2233,7 @@ impl AppState {
                                 let msg = if rep.cancelled {
                                     format!("Дублирование отменено (выполнено: {})", rep.completed)
                                 } else if rep.partial_errors > 0 {
-                                    format!("Копий: {}, ошибок: {}", rep.completed, rep.partial_errors)
+                                    format!("Копий: {}, ошибок: {} · {}", rep.completed, rep.partial_errors, rep.first_error.as_deref().unwrap_or_default())
                                 } else if rep.completed > 1 {
                                     format!("Создано копий: {}", rep.completed)
                                 } else if rep.completed == 1 {
@@ -2202,6 +2257,7 @@ impl AppState {
                     }
                 }
             }
+            ContextAction::ToOtherPane(moving) => self.transfer_to_other(hwnd, moving),
             ContextAction::CopyPath => {
                 let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
                 if clipboard_set_text(hwnd, &p.to_string_lossy()) {
@@ -3556,7 +3612,21 @@ unsafe fn wnd_proc_inner(
                         lparam.0 as i16 as f32 / state.scale(),
                         (lparam.0 >> 16) as i16 as f32 / state.scale(),
                     );
-                    if state.drag_file && msg==WM_MOUSEMOVE && wparam.0&1!=0 {
+                    if state.drag_file && state.drop_registration.is_none() {
+                        if msg == WM_LBUTTONUP {
+                            let d = state.marquee.as_mut().unwrap();
+                            d.pointer = point;
+                            if d.moved() {
+                                let other = 1 - d.pane;
+                                let hit = state.hits.iter().rev().find(|h|h.contains(point.0,point.1));
+                                let valid = hit.is_some_and(|h|matches!(h.action,
+                                    ClickAction::FocusPaneBody(i) | ClickAction::SelectEntry{pane:i,..} if i == other));
+                                state.end_marquee(state.drag_group);
+                                if valid { state.transfer_to_other(hwnd, wparam.0 & 12 == 4); }
+                                return LRESULT(0);
+                            }
+                        }
+                    } else if state.drag_file && msg==WM_MOUSEMOVE && wparam.0&1!=0 {
                         if let Some(d)=state.marquee.as_mut(){
                             d.pointer=point;
                             if d.moved(){
@@ -3577,7 +3647,7 @@ unsafe fn wnd_proc_inner(
                     return LRESULT(0);
                 }
                 WM_TIMER if wparam.0 == TIMER_MARQUEE => {
-                    state.move_marquee(None, 0.0);
+                    if !state.drag_file { state.move_marquee(None, 0.0); }
                     return LRESULT(0);
                 }
                 WM_TIMER if wparam.0 == TIMER_DIR_RELOAD => return LRESULT(0),
@@ -4411,8 +4481,8 @@ unsafe fn wnd_proc_inner(
                                 Some(format!("Перетаскивание отменено (выполнено: {})", rep.completed))
                             } else if rep.partial_errors > 0 {
                                 Some(format!(
-                                    "Скопировано: {}, ошибок: {}",
-                                    rep.completed, rep.partial_errors
+                                    "Скопировано: {}, ошибок: {} · {}",
+                                    rep.completed, rep.partial_errors, rep.first_error.as_deref().unwrap_or_default()
                                 ))
                             } else if rep.completed > 0 {
                                 Some(format!("Скопировано перетаскиванием: {}", rep.completed))
@@ -4733,10 +4803,7 @@ unsafe fn wnd_proc_inner(
                         _=>lx<h.left+if check{64.0}else{42.0},
                     }
                 });
-                let enabled=state.drop_registration.is_some() && state.active_file_op.is_none() && !p.in_benchmark;
-                state.drag_group=p.selected_set.len()>1 && p.selected_set.contains(visible_idx);
-                state.drag_file=enabled &&
-                    (icon || (state.drag_group && wparam.0 & 12==0));
+                (state.drag_group, state.drag_file) = p.drag_selection(*visible_idx, icon);
             }
             match &clicked {
                 Some(ClickAction::SelectEntry { pane, .. }) | Some(ClickAction::FocusPaneBody(pane)) => {
@@ -4937,32 +5004,14 @@ unsafe fn wnd_proc_inner(
                             state.focus_pane(pane, false);
                             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                            let p = state.pane_mut();
-                            if shift {
-                                let anchor = p.selected_vis.unwrap_or(visible_idx);
-                                let lo = anchor.min(visible_idx);
-                                let hi = anchor.max(visible_idx);
-                                if !ctrl {
-                                    p.selected_set.clear();
-                                }
-                                for idx in lo..=hi {
-                                    p.selected_set.insert(idx);
-                                }
-                                p.selected_vis = Some(visible_idx);
-                            } else if ctrl {
-                                if p.selected_set.contains(&visible_idx) {
-                                    p.selected_set.remove(&visible_idx);
-                                    if p.selected_vis == Some(visible_idx) {
-                                        p.selected_vis = p.selected_set.iter().next().copied();
-                                    }
-                                } else {
-                                    p.selected_set.insert(visible_idx);
-                                    p.selected_vis = Some(visible_idx);
-                                }
+                            // Delay a click on selected rows until mouse-up. Dragging must
+                            // never collapse the group, even when Ctrl or Shift is held.
+                            if state.drag_group && state.drag_file && state.marquee.is_some() {
+                                state.marquee.as_mut().unwrap().pending_click = Some(visible_idx);
                             } else {
-                                p.select_single(visible_idx);
+                                state.pane_mut().click_row(visible_idx, ctrl, shift);
+                                state.refresh_inspector();
                             }
-                            state.refresh_inspector();
                         }
                     }
                     ClickAction::ContextItem(act) => state.execute_context_action(hwnd, act),
@@ -5586,107 +5635,11 @@ unsafe fn dispatch_command(state:&mut AppState, hwnd:HWND, vk:u16,ctrl:bool,shif
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
-            if vk == VK_F5.0 {
+            if vk == VK_F5.0 || (vk == VK_F6.0 && state.settings.dual_pane) {
                 if state.settings.dual_pane {
-                    let src_paths = state.selected_paths();
-                    let other_idx = 1 - state.tab().active_pane;
-                    let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                    if !src_paths.is_empty() && !is_this_pc_path(&dst_dir) {
-                        if state.active_file_op.is_some(){state.enqueue(hwnd,src_paths,dst_dir);return LRESULT(0)}
-                        let tab_idx = state.active_tab;
-                        let dst_reload = dst_dir.clone();
-                        state.launch_bg_file_op(
-                            hwnd,
-                            crate::lang::t("F5 Копирование","F5 Copy"),
-                            false,
-                            true,
-                            move |op_id, prog| {
-                                let rep = copy_or_move_paths_with_progress(
-                                    &src_paths,
-                                    &dst_dir,
-                                    false,
-                                    Some(&prog),
-                                );
-                                let n = rep.completed;
-                                let msg = if rep.cancelled {
-                                    Some(format!("F5: копирование отменено (выполнено: {})", n))
-                                } else if n > 0 && rep.partial_errors > 0 {
-                                    Some(format!("F5: скопировано {} (ошибок: {})", n, rep.partial_errors))
-                                } else if n > 0 {
-                                    Some(format!("F5: скопировано в соседнюю панель ({})", n))
-                                } else if let Some(err_txt) = rep.first_error {
-                                    Some(format!("F5: {}", err_txt))
-                                } else {
-                                    Some(crate::lang::t("F5: не удалось скопировать объекты","F5 Copy failed").to_string())
-                                };
-                                AsyncFileOpOutcome {
-                                    op_id,
-                                    toast_msg: msg,
-                                    clipboard_text: None,
-                                    clear_clipboard_hdrop: None,
-                                    reload_active: false,
-                                    reload_other_pane: if n > 0 {
-                                        Some((tab_idx, other_idx, dst_reload))
-                                    } else {
-                                        None
-                                    },
-                                    refresh_drives: n > 0,
-                                }
-                            },
-                        );
-                    }
+                    state.transfer_to_other(hwnd, vk == VK_F6.0);
                 } else {
                     state.execute_context_action(hwnd, ContextAction::Refresh);
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-                return LRESULT(0);
-            }
-            if vk == VK_F6.0 && state.settings.dual_pane {
-                let src_paths = state.selected_paths();
-                let other_idx = 1 - state.tab().active_pane;
-                let dst_dir = state.tab().panes[other_idx].listing.current_path.clone();
-                if !src_paths.is_empty() && !is_this_pc_path(&dst_dir) {
-                    let tab_idx = state.active_tab;
-                    let dst_reload = dst_dir.clone();
-                    state.launch_bg_file_op(
-                        hwnd,
-                        crate::lang::t("F6 Перемещение","F6 Move"),
-                        false,
-                        true,
-                        move |op_id, prog| {
-                            let rep = copy_or_move_paths_with_progress(
-                                &src_paths,
-                                &dst_dir,
-                                true,
-                                Some(&prog),
-                            );
-                            let n = rep.completed;
-                            let msg = if rep.cancelled {
-                                Some(format!("F6: перемещение отменено (выполнено: {})", n))
-                            } else if n > 0 && rep.partial_errors > 0 {
-                                Some(format!("F6: перемещено {} (исходники с ошибками сохранены)", n))
-                            } else if n > 0 {
-                                Some(format!("F6: перемещено в соседнюю панель ({})", n))
-                            } else if let Some(err_txt) = rep.first_error {
-                                Some(format!("F6: {}", err_txt))
-                            } else {
-                                Some(crate::lang::t("F6: не удалось переместить объекты","F6 Move failed").to_string())
-                            };
-                            AsyncFileOpOutcome {
-                                op_id,
-                                toast_msg: msg,
-                                clipboard_text: None,
-                                clear_clipboard_hdrop: None,
-                                reload_active: n > 0,
-                                reload_other_pane: if n > 0 {
-                                    Some((tab_idx, other_idx, dst_reload))
-                                } else {
-                                    None
-                                },
-                                refresh_drives: n > 0,
-                            }
-                        },
-                    );
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -5867,6 +5820,24 @@ fn dual_pane_index_for_x(c_left: f32, c_right: f32, dual_split: f32, lx: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_from_selected_text_preserves_group_and_click_modifiers() {
+        let mut p = PaneState::new_placeholder(PathBuf::from(r"K:\Downloads"), true);
+        p.click_row(0, false, false);
+        p.click_row(4, false, true);
+        for idx in 0..5 {
+            assert_eq!(p.drag_selection(idx, false), (true, true));
+        }
+        assert_eq!(p.drag_selection(5, false), (false, false));
+        assert_eq!(p.drag_selection(5, true), (false, true));
+        assert_eq!(p.selected_set.len(), 5);
+        p.click_row(3, true, false);
+        assert_eq!(p.selected_set.len(), 4);
+        p.click_row(2, false, false);
+        assert_eq!(p.selected_set.len(), 1);
+        assert_eq!(p.drag_selection(2, false), (true, true));
+    }
 
     #[test]
     fn dual_pane_hit_mapping_distinguishes_left_right_splitter_and_margins() {

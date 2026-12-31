@@ -44,7 +44,7 @@ pub struct CopyMoveReport {
 
 /// Converts any long local path (`>= 240` UTF-16 code units) into an extended-length `\\?\` path
 /// so deep `node_modules` or backup trees never fail at Windows `MAX_PATH` (260 chars).
-fn to_long_win_path(p: &Path) -> PathBuf {
+pub(crate) fn to_long_win_path(p: &Path) -> PathBuf {
     let s = p.as_os_str().to_string_lossy();
     if s.len() < 240 || s.starts_with(r"\\?\") {
         return p.to_path_buf();
@@ -76,7 +76,17 @@ pub fn is_protected_root_path(p: &Path) -> bool {
 
 /// Translates OS/Win32 I/O errors into clear, actionable Russian messages for toast banners.
 pub fn explain_io_error_ru(err: &std::io::Error) -> String {
-    match err.raw_os_error() {
+    // windows-result 0.2 carries HRESULT in the raw OS error field.
+    let Some(raw) = err.raw_os_error() else { return err.to_string() };
+    let code = if (raw as u32 & 0xffff0000) == 0x80070000 { raw & 0xffff } else { raw };
+    let reason = match Some(code) {
+        Some(2 | 3) => "файл или папка не найдены".to_string(),
+        Some(15 | 2250) => "диск не подключён в этом сеансе Windows".to_string(),
+        Some(53 | 67 | 1231) => "сетевой путь недоступен".to_string(),
+        Some(59 | 64 | 1236) => "сетевое соединение прервано".to_string(),
+        Some(121 | 1460) => "истекло время ожидания ответа".to_string(),
+        Some(65 | 1326) => "нет доступа к сетевой папке".to_string(),
+        Some(1219) => "есть подключение с другими учётными данными".to_string(),
         Some(5) => "отказано в доступе (недостаточно прав или объект защищён)".to_string(),
         Some(19) => "носитель защищён от записи".to_string(),
         Some(32) | Some(33) => "файл занят другой программой — закройте его и повторите".to_string(),
@@ -90,9 +100,10 @@ pub fn explain_io_error_ru(err: &std::io::Error) -> String {
             std::io::ErrorKind::PermissionDenied => "отказано в доступе".to_string(),
             std::io::ErrorKind::NotFound => "исходный файл или путь не найден".to_string(),
             std::io::ErrorKind::AlreadyExists => "объект с таким именем уже существует".to_string(),
-            _ => "ошибка ввода-вывода".to_string(),
+            _ => return std::io::Error::from_raw_os_error(code).to_string(),
         },
-    }
+    };
+    format!("{reason} (Windows {code})")
 }
 
 /// Validates a single file or folder name typed in Rename / New Folder / New File dialogs.
@@ -578,7 +589,7 @@ pub fn duplicate_paths_with_progress(paths: &[PathBuf], prog: Option<&FileOpProg
             Err(e) => {
                 partial_errors += 1;
                 if first_error.is_none() {
-                    first_error = Some(explain_io_error_ru(&e));
+                    first_error = Some(format!("{} · {} → {}", explain_io_error_ru(&e), src.display(), dst.display()));
                 }
             }
         }
@@ -823,7 +834,7 @@ fn copy_tree_streaming(
                 }
                 *child_errors += 1;
                 if first_error.is_none() {
-                    *first_error = Some(explain_io_error_ru(&err));
+                    *first_error = Some(format!("{} · {} → {}", explain_io_error_ru(&err), entry.path().display(), child_dst.display()));
                 }
             }
         }
@@ -1655,12 +1666,13 @@ pub fn copy_or_move_paths_with_progress(
             first_error.get_or_insert_with(|| "Некорректный путь".into());
             continue;
         };
-        let Ok(sym_meta) = std::fs::symlink_metadata(to_long_win_path(src)) else {
-            partial_errors += 1;
-            if first_error.is_none() {
-                first_error = Some("исходный файл или папка не найдены".to_string());
+        let sym_meta = match std::fs::symlink_metadata(to_long_win_path(src)) {
+            Ok(meta) => meta,
+            Err(e) => {
+                partial_errors += 1;
+                first_error.get_or_insert_with(|| format!("Чтение · {} · {}", explain_io_error_ru(&e), src.display()));
+                continue;
             }
-            continue;
         };
         let is_dir = (sym_meta.file_attributes() & FILE_ATTR_DIRECTORY) != 0;
         let is_reparse = (sym_meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0;
@@ -1776,7 +1788,7 @@ pub fn copy_or_move_paths_with_progress(
                 if is_move && tree_errs == 0 {
                     if let Err(e) = journal.finish(prog) {
                         partial_errors += 1;
-                        first_error.get_or_insert_with(|| explain_io_error_ru(&e));
+                        first_error.get_or_insert_with(|| format!("Удаление после переноса · {} · {}", explain_io_error_ru(&e), src.display()));
                         continue;
                     }
                 }
@@ -1796,7 +1808,7 @@ pub fn copy_or_move_paths_with_progress(
             Err(e) => {
                 partial_errors += 1;
                 if first_error.is_none() {
-                    first_error = Some(explain_io_error_ru(&e));
+                    first_error = Some(format!("{} · {} → {}", explain_io_error_ru(&e), src.display(), dst.display()));
                 }
             }
         }

@@ -68,12 +68,14 @@ pub struct DirListing {
     pub current_path: PathBuf,
     names_arena: String,
     pub entries: Vec<FileEntry>,
+    pub read_error: Option<String>,
 }
 
 impl DirListing {
     pub fn new_empty(path: PathBuf) -> Self {
         Self {
             current_path: path,
+            read_error: None,
             names_arena: String::new(),
             entries: Vec::new(),
         }
@@ -89,7 +91,7 @@ impl DirListing {
             return listing;
         }
 
-        let mut pattern = path.as_os_str().to_string_lossy().into_owned();
+        let mut pattern = crate::ops::to_long_win_path(path).to_string_lossy().into_owned();
         if pattern.is_empty() {
             return listing;
         }
@@ -114,8 +116,26 @@ impl DirListing {
                 FIND_FIRST_EX_LARGE_FETCH,
             )
         };
-        let Ok(h) = h_find else {
-            return listing;
+        // Some redirectors reject LARGE_FETCH or FindExInfoBasic.
+        let h_find = match h_find {
+            Err(e) if matches!(e.code().0 as u32, 0x80070001 | 0x80070032 | 0x80070057) => unsafe {
+                FindFirstFileExW(
+                    PCWSTR(wide.as_ptr()),
+                    windows::Win32::Storage::FileSystem::FindExInfoStandard,
+                    &mut fd as *mut _ as *mut c_void,
+                    FindExSearchNameMatch, None, Default::default(),
+                )
+            },
+            other => other,
+        };
+        let h = match h_find {
+            Ok(h) => h,
+            Err(e) => {
+                if !matches!(e.code().0 as u32, 0x80070002 | 0x80070012) {
+                    listing.read_error = Some(crate::ops::explain_io_error_ru(&e.into()));
+                }
+                return listing;
+            }
         };
         if h.is_invalid() {
             return listing;
@@ -157,7 +177,10 @@ impl DirListing {
                 listing.push_entry(&name_str, size, is_dir, is_hidden, modified_secs);
             }
 
-            if unsafe { FindNextFileW(h, &mut fd) }.is_err() {
+            if let Err(e) = unsafe { FindNextFileW(h, &mut fd) } {
+                if e.code().0 as u32 != 0x80070012 {
+                    listing.read_error = Some(crate::ops::explain_io_error_ru(&e.into()));
+                }
                 break;
             }
         }
@@ -1332,4 +1355,15 @@ fn compact_listing_keeps_name_offsets() {
     assert!(listing.arena_bytes() < initial);
     assert_eq!(listing.name_of(&listing.entries[0]), "One.txt");
     assert_eq!(listing.name_of(&listing.entries[1]), "Два.md");
+}
+
+#[test]
+fn empty_and_unavailable_folders_are_distinct() {
+    let dir = std::env::temp_dir().join(format!("listing-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let empty = DirListing::load_dir(&dir);
+    assert!(empty.read_error.is_none() && empty.entries.is_empty());
+    let missing = DirListing::load_dir(&dir.join("absent"));
+    assert!(missing.read_error.unwrap().contains("Windows 3"));
+    std::fs::remove_dir(dir).unwrap();
 }

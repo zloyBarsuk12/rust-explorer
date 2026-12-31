@@ -160,6 +160,7 @@ pub enum ContextAction {
     Paste,
     PasteIntoFolder,
     Duplicate,
+    ToOtherPane(bool),
     CopyPath,
     CopyName,
     ComputeSha256,
@@ -3178,6 +3179,12 @@ impl Renderer {
             return;
         }
 
+        if let Some(reason) = pane.listing.read_error.as_deref().filter(|_| !pane.loading && pane.listing.entries.is_empty()) {
+            self.draw_str(target, crate::lang::t("Не удалось прочитать папку","Could not read folder"), &f_bold,
+                D2D_RECT_F { left: bounds.left+20., top: list_top+20., right: bounds.right-20., bottom: list_top+48. }, &b_text);
+            self.draw_str(target, reason, &f_preview,
+                D2D_RECT_F { left: bounds.left+20., top: list_top+50., right: bounds.right-20., bottom: list_top+114. }, &b_muted);
+        }
         // Smooth Windows 11 indeterminate progress bar while an async folder load (>30ms) is in flight!
         if pane.loading {
             let phase = ((loading_anim_tick % 24) as f32) / 24.0;
@@ -4063,9 +4070,11 @@ impl Renderer {
     ) {
         let sections=cm.items.iter().take_while(|i|matches!(i.action,ContextAction::Section(_))).count();
         let main=sections!=0;
-        let mw=if main{580f32.min(w-16.)}else{256.};
-        let item_h=if main{((h-28.)/11.).clamp(18.,30.)}else{28.};
+        let mw=if main{580f32.min(w-16.)}else{312f32.min(w-16.)};
         let sep_count = cm.items.iter().filter(|i| i.separator_above).count() as f32;
+        let item_h=if main{((h-28.)/11.).clamp(18.,30.)}else{
+            ((h-28.-sep_count*7.) / cm.items.len().max(1) as f32).clamp(17.,30.)
+        };
         let mh = 12.0 + (if main {11.}else{cm.items.len() as f32}) * item_h + sep_count * 7.0;
 
         let mx = cm.x.clamp(8.0, (w - mw - 8.0).max(8.0));

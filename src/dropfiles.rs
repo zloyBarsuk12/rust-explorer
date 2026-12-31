@@ -326,6 +326,19 @@ mod tests {
             );
             assert_eq!(path.exists(), wanted == DROPEFFECT_COPY);
         }
+        let group: Vec<_> = (1..=5).map(|i| {
+            let path = dir.join(format!("серия-{i}.mkv"));
+            fs::write(&path, [i]).unwrap();
+            path
+        }).collect();
+        let data = shell_data(&group).unwrap();
+        let got = read_paths(&data).unwrap();
+        assert_eq!(got.len(), 5);
+        let result = crate::ops::copy_or_move_paths_with_progress(&got, &dest, false, None);
+        assert_eq!(result.completed, 5, "{:?}", result.first_error);
+        for path in group {
+            assert_eq!(fs::read(dest.join(path.file_name().unwrap())).unwrap(), fs::read(path).unwrap());
+        }
         unsafe {
             OleUninitialize();
         }
