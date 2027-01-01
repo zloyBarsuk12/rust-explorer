@@ -108,9 +108,109 @@ fn display(hwnd: Option<HWND>) -> (RECT, u32) {
     }
 }
 
+#[derive(Copy, Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+struct Saved {
+    width: i32,
+    height: i32,
+    dpi: u32,
+    maximized: bool,
+}
+fn size_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    let base = std::env::temp_dir().join(format!("rx-window-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    let base = PathBuf::from(crate::lang::base()?);
+    Some(base.join("rust-explorer").join("window-size.json"))
+}
+fn load() -> Option<Saved> {
+    let p = size_path()?;
+    if std::fs::metadata(&p).ok()?.len() > 1024 {
+        return None;
+    }
+    let s: Saved = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+    ((160..=65535).contains(&s.width)
+        && (100..=65535).contains(&s.height)
+        && (48..=960).contains(&s.dpi))
+    .then_some(s)
+}
+fn store_size(s: Saved) -> std::io::Result<()> {
+    let Some(path) = size_path() else {
+        return Ok(());
+    };
+    if load() == Some(s) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    crate::settings::save_atomic(&path, &serde_json::to_string(&s)?)
+}
+pub(super) fn remember(hwnd: HWND) {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_err() {
+            return;
+        }
+        let mut r = wp.rcNormalPosition;
+        let minimized = IsIconic(hwnd).as_bool();
+        let maximized =
+            IsZoomed(hwnd).as_bool() || (minimized && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0);
+        if !minimized && !maximized && GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        if width < 160 || height < 100 {
+            return;
+        }
+        let s = Saved {
+            width,
+            height,
+            dpi: GetDpiForWindow(hwnd).max(96),
+            maximized,
+        };
+        if store_size(s).is_err() {
+            crate::log_fault("WINDOW_SIZE", "Cannot save window size");
+        }
+    }
+}
+fn restore(work: RECT, dpi: u32, layout: Layout, last: Option<Saved>, old: Option<RECT>) -> RECT {
+    let Some(s) = last else {
+        return fit(work, dpi, layout, old);
+    };
+    let scale = dpi.max(96) as f64 / s.dpi as f64;
+    let sw = (work.right - work.left).max(1);
+    let sh = (work.bottom - work.top).max(1);
+    let dim = |px: i32, avail: i32| {
+        let v = (px as f64 * scale).round() as i32;
+        if v > avail {
+            (avail * 95 / 100).max(1)
+        } else {
+            v.max(1)
+        }
+    };
+    let w = dim(s.width, sw);
+    let h = dim(s.height, sh);
+    let left = old.map_or(work.left + (sw - w) / 2, |r| {
+        r.left.clamp(work.left, work.right - w)
+    });
+    let top = old.map_or(work.top + (sh - h) / 2, |r| {
+        r.top.clamp(work.top, work.bottom - h)
+    });
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 pub(super) fn initial(settings: &AppSettings) -> (RECT, u32) {
     let (work, dpi) = display(None);
-    (fit(work, dpi, Layout::from_settings(settings), None), dpi)
+    (
+        restore(work, dpi, Layout::from_settings(settings), load(), None),
+        dpi,
+    )
 }
 
 pub(super) fn on_show(hwnd: HWND, layout: Layout, first: bool) {
@@ -123,7 +223,8 @@ pub(super) fn on_show(hwnd: HWND, layout: Layout, first: bool) {
             return;
         }
         let (work, dpi) = display((!first).then_some(hwnd));
-        let next = fit(work, dpi, layout, (!first).then_some(old));
+        let last = load();
+        let next = restore(work, dpi, layout, last, (!first).then_some(old));
         if next != old {
             let _ = SetWindowPos(
                 hwnd,
@@ -134,6 +235,9 @@ pub(super) fn on_show(hwnd: HWND, layout: Layout, first: bool) {
                 next.bottom - next.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+        if first && last.is_some_and(|s| s.maximized) {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
         }
     }
 }
@@ -237,10 +341,63 @@ mod tests {
                 assert!(!IsWindowVisible(hwnd).as_bool());
             }
             println!("Hidden test HWND after three fits: {observed:?}");
+            // Explicitly resized windows must win over the automatic minimum.
+            let manual = rect(work.left + 1, work.top + 1, 460, 310);
+            SetWindowPos(
+                hwnd,
+                None,
+                manual.left,
+                manual.top,
+                460,
+                310,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            remember(hwnd);
+            let saved = load().unwrap();
+            assert_eq!((saved.width, saved.height), (460, 310));
+            SetWindowPos(hwnd, None, 12, 12, 600, 400, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            on_show(hwnd, dual(), false);
+            GetWindowRect(hwnd, &mut observed).unwrap();
+            assert_eq!(
+                (
+                    observed.right - observed.left,
+                    observed.bottom - observed.top
+                ),
+                (460, 310)
+            );
+            std::fs::remove_file(size_path().unwrap()).unwrap();
             DestroyWindow(hwnd).unwrap();
         }
     }
 
+    #[test]
+    fn memory_respects_manual_size_and_display_changes() {
+        let s = Saved {
+            width: 1280,
+            height: 690,
+            dpi: 96,
+            maximized: true,
+        };
+        let work = rect(0, 0, 5120, 1392);
+        assert_eq!(
+            restore(work, 96, dual(), Some(s), None),
+            rect(1920, 351, 1280, 690)
+        );
+        let other = rect(-2560, 20, 2560, 1440);
+        assert_eq!(
+            restore(other, 144, dual(), Some(s), None),
+            rect(-2240, 222, 1920, 1035)
+        );
+        let small = restore(
+            rect(0, 40, 800, 550),
+            96,
+            dual(),
+            Some(s),
+            Some(rect(2000, 0, 100, 100)),
+        );
+        assert_eq!(small, rect(40, 40, 760, 522));
+    }
     #[test]
     fn current_desktop() {
         let (work, dpi) = display(None);

@@ -655,6 +655,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         }
         SendDlgItemMessageW(h, DRIVE, CB_SETCURSEL, WPARAM(0), LPARAM(0));
         if !form.remove {
+            for id in [SAVE, AUTO] {
+                SendDlgItemMessageW(h, id, BM_SETCHECK, WPARAM(1), LPARAM(0));
+            }
             add(h, PROFILES, t("Новое подключение", "New connection"));
             for l in ('D'..='Z').filter(|&l| profile::exists(l)) {
                 form.saved.push(l);
@@ -792,12 +795,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         check(READONLY, s.is_some_and(|s| s.readonly));
         check(
             SAVE,
-            s.is_some_and(|s| (*ptr).letters.as_slice().get(drive) == Some(&s.letter)),
+            idx == 0
+                || id == FORGET
+                || s.is_some_and(|s| (*ptr).letters.as_slice().get(drive) == Some(&s.letter)),
         );
-        check(AUTO, checked(SAVE) && p.is_some_and(|p| p.auto));
+        check(AUTO, checked(SAVE) && p.is_none_or(|p| p.auto));
         return 1;
     }
     if id == MODE && wp.0 >> 16 == 1 {
+        // Plain FTP sends credentials in clear text. Reconnection requires opt-in.
+        if selected(MODE) == 2 {
+            check(AUTO, false);
+        }
         if matches!(text(h, PORT).as_str(), "21" | "990" | "") {
             let _ = SetDlgItemTextW(
                 h,
@@ -1238,6 +1247,17 @@ fn form_controls() {
                 2
             );
             if !remove {
+                for id in [SAVE, AUTO] {
+                    assert_eq!(
+                        SendDlgItemMessageW(h, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                        1
+                    );
+                }
+                SendDlgItemMessageW(h, SAVE, BM_CLICK, WPARAM(0), LPARAM(0));
+                assert_eq!(
+                    SendDlgItemMessageW(h, AUTO, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                    0
+                );
                 assert_eq!(text(h, PORT), "21");
                 assert_eq!(
                     SendDlgItemMessageW(h, PASSIVE, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0,

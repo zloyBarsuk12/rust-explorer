@@ -757,6 +757,7 @@ unsafe fn ensure_all_hotkeys(
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 10;
 const WM_APP_UPDATE_APPLIED: u32 = WM_APP + 11;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 12;
+const WM_FTP_RESTORE_FAILED:u32=WM_APP+95;
 const WM_APP_DRIVES_READY: u32 = WM_APP + 13;
 const WM_APP_DESKTOP_ICONS_OP: u32 = WM_APP + 14;
 // WM_APP + 15 and WM_APP + 16 are reserved for WM_APP_TRIGGER_SHOT / WM_APP_TRIGGER_FULL_SHOT in punto.rs
@@ -3667,6 +3668,10 @@ unsafe fn wnd_proc_inner(
     }
     // SetWindowPos may synchronously send WM_SIZE. Do not retain a state
     // reference across the call, or resize on normal minimize/restore.
+    if matches!(msg, WM_EXITSIZEMOVE | WM_CLOSE | WM_QUERYENDSESSION | WM_APP_UPDATE_APPLIED | WM_DESTROY)
+        && !(*ptr).first_show && (IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()) {
+        placement::remember(hwnd);
+    }
     if msg == WM_SHOWWINDOW && wparam.0 != 0 && lparam.0 == 0 {
         let first = std::mem::take(&mut (*ptr).first_show);
         let mut layout = placement::Layout::from_settings(&(*ptr).settings);
@@ -3945,6 +3950,13 @@ unsafe fn wnd_proc_inner(
                         });
                     }
                 }
+            }
+            LRESULT(0)
+        }
+        WM_FTP_RESTORE_FAILED => {
+            let letter = wparam.0 as u8 as char;
+            if ('D'..='Z').contains(&letter) {
+                state.show_toast(hwnd, format!("FTP {letter}: · {}",crate::lang::t("Не удалось восстановить диск. Проверьте сеть и букву в меню «Сеть».","Could not reconnect. Check the network and drive letter in Network.")));
             }
             LRESULT(0)
         }

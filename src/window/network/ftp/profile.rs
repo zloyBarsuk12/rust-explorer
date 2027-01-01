@@ -113,19 +113,29 @@ pub(crate) fn startup(hwnd: HWND) {
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
         let mut pending: Vec<char> = ('D'..='Z').filter(|&l| exists(l)).collect();
-        for attempt in 0..2 {
-            if attempt == 1 {
-                if pending.is_empty() {
-                    break;
-                }
-                sleep(Duration::from_secs(30));
+        // A previous rclone process may still be releasing the drive during an
+        // update. Windows networking can also come up after shell startup.
+        for delay in [0, 5, 25, 60] {
+            if pending.is_empty() {
+                break;
             }
+            sleep(Duration::from_secs(delay));
             for l in std::mem::take(&mut pending) {
                 if CLOSING.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let Ok(p) = load(l) else { continue };
-                if !p.auto || !free(l) {
+                if alias_key(l).is_some() || !exists(l) {
+                    continue;
+                }
+                let Ok(p) = load(l) else {
+                    pending.push(l);
+                    continue;
+                };
+                if !p.auto {
+                    continue;
+                }
+                if !free(l) {
+                    pending.push(l);
                     continue;
                 }
                 if connect(p.settings).is_ok() {
@@ -139,6 +149,24 @@ pub(crate) fn startup(hwnd: HWND) {
                     }
                 } else {
                     pending.push(l);
+                }
+            }
+        }
+        for letter in pending {
+            if !CLOSING.load(std::sync::atomic::Ordering::Acquire)
+                && exists(letter)
+                && alias_key(letter).is_none()
+            {
+                crate::log_fault("FTP_RESTORE", &format!("Could not restore {letter}:"));
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as _),
+                            super::super::super::WM_FTP_RESTORE_FAILED,
+                            WPARAM(letter as usize),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }
