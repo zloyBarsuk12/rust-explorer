@@ -3732,6 +3732,30 @@ unsafe fn wnd_proc_inner(
             }
         }
     }
+    {
+        use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_HOVER, TME_LEAVE};
+        if matches!(msg, WM_MOUSEMOVE | WM_MOUSEHOVER | WM_MOUSELEAVE | WM_LBUTTONDOWN |
+            WM_RBUTTONDOWN | WM_KEYDOWN | WM_KILLFOCUS | WM_SHOWWINDOW | WM_SIZE | WM_MOUSEWHEEL) {
+            let scale = state.scale();
+            if let Some(renderer) = state.renderer.as_mut() {
+                let x = (lparam.0 & 0xffff) as i16 as f32 / scale;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32 / scale;
+                let over = matches!(msg, WM_MOUSEMOVE | WM_MOUSEHOVER) && wparam.0 & 3 == 0
+                    && !state.settings_open && state.prompt.is_none() && state.context_menu.is_none()
+                    && renderer.over_path(x, y);
+                if over && msg == WM_MOUSEMOVE {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_HOVER | TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 380,
+                    });
+                } else if renderer.hover_path(over.then_some((x, y))) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+    }
+
     match msg {
         WM_TIMER if wparam.0==TIMER_DROP_REFRESH=>{
             let _=KillTimer(hwnd,TIMER_DROP_REFRESH);

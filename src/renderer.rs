@@ -361,7 +361,10 @@ pub struct RenderFrame<'a> {
     pub loading_anim_tick: u32,
 }
 
+mod paths;
+
 pub struct Renderer {
+    paths: paths::Paths,
     picture: Option<ID2D1Bitmap>,
     // The target owns its factory. Keep only DPI-independent source pixels
     // and text formats for the first paint after idle.
@@ -488,6 +491,7 @@ impl Renderer {
 
         Ok(Self {
             stock: Default::default(),
+            paths: paths::Paths::new(&dwrite)?,
             text_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             bold_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             small_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
@@ -915,6 +919,7 @@ impl Renderer {
     ) -> Result<()> {
         hits.clear();
         self.selection_layouts = [None; 2];
+        self.paths.bars.clear();
         self.ensure_target(
             hwnd,
             phys_w,
@@ -985,6 +990,7 @@ impl Renderer {
         // controls outside this strip. Only the raster work is culled.
         hits.clear();
         self.selection_layouts = [None; 2];
+        self.paths.bars.clear();
         let target = surface.clone();
         let scale = dpi / 96.0;
         let w = (phys_w as f32 / scale).max(320.0);
@@ -1391,7 +1397,11 @@ impl Renderer {
             1.0,
             frame.notify_hwnd,
         );
-        let root_w = 112.0;
+        let available = addr_box_r.right - addr_box_r.left - 36.;
+        let root_w = if !on_this_pc && (available < 200. ||
+            self.paths.natural_width(&self.dwrite, &active_listing.current_path) > available - 112.) {
+            0.
+        } else { 112. };
         let root_r = D2D_RECT_F {
             left: addr_box_r.left + 29.0,
             top: addr_y0,
@@ -1415,79 +1425,11 @@ impl Renderer {
         });
 
         if !on_this_pc {
-            let mut cx = root_r.right + 2.0;
-            let mut visible_segs = split_path_breadcrumbs(&active_listing.current_path);
-            if let Some((first_lbl, _)) = visible_segs.first_mut() {
-                let raw_drive = first_lbl.clone();
-                if addr_box_r.right - cx > 260.0 {
-                    if let Some(d) = frame
-                        .drives
-                        .iter()
-                        .find(|d| d.label.eq_ignore_ascii_case(&raw_drive))
-                    {
-                        *first_lbl = format!("{}  {}", d.label, d.volume_name);
-                    }
-                }
-            }
-
-            // If deeply nested, ALWAYS keep segment 0 (drive root e.g. `F:`) clickable and skip middle segments!
-            let max_avail = (addr_box_r.right - cx - 10.0).max(0.0);
-            let total_est: f32 = visible_segs
-                .iter()
-                .map(|(s, _)| (s.chars().count() as f32 * 7.1 + 28.0).min(175.0))
-                .sum();
-            let skip_from = if total_est > max_avail && visible_segs.len() > 3 {
-                visible_segs.len().saturating_sub(2)
-            } else {
-                0
-            };
-
-            for (si, (display, seg_path)) in visible_segs.iter().enumerate() {
-                if si > 0 && si < skip_from {
-                    if si == 1 && cx + 22.0 < addr_box_r.right {
-                        self.draw_str(&target, "›  …", &f_csmall, D2D_RECT_F { left: cx, top: addr_y0, right: cx + 24.0, bottom: addr_y1 }, &b_muted);
-                        cx += 26.0;
-                    }
-                    continue;
-                }
-                if cx + 14.0 >= addr_box_r.right - 8.0 {
-                    break;
-                }
-                self.draw_str(&target, "›", &f_csmall, D2D_RECT_F { left: cx, top: addr_y0, right: cx + 12.0, bottom: addr_y1 }, &b_muted);
-                cx += 14.0;
-
-                let is_last = si + 1 == visible_segs.len();
-                let seg_w = (display.chars().count() as f32 * 7.1 + 14.0).clamp(28.0, 178.0);
-                let right_edge = (cx + seg_w).min(addr_box_r.right - 6.0);
-                if right_edge <= cx + 16.0 {
-                    break;
-                }
-                let sr = D2D_RECT_F { left: cx, top: addr_y0 + 3.0, right: right_edge, bottom: addr_y1 - 3.0 };
-                unsafe {
-                    target.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: sr, radiusX: 4.5, radiusY: 4.5 },
-                        if is_last { &b_soft } else { &b_pill },
-                    );
-                }
-                self.draw_str(
-                    &target,
-                    display,
-                    if is_last { &f_bold } else { &f_small },
-                    D2D_RECT_F { left: sr.left + 6.0, top: sr.top, right: sr.right - 4.0, bottom: sr.bottom },
-                    if is_last { &b_text } else { &b_muted },
-                );
-                hits.push(HitRegion {
-                    left: sr.left,
-                    top: sr.top,
-                    right: sr.right,
-                    bottom: sr.bottom,
-                    is_titlebar_control: false,
-                    action: ClickAction::NavPath(seg_path.clone()),
-                });
-                cx = right_edge + 3.0;
-            }
+            let path=&active_listing.current_path;
+            let drive=path.components().next().map(|c|c.as_os_str().to_string_lossy());
+            let volume=frame.drives.iter().find(|d|drive.as_ref().is_some_and(|s|d.label.eq_ignore_ascii_case(s))).map(|d|d.volume_name.as_str());
+            self.breadcrumbs(&target, D2D_RECT_F {left:root_r.right+2.,top:addr_y0,right:addr_box_r.right-5.,bottom:addr_y1},path,None,volume,hits);
         }
-
         draw_search_icon(&target, search_r.left + 14.0, addr_cy, if frame.search_focused { &b_accent } else { &b_muted });
         if frame.search_query.is_empty() {
             let ph = if on_this_pc {
@@ -2474,6 +2416,7 @@ impl Renderer {
                 target.DrawRectangle(&rect, &b_accent, 1.0, None);
             }
         }
+        if frame.context_menu.is_none() && frame.prompt.is_none() && !frame.settings_open { self.path_tip(&target,w,h); }
         if let Some(ref cm) = frame.context_menu {
             self.draw_context_menu(&target, w, h, cm, &b_card, &b_soft, &b_border, &b_text, &b_muted, &b_danger, &f_small, &f_right, hits);
         }
@@ -3096,103 +3039,8 @@ impl Renderer {
                     if pane.active_pane { &b_accent } else { &b_muted },
                 );
             } else {
-                let segs = split_path_breadcrumbs(&pane.listing.current_path);
-                let avail_crumb_w = (bounds.right - bx - 10.0).max(0.0);
-                let est_w: f32 = segs
-                    .iter()
-                    .map(|(s, _)| (s.chars().count() as f32 * 7.0 + 24.0).min(150.0))
-                    .sum();
-                let skip_from = if est_w > avail_crumb_w && segs.len() > 3 {
-                    segs.len().saturating_sub(2)
-                } else {
-                    0
-                };
-
-                for (si, (lbl, spath)) in segs.iter().enumerate() {
-                    if si > 0 && si < skip_from {
-                        if si == 1 && bx + 20.0 < bounds.right - 8.0 {
-                            self.draw_str(
-                                target,
-                                "› …",
-                                &f_csmall,
-                                D2D_RECT_F {
-                                    left: bx,
-                                    top: hdr_r.top,
-                                    right: bx + 20.0,
-                                    bottom: hdr_r.bottom,
-                                },
-                                &b_muted,
-                            );
-                            bx += 21.0;
-                        }
-                        continue;
-                    }
-                    if si > 0 {
-                        if bx + 11.0 >= bounds.right - 8.0 {
-                            break;
-                        }
-                        self.draw_str(
-                            target,
-                            "›",
-                            &f_csmall,
-                            D2D_RECT_F {
-                                left: bx,
-                                top: hdr_r.top,
-                                right: bx + 10.0,
-                                bottom: hdr_r.bottom,
-                            },
-                            &b_muted,
-                        );
-                        bx += 11.0;
-                    }
-
-                    let is_last = si + 1 == segs.len();
-                    let sw = (lbl.chars().count() as f32 * 7.0 + 12.0).clamp(24.0, 154.0);
-                    let rx = (bx + sw).min(bounds.right - 6.0);
-                    if rx <= bx + 14.0 {
-                        break;
-                    }
-                    let cr = D2D_RECT_F {
-                        left: bx,
-                        top: hdr_r.top + 3.5,
-                        right: rx,
-                        bottom: hdr_r.bottom - 3.5,
-                    };
-                    unsafe {
-                        target.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: cr, radiusX: 4.5, radiusY: 4.5 },
-                            if is_last { &b_bar } else { &b_pill },
-                        );
-                    }
-                    self.draw_str(
-                        target,
-                        lbl,
-                        if is_last { &f_bold } else { &f_small },
-                        D2D_RECT_F {
-                            left: cr.left + 5.0,
-                            top: hdr_r.top,
-                            right: cr.right - 3.0,
-                            bottom: hdr_r.bottom,
-                        },
-                        if is_last {
-                            if pane.active_pane { &b_accent } else { &b_text }
-                        } else {
-                            &b_muted
-                        },
-                    );
-                    hits.push(HitRegion {
-                        left: cr.left,
-                        top: cr.top,
-                        right: cr.right,
-                        bottom: cr.bottom,
-                        is_titlebar_control: false,
-                        action: ClickAction::PaneNavPath {
-                            pane: pane_id,
-                            path: spath.clone(),
-                        },
-                    });
-                    bx = rx + 2.0;
-                }
+                self.breadcrumbs(target, D2D_RECT_F {left:bx,right:bounds.right-5.,..hdr_r},
+                    &pane.listing.current_path,Some(pane_id),None,hits);
             }
             list_top += PANE_CRUMB_BAR_H;
         }
