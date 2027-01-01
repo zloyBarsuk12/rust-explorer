@@ -1715,6 +1715,7 @@ pub fn copy_or_move_paths_with_progress(
     // Network providers may acknowledge close before FTP has committed the upload.
     // Allow a server-side rename but never delete a source after an unconfirmed upload.
     let to_ftp = is_move && crate::window::ftp_drive(dest_dir);
+    let cloud = is_move.then(|| crate::window::cloud_destination(dest_dir)).flatten();
     // 2. Fast same-volume `rename` pass for moves (`Ctrl+X` / `F6` on the same SSD takes <0.5ms!)
     let mut completed = 0usize;
     let mut need_stream: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
@@ -1792,6 +1793,13 @@ pub fn copy_or_move_paths_with_progress(
             Ok(()) => {
                 partial_errors += tree_errs;
                 if is_move && tree_errs == 0 {
+                    if let Some(confirm) = &cloud {
+                        if let Err(e) = confirm(prog) {
+                            partial_errors += 1;
+                            first_error.get_or_insert_with(||format!("Rust Cloud · {e} · {}",src.display()));
+                            continue;
+                        }
+                    }
                     if let Err(e) = journal.finish(prog) {
                         partial_errors += 1;
                         first_error.get_or_insert_with(|| format!("Удаление после переноса · {} · {}", explain_io_error_ru(&e), src.display()));

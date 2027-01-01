@@ -153,7 +153,7 @@ pub const TILE_GAP: f32 = 8.0;
 pub enum ContextAction {
     AnalyzeSpace, DriveHealth, OpenDrive,
     PickDetach, DetachDrive(char,crate::listing::Detach), DriveName(bool),
-    BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive, FtpMount, FtpDisconnect,
+    BrowseNetwork, NetworkPath, MapDrive, DisconnectDrive, Cloud, CloudLink, FtpMount, FtpDisconnect,
     Section(u8), CommandKey(u16,bool,bool), DiskTool(i32), FocusFilter, Dual, Details, Shot(u8),
     Mask, Invert, PinFolder,
     Open,
@@ -1768,6 +1768,12 @@ impl Renderer {
             self.draw_str(&target,"›",&f_bold,D2D_RECT_F {left:net.right-16.,..net},&b_muted);
             hits.push(HitRegion{left:net.left,top:net.top,right:net.right,bottom:net.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::Section(9))});
             sy += 34.0;
+            let cloud = D2D_RECT_F { top:sy,bottom:sy+30.,..net };
+            self.draw_str(&target,"☁",&f_bold,D2D_RECT_F{left:18.,right:42.,..cloud},&b_accent);
+            self.draw_str(&target,crate::lang::t("Облачные диски","Cloud drives"),&f_small,D2D_RECT_F{left:44.,right:cloud.right-18.,..cloud},&b_text);
+            self.draw_str(&target,"+",&f_bold,D2D_RECT_F{left:cloud.right-16.,..cloud},&b_accent);
+            hits.push(HitRegion{left:cloud.left,top:cloud.top,right:cloud.right,bottom:cloud.bottom,is_titlebar_control:false,action:ClickAction::ContextItem(ContextAction::Cloud)});
+            sy += 34.;
             let pin=D2D_RECT_F{left:8.0,top:sy,right:content_left-8.0,bottom:sy+24.0};
             self.draw_str(&target,crate::lang::t("  ＋  Избранное","  ＋  Favorites"),&f_small,pin,&b_muted);
             hits.push(HitRegion{left:pin.left,top:pin.top,right:pin.right,bottom:pin.bottom,is_titlebar_control:false,action:ClickAction::PinHere});
@@ -1879,17 +1885,15 @@ impl Renderer {
                             );
                         }
                     }
-                    self.draw_entry_shell_icon(
-                        &target,
-                        Some(&drv.path),
-                        &drv.label,
-                        true,
-                        18.0,
-                        dy_drv + 5.5,
-                        18.0,
-                        1.0,
-                        frame.notify_hwnd,
-                    );
+                    if drv.detach==Some(crate::listing::Detach::Cloud) {
+                        let tag=crate::window::cloud_badge(drv.label.chars().next().unwrap_or_default());
+                        let icon=D2D_RECT_F{left:16.,right:36.,top:dy_drv+5.,bottom:dy_drv+25.};
+                        unsafe{target.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect:icon,radiusX:6.,radiusY:6.},&b_soft);}
+                        self.draw_str(&target,tag,&f_csmall,icon,&b_text);
+                    } else {
+                        self.draw_entry_shell_icon(&target,Some(&drv.path),&drv.label,true,
+                            18.0,dy_drv+5.5,18.0,1.0,frame.notify_hwnd);
+                    }
                     let is_optical = drv.volume_name == crate::lang::t("Оптический привод","Optical drive")
                         || drv.hw_info.contains("UDF")
                         || drv.hw_info.contains("CDFS");

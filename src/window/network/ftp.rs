@@ -24,11 +24,11 @@ static CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 fn drives() -> u32 {
     unsafe { GetLogicalDrives() }
 }
-fn free(letter: char) -> bool {
+pub(super) fn free(letter: char) -> bool {
     let mask = drives();
     mask != 0 && ('D'..='Z').contains(&letter) && mask & (1 << (letter as u32 - 'A' as u32)) == 0
 }
-fn tool() -> Result<PathBuf> {
+pub(super) fn tool() -> Result<PathBuf> {
     let roots = [
         ("ProgramFiles", r"rclone\rclone.exe"),
         ("ProgramFiles", r"WinGet\Links\rclone.exe"),
@@ -575,12 +575,12 @@ fn template(remove: bool) -> Vec<u32> {
         .map(|p| p[0] as u32 | ((p[1] as u32) << 16))
         .collect()
 }
-unsafe fn text(h: HWND, id: i32) -> String {
+pub(super) unsafe fn text(h: HWND, id: i32) -> String {
     let mut buf = [0u16; 1025];
     let len = GetDlgItemTextW(h, id, &mut buf) as usize;
     String::from_utf16_lossy(&buf[..len])
 }
-unsafe fn add(h: HWND, id: i32, s: &str) {
+pub(super) unsafe fn add(h: HWND, id: i32, s: &str) {
     let label = HSTRING::from(s);
     SendDlgItemMessageW(
         h,

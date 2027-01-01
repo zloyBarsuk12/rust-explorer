@@ -47,12 +47,13 @@ pub struct FileEntry {
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Detach { Network, Ftp, Optical, Virtual, Usb }
+pub enum Detach { Network, Cloud, Ftp, Optical, Virtual, Usb }
 impl Detach {
     pub fn label(self)->&'static str {
         use crate::lang::t;
         match self {
             Self::Network=>t("Отключить сетевой диск","Disconnect network drive"),
+            Self::Cloud=>t("Отключить облачный диск","Disconnect cloud drive"),
             Self::Ftp=>t("Отключить FTP-диск","Disconnect FTP drive"),
             Self::Optical=>t("Извлечь DVD / ISO","Eject DVD / ISO"),
             Self::Virtual=>t("Отключить VHD / VHDX","Detach VHD / VHDX"),
@@ -883,6 +884,7 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 continue;
             }
             let ftp=dtype==DRIVE_REMOTE_U32 && crate::window::ftp_drive(Path::new(&root_str));
+            let cloud=if dtype==DRIVE_REMOTE_U32{crate::window::cloud_label(letter)}else{None};
             let bus = 0;
             if dtype == DRIVE_REMOTE_U32 {
                 has_remote = true;
@@ -893,20 +895,27 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                 if let Ok(cache) = last_drive_cache().lock() {
                     if let Some(cached) = cache.get(&letter) {
                         let mut drive=cached.clone();
-                        if dtype==DRIVE_REMOTE_U32 {drive.detach=detachable(dtype,0,ftp);}
+                        if dtype==DRIVE_REMOTE_U32 {
+                            drive.detach=if let Some(name)=cloud{
+                                drive.volume_name=name;
+                                drive.alias_key=None;
+                                drive.hw_info="Rust Cloud".into();
+                                Some(Detach::Cloud)
+                            }else{detachable(dtype,0,ftp)};
+                        }
                         out.push(drive);
                         continue;
                     }
                 }
-                let def_vname = match dtype {
+                let def_vname = if let Some(name)=cloud.as_deref(){name}else{match dtype {
                     DRIVE_REMOTE_U32 => "Сетевой диск",
                     DRIVE_REMOVABLE_U32 => "Съёмный диск",
                     DRIVE_CDROM_U32 => "Оптический привод",
                     _ => "Локальный диск",
-                };
+                }};
                 out.push(DriveInfo {
                     alias_key: None,
-                    detach: detachable(dtype,bus,ftp),
+                    detach: if cloud.is_some(){Some(Detach::Cloud)}else{detachable(dtype,bus,ftp)},
                     label: format!("{}:", letter),
                     volume_name: def_vname.to_string(),
                     stats: if dtype == DRIVE_REMOTE_U32 {
@@ -968,6 +977,12 @@ fn scan_drives_impl(include_local_io: bool, include_remote_io: bool) -> (Vec<Dri
                     }
                 };
                 info.alias_key=alias_key;
+                if let Some(name)=cloud {
+                    info.detach=Some(Detach::Cloud);
+                    info.alias_key=None;
+                    info.volume_name=name;
+                    info.hw_info="Rust Cloud".into();
+                }
                 if ftp {info.volume_name="FTP".into();info.hw_info="FTP / FTPS".into();}
                 if let Ok(mut cache) = last_drive_cache().lock() {
                     cache.insert(letter, info.clone());

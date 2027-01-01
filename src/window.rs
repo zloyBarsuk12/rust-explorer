@@ -538,6 +538,7 @@ mod main_menu;
 mod network;
 pub(crate) use network::ftp::managed as ftp_drive;
 pub(crate) use network::remote_key;
+pub(crate) use network::cloud::{label as cloud_label,badge as cloud_badge,destination as cloud_destination};
 pub(crate) mod viewer;
 pub(crate) mod controls;
 mod batch;
@@ -2077,6 +2078,9 @@ impl AppState {
             items.push(ContextMenuItem { label: crate::lang::t("Свойства папки","Folder properties"), shortcut: "", danger: false, separator_above: true, action: ContextAction::Properties });
         }
 
+        if target.as_ref().is_some_and(|(path,_)|network::cloud::shareable(path)) {
+            items.push(ContextMenuItem{label:crate::lang::t("Создать публичную ссылку…","Create public link…"),shortcut:"",danger:false,separator_above:true,action:ContextAction::CloudLink});
+        }
         self.context_menu = Some(ContextMenuState {
             x: lx,
             y: ly,
@@ -2123,7 +2127,7 @@ impl AppState {
                 self.show_toast(hwnd,crate::lang::t("Дождитесь завершения операций","Wait for transfers to finish")),
             ContextAction::DetachDrive(_,_)=>network::start(self,hwnd,act,None),
             ContextAction::FtpDisconnect if self.active_file_op.is_some() => self.show_toast(hwnd, crate::lang::t("Дождитесь завершения операции","Wait for transfers to finish")),
-            ContextAction::FtpMount | ContextAction::FtpDisconnect | ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
+            ContextAction::Cloud | ContextAction::FtpMount | ContextAction::FtpDisconnect | ContextAction::BrowseNetwork | ContextAction::MapDrive | ContextAction::DisconnectDrive => network::start(self,hwnd,act,None),
             ContextAction::NetworkPath => {
                 self.search_focused=false;
                 self.prompt=Some(PromptState{kind:PromptKind::Path,title:crate::lang::t(r"Сеть · \\сервер или \\сервер\папка",r"Network · \\server or \\server\share"),input:r"\\".to_owned()});
@@ -2354,6 +2358,9 @@ impl AppState {
                 }
             }
             ContextAction::ToOtherPane(moving) => self.transfer_to_other(hwnd, moving),
+            ContextAction::CloudLink=>if let Some((path,_))=cm_target{
+                network::start(self,hwnd,act,Some(path.to_string_lossy().into_owned()));
+            },
             ContextAction::CopyPath => {
                 let p = cm_target.map(|(p, _)| p).unwrap_or(cur_dir);
                 if clipboard_set_text(hwnd, &p.to_string_lossy()) {
@@ -3004,6 +3011,7 @@ pub fn run(
         );
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
+        network::cloud::startup(hwnd);
         if restore_on_start{st.restore_space(0);}
         st.drop_registration=crate::dropfiles::Registration::install(hwnd).ok();
         if st.drop_registration.is_none(){DragAcceptFiles(hwnd,true);}

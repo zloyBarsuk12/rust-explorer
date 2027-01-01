@@ -1,5 +1,6 @@
 use super::*;
 mod drive;
+pub(crate) mod cloud;
 
 pub(crate) fn remote_key(letter:char, ftp:bool)->Option<String>{
     if ftp {return ftp::alias_key(letter)}
@@ -32,6 +33,8 @@ use windows::{
 
 pub(super) const DONE: u32 = WM_APP + 133;
 enum Reply {
+    CloudDetach(char),
+    CloudLink(String),
     Open(PathBuf),
     Mounted(PathBuf),
     Detached(String),
@@ -92,6 +95,8 @@ fn dialog(hwnd: HWND, action: ContextAction, server: Option<&str>) -> Reply {
         }
         let result = match action {
             DetachDrive(letter, kind) => drive::dialog(hwnd, letter, kind),
+            CloudLink => cloud::link(hwnd,Path::new(server.unwrap_or_default())),
+            Cloud => cloud::dialog(hwnd),
             FtpMount | FtpDisconnect => ftp::dialog(hwnd, action == FtpDisconnect),
             MapDrive | DisconnectDrive => {
                 let map = action == MapDrive;
@@ -178,6 +183,11 @@ pub(super) fn finish(state: &mut AppState, hwnd: HWND) {
     BUSY.store(false, std::sync::atomic::Ordering::Release);
     let removing = DETACHING.swap(false, std::sync::atomic::Ordering::AcqRel);
     match answer {
+        Reply::CloudLink(url)=>{
+            if crate::ops::clipboard_set_text(hwnd,&url){state.show_toast(hwnd,t("Публичная ссылка скопирована","Public link copied"))}
+            else{unsafe{MessageBoxW(hwnd,&HSTRING::from(url),windows::core::w!("Rust Cloud"),MB_OK);}}
+        }
+        Reply::CloudDetach(l)=>state.execute_context_action(hwnd,ContextAction::DetachDrive(l,crate::listing::Detach::Cloud)),
         Reply::Detached(letters) => {
             crate::listing::clear_drive_cache();
             NETWORK_DRIVES_CHANGED.store(true, std::sync::atomic::Ordering::Release);

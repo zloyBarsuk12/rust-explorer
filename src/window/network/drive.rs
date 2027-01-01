@@ -1,4 +1,4 @@
-use super::{ftp, t, Reply};
+use super::{cloud,ftp, t, Reply};
 use crate::listing::Detach;
 use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
 use windows::{
@@ -135,11 +135,14 @@ fn inspect(l: char, k: Detach) -> Result<Target> {
     if !l.is_ascii_uppercase() {
         return Err(changed());
     }
+    let cloud_name=cloud::label(l);
+    if cloud_name.is_some()!=(k==Detach::Cloud){return Err(changed())}
     let is_ftp = ftp::managed(&root(l));
     if is_ftp != (k == Detach::Ftp) {
         return Err(changed());
     }
     let id = match k {
+        Detach::Cloud => cloud_name.ok_or_else(changed)?,
         Detach::Ftp => "FTP / FTPS".to_owned(),
         Detach::Network => mapping(l)?,
         _ => return inspect_local(l, k, None),
@@ -212,7 +215,7 @@ fn run(hwnd: HWND, l: char, k: Detach) -> Result<Reply> {
             "Подключение не будет восстановлено при входе.",
             "This mapping will not reconnect at sign-in.",
         ),
-        Detach::Ftp => t(
+        Detach::Ftp | Detach::Cloud => t(
             "Сначала дождитесь окончания передачи.",
             "Wait for all transfers to finish first.",
         ),
@@ -250,6 +253,7 @@ fn run(hwnd: HWND, l: char, k: Detach) -> Result<Reply> {
             return Err(changed());
         }
         match k {
+            Detach::Cloud => cloud::disconnect(l)?,
             Detach::Ftp => ftp::disconnect(l)?,
             Detach::Usb => eject_usb(&target.id)?,
             Detach::Network => {
