@@ -508,6 +508,7 @@ struct AppState {
     pending_release: Option<ReleaseInfo>,
     desktop_restore_retries: u8,
     sidebar_collapsed: bool,
+    first_show: bool,
     sidebar_scroll_y: f32,
     dual_split: f32,
     dragging_dual_split: bool,
@@ -536,6 +537,7 @@ pub(crate) mod integrations;
 mod disks;
 mod main_menu;
 mod network;
+mod placement;
 pub(crate) use network::ftp::managed as ftp_drive;
 pub(crate) use network::remote_key;
 pub(crate) use network::cloud::{label as cloud_label,badge as cloud_badge,destination as cloud_destination};
@@ -2914,6 +2916,8 @@ pub fn run(
     let restore_on_start=initial_dir.is_none()&&settings.restore_workspace;
     let start_dir = initial_dir.unwrap_or_else(|| PathBuf::from(THIS_PC_SENTINEL));
 
+    let (initial, monitor_dpi) = placement::initial(&settings);
+    let (init_w, init_h) = (initial.right - initial.left, initial.bottom - initial.top);
     let mut state = Box::new(AppState {
         renderer: None,
         viewer: None,
@@ -2963,22 +2967,13 @@ pub fn run(
         active_file_op: None,
         file_op_seq: 0,
         file_op_anim_tick: 0,
-        width: 1180,
-        height: 720,
-        dpi: 96.0,
+        first_show: true,
+        width: init_w as u32,
+        height: init_h as u32,
+        dpi: monitor_dpi as f32,
     });
     state.refresh_inspector();
     let state_ptr = Box::into_raw(state);
-
-    let (init_x, init_y, init_w, init_h) = unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(1024);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
-        let ww = 1160.min(sw - 64);
-        let wh = 710.min(sh - 96);
-        let wx = ((sw - ww) / 2).max(24);
-        let wy = (((sh - 56) - wh) / 2).max(24);
-        (wx, wy, ww, wh)
-    };
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -2986,8 +2981,8 @@ pub fn run(
             class_name,
             w!("Rust Explorer"),
             WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_SYSMENU.0),
-            init_x,
-            init_y,
+            initial.left,
+            initial.top,
             init_w,
             init_h,
             None,
@@ -3669,6 +3664,15 @@ unsafe fn wnd_proc_inner(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    // SetWindowPos may synchronously send WM_SIZE. Do not retain a state
+    // reference across the call, or resize on normal minimize/restore.
+    if msg == WM_SHOWWINDOW && wparam.0 != 0 && lparam.0 == 0 {
+        let first = std::mem::take(&mut (*ptr).first_show);
+        let mut layout = placement::Layout::from_settings(&(*ptr).settings);
+        layout.split = (*ptr).dual_split;
+        if (*ptr).sidebar_collapsed { layout.sidebar = 0; }
+        placement::on_show(hwnd, layout, first);
     }
     if msg == WM_COPYDATA && lparam.0 != 0 {
         use std::os::windows::ffi::OsStringExt;
