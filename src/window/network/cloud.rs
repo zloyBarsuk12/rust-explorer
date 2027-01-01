@@ -56,7 +56,7 @@ fn secret() -> Result<String> {
     }
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
-fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(super) fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let b = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr().cast_mut(),

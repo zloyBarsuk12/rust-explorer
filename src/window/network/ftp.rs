@@ -1,4 +1,10 @@
-//! Session-scoped FTP drives. Only signal consoles we created ourselves.
+//! FTP drives. Only signal consoles we created ourselves.
+mod profile;
+pub(crate) use profile::startup;
+const SAVE: i32 = 120;
+const AUTO: i32 = 121;
+const PROFILES: i32 = 122;
+const FORGET: i32 = 123;
 use super::{t, Reply};
 use std::{
     io::Write,
@@ -89,6 +95,7 @@ fn obscure(password: &str) -> Result<String> {
 fn err(e: std::io::Error) -> String {
     e.to_string()
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Settings {
     host: String,
     port: u16,
@@ -378,8 +385,9 @@ pub(super) fn disconnect(letter: char) -> Result<()> {
         }
         sleep(Duration::from_millis(100));
     }
-    list.swap_remove(i);
-    Ok(())
+    let (_, _, key) = list.swap_remove(i);
+    drop(list);
+    profile::disable(letter, &key)
 }
 
 const HOST: i32 = 100;
@@ -416,6 +424,9 @@ struct Form {
     remove: bool,
     letters: Vec<char>,
     value: Option<Settings>,
+    saved: Vec<char>,
+    save: bool,
+    auto: bool,
 }
 fn template(remove: bool) -> Vec<u32> {
     // Standard DLGTEMPLATE in dialog units, so Windows scales the Segoe UI font and fields together.
@@ -428,7 +439,7 @@ fn template(remove: bool) -> Vec<u32> {
         0,
         0,
         290,
-        if remove { 119 } else { 273 },
+        if remove { 119 } else { 327 },
         0,
         0,
     ];
@@ -504,7 +515,44 @@ fn template(remove: bool) -> Vec<u32> {
         );
         item(edit, CERT, "", input, 12, 166, 224, 17);
         item(button, PICK, "…", 0x10000, 240, 165, 38, 19);
-        item(label,-1,t("Пароль не сохраняется. Диск доступен до выхода из Rust Explorer. Для передачи файлов дождитесь завершения копирования.","Password is not saved. The drive stays connected until Rust Explorer exits. Wait for transfers to finish."),0,12,191,266,45);
+        item(combo, PROFILES, "", dropdown, 12, 190, 185, 108);
+        item(
+            button,
+            FORGET,
+            t("Забыть", "Forget"),
+            0x10000,
+            201,
+            189,
+            77,
+            19,
+        );
+        item(
+            button,
+            SAVE,
+            t(
+                "Сохранить профиль и пароль в Windows (DPAPI)",
+                "Save profile and password with Windows DPAPI",
+            ),
+            0x10003,
+            12,
+            212,
+            266,
+            16,
+        );
+        item(
+            button,
+            AUTO,
+            t(
+                "Подключать при запуске Rust Explorer",
+                "Reconnect when Rust Explorer starts",
+            ),
+            0x10003,
+            12,
+            230,
+            266,
+            16,
+        );
+        item(label,-1,t("Для сохранённого профиля оставьте пароль пустым. При смене сервера, логина, TLS или сертификата введите пароль заново.","Leave password empty to reuse it. Re-enter it if changing server, user, TLS or certificate."),0,12,252,266,40);
     } else {
         item(
             label,
@@ -542,7 +590,7 @@ fn template(remove: bool) -> Vec<u32> {
         if remove { 180 } else { 62 },
         130,
     );
-    let bottom = if remove { 86 } else { 240 };
+    let bottom = if remove { 86 } else { 294 };
     item(
         button,
         1,
@@ -601,12 +649,21 @@ unsafe fn warn(h: HWND, s: &str) {
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(h, GWLP_USERDATA, lp.0);
-        let form = &*(lp.0 as *const Form);
+        let form = &mut *(lp.0 as *mut Form);
         for letter in &form.letters {
             add(h, DRIVE, &format!("{letter}:"));
         }
         SendDlgItemMessageW(h, DRIVE, CB_SETCURSEL, WPARAM(0), LPARAM(0));
         if !form.remove {
+            add(h, PROFILES, t("Новое подключение", "New connection"));
+            for l in ('D'..='Z').filter(|&l| profile::exists(l)) {
+                form.saved.push(l);
+                let label = profile::load(l)
+                    .map(|p| format!("{l}:  {}:{}", p.settings.host, p.settings.port))
+                    .unwrap_or_else(|_| format!("FTP / FTPS ({l}:)"));
+                add(h, PROFILES, &label);
+            }
+            SendDlgItemMessageW(h, PROFILES, CB_SETCURSEL, WPARAM(0), LPARAM(0));
             for s in [
                 t("FTPS · явный TLS", "FTPS · explicit TLS"),
                 t("FTPS · неявный TLS", "FTPS · implicit TLS"),
@@ -645,6 +702,101 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         return 1;
     }
     let selected = |id| SendDlgItemMessageW(h, id, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
+    let check = |id, on: bool| {
+        SendDlgItemMessageW(h, id, BM_SETCHECK, WPARAM(on as usize), LPARAM(0));
+    };
+    let checked = |id| SendDlgItemMessageW(h, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+    if id == AUTO && checked(AUTO) {
+        check(SAVE, true);
+    }
+    if id == SAVE && !checked(SAVE) {
+        check(AUTO, false);
+    }
+    if id == FORGET || (id == PROFILES && wp.0 >> 16 == 1) {
+        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Form;
+        if ptr.is_null() {
+            return 0;
+        }
+        let idx = selected(PROFILES);
+        let letter = idx
+            .checked_sub(1)
+            .and_then(|i| (*ptr).saved.as_slice().get(i).copied());
+        if id == FORGET {
+            let Some(l) = letter else { return 1 };
+            if MessageBoxW(
+                h,
+                &HSTRING::from(format!(
+                    "{} {l}:?",
+                    t(
+                        "Удалить сохранённый профиль и пароль диска",
+                        "Forget profile and password for drive"
+                    )
+                )),
+                windows::core::w!("FTP"),
+                MB_YESNO | MB_DEFBUTTON2,
+            ) != IDYES
+            {
+                return 1;
+            }
+            if let Err(e) = profile::forget(l) {
+                warn(h, &e);
+                return 1;
+            }
+            (*ptr).saved.remove(idx - 1);
+            SendDlgItemMessageW(h, PROFILES, CB_DELETESTRING, WPARAM(idx), LPARAM(0));
+            SendDlgItemMessageW(h, PROFILES, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+        let p = letter
+            .filter(|_| id != FORGET)
+            .and_then(|l| profile::load(l).ok());
+        if id != FORGET && letter.is_some() && p.is_none() {
+            warn(
+                h,
+                t("Не удалось расшифровать профиль", "Cannot decrypt profile"),
+            );
+        }
+        let s = p.as_ref().map(|p| &p.settings);
+        for (field, val) in [
+            (HOST, s.map(|s| s.host.as_str()).unwrap_or("")),
+            (USER, s.map(|s| s.user.as_str()).unwrap_or("")),
+            (PASSWORD, ""),
+            (CERT, s.map(|s| s.ca.as_str()).unwrap_or("")),
+        ] {
+            let _ = SetDlgItemTextW(h, field, &HSTRING::from(val));
+        }
+        let _ = SetDlgItemTextW(
+            h,
+            PORT,
+            &HSTRING::from(s.map_or(21, |s| s.port).to_string()),
+        );
+        let drive = s
+            .and_then(|s| (*ptr).letters.iter().position(|l| *l == s.letter))
+            .unwrap_or(0);
+        for (field, val) in [
+            (MODE, s.map_or(0, |s| s.mode)),
+            (PASSIVE, s.map_or(0, |s| s.pasv as usize)),
+            (DRIVE, drive),
+        ] {
+            SendDlgItemMessageW(h, field, CB_SETCURSEL, WPARAM(val), LPARAM(0));
+        }
+        if s.is_some_and(|s| !(*ptr).letters.contains(&s.letter)) {
+            SendDlgItemMessageW(h, DRIVE, CB_SETCURSEL, WPARAM(usize::MAX), LPARAM(0));
+            warn(
+                h,
+                t(
+                    "Сохранённая буква занята. Выберите другую вручную.",
+                    "Saved drive letter is busy. Select another one manually.",
+                ),
+            );
+        }
+        check(READONLY, s.is_some_and(|s| s.readonly));
+        check(
+            SAVE,
+            s.is_some_and(|s| (*ptr).letters.as_slice().get(drive) == Some(&s.letter)),
+        );
+        check(AUTO, checked(SAVE) && p.is_some_and(|p| p.auto));
+        return 1;
+    }
     if id == MODE && wp.0 >> 16 == 1 {
         if matches!(text(h, PORT).as_str(), "21" | "990" | "") {
             let _ = SetDlgItemTextW(
@@ -666,7 +818,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         return 1;
     };
     if !(*ptr).remove {
-        let s = Settings {
+        let mut s = Settings {
             host: text(h, HOST).trim().to_owned(),
             port: text(h, PORT).parse().unwrap_or(0),
             user: text(h, USER),
@@ -679,6 +831,44 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
         };
         if let Err(e) = s.validate() {
             warn(h, &e);
+            return 1;
+        }
+        let source = selected(PROFILES)
+            .checked_sub(1)
+            .and_then(|i| (*ptr).saved.as_slice().get(i).copied());
+        if let Some(l) = source.filter(|_| s.password.is_empty()) {
+            match profile::load(l) {
+                Ok(p) if profile::same_target(&p.settings, &s) => s.password = p.settings.password,
+                _ => {
+                    warn(
+                        h,
+                        t(
+                            "Введите пароль для изменённого подключения",
+                            "Enter password for the modified connection",
+                        ),
+                    );
+                    return 1;
+                }
+            }
+        }
+        (*ptr).save = checked(SAVE);
+        (*ptr).auto = checked(AUTO) && checked(SAVE);
+        if checked(SAVE)
+            && profile::exists(letter)
+            && source != Some(letter)
+            && MessageBoxW(
+                h,
+                &HSTRING::from(format!(
+                    "{} {letter}:?",
+                    t(
+                        "Заменить сохранённый профиль диска",
+                        "Replace saved profile for drive"
+                    )
+                )),
+                windows::core::w!("FTP"),
+                MB_YESNO | MB_DEFBUTTON2,
+            ) != IDYES
+        {
             return 1;
         }
         if s.mode == 2
@@ -739,6 +929,9 @@ pub(super) fn dialog(h: HWND, remove: bool) -> Reply {
         remove,
         letters,
         value: None,
+        saved: Vec::new(),
+        save: false,
+        auto: false,
     };
     let tpl = template(remove);
     let result = unsafe {
@@ -757,7 +950,27 @@ pub(super) fn dialog(h: HWND, remove: bool) -> Reply {
             Ok(()) => Reply::Detached((result as u8 as char).to_string()),
             Err(e) => Reply::Error(e),
         },
-        _ => match form.value.map(connect) {
+        _ => match form.value.map(|s| {
+            let root = connect(s.clone())?;
+            if form.save
+                && profile::save(&profile::Profile {
+                    settings: s,
+                    auto: form.auto,
+                })
+                .is_err()
+            {
+                unsafe {
+                    warn(
+                        h,
+                        t(
+                            "Диск подключён, но профиль не сохранён",
+                            "Connected, but saving the profile failed",
+                        ),
+                    )
+                }
+            }
+            Ok::<_, String>(root)
+        }) {
             Some(Ok(p)) => Reply::Mounted(p),
             Some(Err(e)) => {
                 unsafe { warn(h, &e) }
@@ -807,7 +1020,7 @@ fn loopback_mount() {
     let up = server.try_wait().unwrap().is_none();
     let _guard = TestServer(server);
     assert!(up);
-    let letter = ('M'..='X').rev().find(|&l| free(l)).unwrap();
+    let letter = ('M'..='W').rev().find(|&l| free(l)).unwrap();
     let settings = Settings {
         host: "127.0.0.1".into(),
         port,
@@ -819,7 +1032,22 @@ fn loopback_mount() {
         pasv: true,
         ca: String::new(),
     };
-    let path = connect(settings).unwrap();
+    profile::save(&profile::Profile {
+        settings,
+        auto: true,
+    })
+    .unwrap();
+    startup(HWND::default());
+    for _ in 0..200 {
+        if alias_key(letter).is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    assert!(alias_key(letter).is_some());
+    profile::disable(letter, "unrelated").unwrap();
+    assert!(profile::load(letter).unwrap().auto);
+    let path = PathBuf::from(format!("{letter}:\\"));
     println!("Mounted {:?}", path);
     let list = crate::listing::scan_drives_fast();
     assert_eq!(
@@ -927,6 +1155,9 @@ fn loopback_mount() {
         .ends_with(".part")));
     disconnect(letter).unwrap();
     assert!(free(letter));
+    assert!(!profile::load(letter).unwrap().auto);
+    profile::forget(letter).unwrap();
+    assert!(!profile::exists(letter));
     let settings = Settings {
         host: "127.0.0.1".into(),
         port,
@@ -989,6 +1220,9 @@ fn form_controls() {
                 remove,
                 letters: vec!['X', 'W'],
                 value: None,
+                saved: Vec::new(),
+                save: false,
+                auto: false,
             };
             let tpl = template(remove);
             let h = CreateDialogIndirectParamW(

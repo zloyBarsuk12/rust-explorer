@@ -3012,6 +3012,7 @@ pub fn run(
         let st = &mut *state_ptr;
         st.main_hwnd = hwnd;
         network::cloud::startup(hwnd);
+        network::ftp::startup(hwnd);
         if restore_on_start{st.restore_space(0);}
         st.drop_registration=crate::dropfiles::Registration::install(hwnd).ok();
         if st.drop_registration.is_none(){DragAcceptFiles(hwnd,true);}
