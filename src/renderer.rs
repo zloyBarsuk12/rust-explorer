@@ -368,10 +368,11 @@ pub struct RenderFrame<'a> {
     pub loading_anim_tick: u32,
 }
 
-mod paths;
+pub(crate) mod paths;
 
 pub struct Renderer {
     paths: paths::Paths,
+    face: paths::ExplorerFace,
     picture: Option<ID2D1Bitmap>,
     // The target owns its factory. Keep only DPI-independent source pixels
     // and text formats for the first paint after idle.
@@ -499,6 +500,7 @@ impl Renderer {
         Ok(Self {
             stock: Default::default(),
             paths: paths::Paths::new(&dwrite)?,
+            face: paths::ExplorerFace::new(&dwrite,0),
             text_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             bold_format: mk_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
             small_format: mk_fmt(11.8, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?,
@@ -518,7 +520,7 @@ impl Renderer {
             paint_range: (f32::MIN, f32::MAX),
             prefer_hwnd: std::env::var("RUST_EXPLORER_RENDERER").as_deref() == Ok("auto"),
             loaded_theme: None,
-            loaded_font_scale: 1.0,
+            loaded_font_scale: 0.0,
             brush_text: None,
             brush_muted: None,
             brush_accent: None,
@@ -556,8 +558,8 @@ impl Renderer {
          -> Result<IDWriteTextFormat> {
             let fmt = unsafe {
                 self.dwrite.CreateTextFormat(
-                    w!("Segoe UI Variable Text"),
-                    None,
+                    &self.face.name,
+                    self.face.collection.as_ref(),
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -585,10 +587,12 @@ impl Renderer {
 
         self.text_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.bold_format = mk_fmt(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        // Compact toolbar labels must still fit fixed-height controls.
+        let chrome = s.min(1.2);
         self.small_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.tiny_upper_format = mk_fmt(10.8 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.center_format = mk_fmt(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        self.center_small_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.center_format = mk_fmt(12.5 * chrome, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        self.center_small_format = mk_fmt(11.8 * chrome, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.right_format = mk_fmt(11.8 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
         self.preview_format = mk_fmt(11.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_WORD_WRAPPING_WRAP)?;
         self.section_format = mk_fmt(14.2 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -927,13 +931,17 @@ impl Renderer {
         hits.clear();
         self.selection_layouts = [None; 2];
         self.paths.bars.clear();
+        if self.face.id != frame.settings.explorer_font {
+            self.face=paths::ExplorerFace::new(&self.dwrite,frame.settings.explorer_font);
+            self.loaded_font_scale=0.;
+        }
         self.ensure_target(
             hwnd,
             phys_w,
             phys_h,
             dpi,
             frame.settings.theme,
-            frame.settings.font_scale,
+            frame.settings.explorer_scale(),
         )?;
         let target = self.target.as_ref().unwrap().clone();
         if let Some(strip) = self.strip.take() {
@@ -973,7 +981,7 @@ impl Renderer {
             // with the original HWND renderer, without mixing brush domains.
             self.release_surface();
             self.prefer_hwnd = true;
-            self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme, frame.settings.font_scale)?;
+            self.ensure_target(hwnd, phys_w, phys_h, dpi, frame.settings.theme, frame.settings.explorer_scale())?;
         }
         self.paint_range = (f32::MIN, f32::MAX);
         let target = self.target.as_ref().unwrap().clone();
@@ -4175,7 +4183,7 @@ impl Renderer {
             }
         }
         self.draw_str(target, "A−", f_center, fm_r, b_text);
-        let pct_s = format!("{:.0}%", settings.font_scale * 100.0);
+        let pct_s = format!("{} px", settings.explorer_size());
         self.draw_str(target, &pct_s, f_center, fv_r, b_text);
         self.draw_str(target, "A+", f_center, fp_r, b_text);
         hits.push(HitRegion { left: fm_r.left, top: fm_r.top, right: fm_r.right, bottom: fm_r.bottom, is_titlebar_control: false, action: ClickAction::FontScaleDown });

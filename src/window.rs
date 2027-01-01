@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT,
     MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_0, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE,
     VK_DOWN, VK_ESCAPE, VK_F, VK_F1, VK_F2, VK_F3, VK_F5, VK_F6, VK_H, VK_LEFT, VK_MENU, VK_N, VK_NEXT,
-    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_T,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_ADD, VK_SUBTRACT, VK_NUMPAD0, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_T,
     VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::Shell::{
@@ -1155,7 +1155,7 @@ impl AppState {
                 (((pw - 28.0) / (card_w + GRID_GAP)).floor() as usize).max(1)
             }
             ViewMode::Tiles => {
-                let (min_tw, _) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                let (min_tw, _) = tile_card_dims(self.settings.explorer_scale(), self.settings.icon_scale);
                 (((pw - 28.0) / (min_tw + TILE_GAP)).floor() as usize).max(1)
             }
         }
@@ -1173,7 +1173,7 @@ impl AppState {
             return (est_h - vh).max(0.0);
         }
         let count = p.visible_indices.len();
-        let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
+        let row_h = row_h_for_scale(self.settings.explorer_scale(), self.settings.icon_scale);
         let content_h = match self.pane_view_mode(p_idx) {
             ViewMode::Grid => {
                 let cols = self.multi_cols_for_pane(p_idx);
@@ -1184,7 +1184,7 @@ impl AppState {
             ViewMode::Tiles => {
                 let cols = self.multi_cols_for_pane(p_idx);
                 let rows = (count + cols - 1) / cols;
-                let (_, tile_h) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                let (_, tile_h) = tile_card_dims(self.settings.explorer_scale(), self.settings.icon_scale);
                 (rows as f32) * (tile_h + TILE_GAP)
             }
             ViewMode::List => (count as f32) * row_h,
@@ -1224,7 +1224,7 @@ impl AppState {
             return;
         }
         let vh = self.viewport_height_for_pane(p_idx);
-        let row_h = row_h_for_scale(self.settings.font_scale, self.settings.icon_scale);
+        let row_h = row_h_for_scale(self.settings.explorer_scale(), self.settings.icon_scale);
         let (top, bot) = match self.pane_view_mode(p_idx) {
             ViewMode::Grid => {
                 let cols = self.multi_cols_for_pane(p_idx);
@@ -1236,7 +1236,7 @@ impl AppState {
             ViewMode::Tiles => {
                 let cols = self.multi_cols_for_pane(p_idx);
                 let row = vis_idx / cols;
-                let (_, tile_h) = tile_card_dims(self.settings.font_scale, self.settings.icon_scale);
+                let (_, tile_h) = tile_card_dims(self.settings.explorer_scale(), self.settings.icon_scale);
                 let step = tile_h + TILE_GAP;
                 ((row as f32) * step, (row as f32 + 1.0) * step)
             }
@@ -4544,7 +4544,7 @@ unsafe fn wnd_proc_inner(
                     return LRESULT(0);
                 }
 
-                let row_h = row_h_for_scale(state.settings.font_scale, state.settings.icon_scale);
+                let row_h = row_h_for_scale(state.settings.explorer_scale(), state.settings.icon_scale);
                 let mut target_pane = state.active_pane_idx();
                 if state.settings.dual_pane {
                     if let Some(lx) = client_lx {
@@ -5197,12 +5197,12 @@ unsafe fn wnd_proc_inner(
                         state.sync_settings(hwnd);
                     }
                     ClickAction::FontScaleDown => {
-                        state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
+                        state.settings.resize_text(-1);
                         state.sync_settings(hwnd);
                         state.clamp_scroll();
                     }
                     ClickAction::FontScaleUp => {
-                        state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
+                        state.settings.resize_text(1);
                         state.sync_settings(hwnd);
                         state.clamp_scroll();
                     }
@@ -5820,21 +5820,21 @@ unsafe fn dispatch_command(state:&mut AppState, hwnd:HWND, vk:u16,ctrl:bool,shif
                     state.pending_release.is_some(),
                 );
                 toggle_settings_window(state.settings_hwnd);
-            } else if ctrl && vk == VK_OEM_PLUS.0 {
-                state.settings.font_scale = (state.settings.font_scale + 0.10).clamp(0.85, 1.50);
+            } else if ctrl && (vk == VK_OEM_PLUS.0 || vk == VK_ADD.0) {
+                state.settings.resize_text(1);
                 state.sync_settings(hwnd);
                 state.clamp_scroll();
-                state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
-            } else if ctrl && vk == VK_OEM_MINUS.0 {
-                state.settings.font_scale = (state.settings.font_scale - 0.10).clamp(0.85, 1.50);
+                state.show_toast(hwnd, format!("{} · {} px", crate::settings::EXPLORER_FONTS[state.settings.explorer_font as usize], state.settings.explorer_size()));
+            } else if ctrl && (vk == VK_OEM_MINUS.0 || vk == VK_SUBTRACT.0) {
+                state.settings.resize_text(-1);
                 state.sync_settings(hwnd);
                 state.clamp_scroll();
-                state.show_toast(hwnd, format!("Шрифт: {:.0}%", state.settings.font_scale * 100.0));
-            } else if ctrl && vk == VK_0.0 {
-                state.settings.font_scale = 1.10;
+                state.show_toast(hwnd, format!("{} · {} px", crate::settings::EXPLORER_FONTS[state.settings.explorer_font as usize], state.settings.explorer_size()));
+            } else if ctrl && (vk == VK_0.0 || vk == VK_NUMPAD0.0) {
+                state.settings.resize_text(0);
                 state.sync_settings(hwnd);
                 state.clamp_scroll();
-                state.show_toast(hwnd, crate::lang::t("Шрифт сброшен (110%)","Font reset (110%)"));
+                state.show_toast(hwnd, format!("{} · {} px", crate::lang::t("Размер по умолчанию","Default size"),state.settings.explorer_size()));
             } else if ctrl && vk == VK_T.0 {
                 let p = PathBuf::from(THIS_PC_SENTINEL);
                 let sh = state.settings.show_hidden;

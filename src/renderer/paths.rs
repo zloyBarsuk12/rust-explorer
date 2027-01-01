@@ -1,7 +1,7 @@
 use super::*;
 
 // Keep the loader registered until DirectWrite releases our private formats.
-struct Loader(IDWriteFactory, IDWriteInMemoryFontFileLoader);
+pub(crate) struct Loader(IDWriteFactory, IDWriteInMemoryFontFileLoader);
 impl Drop for Loader {
     fn drop(&mut self) {
         unsafe {
@@ -11,9 +11,16 @@ impl Drop for Loader {
 }
 
 fn play(dw: &IDWriteFactory) -> Result<(IDWriteFontCollection, Loader)> {
-    static DATA: &[u8] = include_bytes!("../../Play-Regular.ttf");
-    // Keep the copyright and license in the standalone executable, too.
-    std::hint::black_box(include_str!("../../Play-OFL.txt"));
+    embedded(dw, false)
+}
+fn embedded(dw: &IDWriteFactory, tiny: bool) -> Result<(IDWriteFontCollection, Loader)> {
+    let data: &[u8] = if tiny {
+        std::hint::black_box(include_str!("../../Tiny5-OFL.txt"));
+        include_bytes!("../../Tiny5.ttf")
+    } else {
+        std::hint::black_box(include_str!("../../Play-OFL.txt"));
+        include_bytes!("../../Play-Regular.ttf")
+    };
     unsafe {
         let factory: IDWriteFactory5 = dw.cast()?;
         let loader = factory.CreateInMemoryFontFileLoader()?;
@@ -21,14 +28,58 @@ fn play(dw: &IDWriteFactory) -> Result<(IDWriteFontCollection, Loader)> {
         let guard = Loader(dw.clone(), loader);
         let file = guard.1.CreateInMemoryFontFileReference(
             dw,
-            DATA.as_ptr().cast(),
-            DATA.len() as u32,
+            data.as_ptr().cast(),
+            data.len() as u32,
             None,
         )?;
         let builder = factory.CreateFontSetBuilder()?;
         builder.AddFontFile(&file)?;
         let collection = factory.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
         Ok((collection.cast()?, guard))
+    }
+}
+
+pub(crate) struct ExplorerFace {
+    pub id: u8,
+    pub name: HSTRING,
+    pub collection: Option<IDWriteFontCollection>,
+    _guard: Option<Loader>,
+}
+impl ExplorerFace {
+    pub fn new(dw: &IDWriteFactory, id: u8) -> Self {
+        let private = if matches!(id, 1 | 2) {
+            embedded(dw, id == 2).ok()
+        } else {
+            None
+        };
+        let family = if id == 0 || (matches!(id, 1 | 2) && private.is_none()) {
+            "Segoe UI Variable Text"
+        } else {
+            crate::settings::EXPLORER_FONTS[id as usize]
+        };
+        let (collection, guard) = private.unzip();
+        Self {
+            id,
+            name: HSTRING::from(family),
+            collection,
+            _guard: guard,
+        }
+    }
+}
+#[test]
+fn private_ui_fonts_resolve() {
+    let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+    for id in [1, 2] {
+        let face = ExplorerFace::new(&dw, id);
+        let mut found = BOOL(0);
+        let mut index = 0;
+        unsafe {
+            face.collection
+                .unwrap()
+                .FindFamilyName(&face.name, &mut index, &mut found)
+                .unwrap();
+        }
+        assert!(found.as_bool(), "font {:?}", face.name);
     }
 }
 

@@ -317,7 +317,16 @@ impl Change {
         match &mut self.step {
             Step::Move(dst) => {
                 exclusive(&self.path, dst)?;
-                std::mem::swap(&mut self.path, dst)
+                std::mem::swap(&mut self.path, dst);
+                // DrivePool can assign a new index on rename. Refresh only
+                // immediately after our successful, non-replacing move.
+                if let Some(mut now) = stamp(&self.path) {
+                    let index = (now.1, now.2);
+                    (now.1, now.2) = (self.id.1, self.id.2);
+                    if now == self.id {
+                        (self.id.1, self.id.2) = index;
+                    }
+                }
             }
             Step::Restore => {
                 restore(&self.path, &self.id)?;

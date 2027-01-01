@@ -44,6 +44,8 @@ enum SwAction {
     SelectTab(usize),
     SetTheme(ThemeId),
     SetBackdrop(BackdropMode),
+    SetExplorerFont(u8),
+    FontStep(i16),
     Slider { kind: SliderKind, track_l: f32, track_r: f32 },
     ToggleShowHidden,
     SetTaskbarStyle(TaskbarStyle),
@@ -118,7 +120,15 @@ impl FrameData {
     }
 }
 
+struct Sample {
+    fmt: IDWriteTextFormat,
+    face: crate::renderer::paths::ExplorerFace,
+    size: u8,
+}
+
 struct SettingsWinState {
+    sample: Option<Sample>,
+    dw: IDWriteFactory,
     hwnd: HWND,
     main_hwnd: HWND,
     target: Option<ID2D1RenderTarget>,
@@ -216,6 +226,8 @@ pub fn create_settings_window(
     let y = ((sh - phys_h) / 2).max(20);
 
     let state = Box::new(SettingsWinState {
+        sample: None,
+        dw: dwrite.clone(),
         hwnd: HWND::default(),
         main_hwnd,
         target: None,
@@ -615,6 +627,53 @@ impl SettingsWinState {
         });
     }
 
+    fn font_controls(&mut self, target: &ID2D1RenderTarget, x: f32, y: f32, width: f32) {
+        use crate::lang::t;
+        let size = self.settings.explorer_size();
+        let id = self.settings.explorer_font;
+        let text = self.b_text.as_ref().unwrap().clone();
+        let muted = self.b_muted.as_ref().unwrap().clone();
+        let rect = |left, top, w, h| D2D_RECT_F {
+            left: x + left, top: y + top, right: x + left + w, bottom: y + top + h,
+        };
+        let normal = self.text_fmt.clone();
+        let sub = self.sub_fmt.clone();
+        self.draw_str(target, t("Шрифт проводника", "Explorer font"), &normal,
+            rect(0.,0.,width-232.,28.), &text);
+        self.draw_pill_btn(target,rect(width-223.,0.,32.,28.),"−",false,false,SwAction::FontStep(-1));
+        self.draw_str(target,&format!("{size} px"),&self.center_fmt.clone(),
+            rect(width-191.,0.,56.,28.),&text);
+        self.draw_pill_btn(target,rect(width-135.,0.,32.,28.),"+",false,false,SwAction::FontStep(1));
+        self.draw_pill_btn(target,rect(width-96.,0.,96.,28.),t("Авто","Auto"),
+            self.settings.explorer_px==0,false,SwAction::FontStep(0));
+        let cell = (width-18.)/4.;
+        for (i,name) in crate::settings::EXPLORER_FONTS.iter().enumerate() {
+            self.draw_pill_btn(target,rect((i%4) as f32*(cell+6.),36.+(i/4) as f32*32.,cell,27.),
+                name,id==i as u8,false,SwAction::SetExplorerFont(i as u8));
+        }
+        let sample = rect(0.,101.,width,31.);
+        if sample.bottom >= self.paint_range.0 && sample.top <= self.paint_range.1 {
+            if self.sample.as_ref().is_none_or(|s|s.size!=size || s.face.id!=id) {
+                let face = crate::renderer::paths::ExplorerFace::new(&self.dw,id);
+                self.sample = unsafe {
+                    self.dw.CreateTextFormat(&face.name,face.collection.as_ref(),DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,size as f32,w!("ru-ru"))
+                        .ok().map(|fmt|{
+                            let _=fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                            let _=fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            Sample { fmt,face,size }
+                        })
+                };
+            }
+            if let Some(fmt)=self.sample.as_ref().map(|s|s.fmt.clone()) {
+                self.draw_str(target,t("Документы   /   Фото 2027   /   Report_01.pdf","Documents   /   Photos 2027   /   Report_01.pdf"),&fmt,sample,&text);
+            }
+        }
+        self.draw_str(target,t("Ctrl + / −   размер     ·     Ctrl 0   авто     ·     Строка пути всегда Play 13 px",
+            "Ctrl + / −   size     ·     Ctrl 0   auto     ·     Paths always use Play 13 px"),
+            &sub,rect(0.,132.,width,20.),&muted);
+    }
+
     fn draw_pill_btn(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -866,6 +925,7 @@ impl SettingsWinState {
                     self.settings.show_hidden,
                     SwAction::ToggleShowHidden,
                 );
+                self.font_controls(&target, cx, cy + 62., cw);
             }
 
             // 1: Панель и Трей
@@ -1494,6 +1554,14 @@ unsafe fn sw_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         apply_sw_backdrop(hwnd, &st.settings);
                         changed = true;
                     }
+                    SwAction::SetExplorerFont(id) => {
+                        st.settings.explorer_font = id;
+                        changed = true;
+                    }
+                    SwAction::FontStep(step) => {
+                        st.settings.resize_text(step);
+                        changed = true;
+                    }
                     SwAction::SetBackdrop(bd) => {
                         st.settings.backdrop = bd;
                         apply_sw_backdrop(hwnd, &st.settings);
@@ -1712,6 +1780,19 @@ mod tests {
                 assert!(st.strip.as_ref().is_some_and(|s| s.height == strip_height(dpi)));
                 let hits = hit_map(st);
                 assert!(hits.len() >= 7);
+                if tab == 0 {
+                    for (id, size) in [(1, 10), (2, 20)] {
+                        st.settings.explorer_font = id;
+                        st.settings.explorer_px = size;
+                        st.render()?;
+                        let preview = st.sample.as_ref().unwrap();
+                        assert_eq!((preview.face.id, preview.size), (id, size));
+                        let controls: Vec<_> = st.hits.iter().filter(|h| matches!(h.act,
+                            SwAction::SetExplorerFont(_) | SwAction::FontStep(_))).collect();
+                        assert_eq!(controls.len(), 11);
+                        assert!(controls.iter().all(|h| h.t > HDR_H && h.b <= SW_LOG_H as f32));
+                    }
+                }
                 if tab == 4 {
                     let buttons: Vec<_> = st.hits.iter().filter(|h| matches!(h.act, SwAction::SetRecordingFormat(_))).collect();
                     assert_eq!(buttons.len(), 3);

@@ -333,6 +333,8 @@ pub struct AppSettings {
     pub hide_windows_taskbar: bool,
     pub auto_check_updates: bool,
     pub font_scale: f32,
+    pub explorer_font: u8,
+    pub explorer_px: u8,
     pub icon_scale: f32,
     pub sidebar_width: u16,
     pub drive_names: std::collections::BTreeMap<String,String>,
@@ -434,6 +436,8 @@ impl Default for AppSettings {
             hide_windows_taskbar: true,
             auto_check_updates: true,
             font_scale: 1.15,
+            explorer_font: 0,
+            explorer_px: 0,
             icon_scale: 1.25,
             sidebar_width: crate::renderer::SIDEBAR_W as u16,
             drive_names: Default::default(),
@@ -485,7 +489,36 @@ impl Default for AppSettings {
     }
 }
 
+pub const EXPLORER_FONTS: [&str;8] = ["Segoe UI", "Play", "Tiny5", "Consolas", "Tahoma", "Verdana", "Arial", "Bahnschrift"];
+
+#[test]
+fn explorer_font_preferences() {
+    let mut s=AppSettings::parse_ini("font_scale=1.15");
+    assert_eq!(s.explorer_size(),15);
+    s.explorer_font=2;
+    s.resize_text(-1);
+    let restored=AppSettings::parse_ini(&s.to_ini_string());
+    assert_eq!((restored.explorer_font,restored.explorer_px),(2,14));
+    assert_eq!(restored.font_scale,1.15);
+    s.resize_text(-99);
+    assert_eq!(s.explorer_size(),10);
+    s.resize_text(99);
+    assert_eq!(s.explorer_size(),20);
+    s.resize_text(0);
+    assert_eq!(s.explorer_size(),15);
+    assert_eq!(s.explorer_px,0);
+}
+
 impl AppSettings {
+    pub fn explorer_scale(&self)->f32 {
+        if self.explorer_px==0 {self.font_scale} else {self.explorer_px as f32/13.}
+    }
+    pub fn explorer_size(&self)->u8 {
+        (self.explorer_scale()*13.).round().clamp(10.,20.) as u8
+    }
+    pub fn resize_text(&mut self, step:i16) {
+        self.explorer_px=if step==0 {0} else {(self.explorer_size() as i16+step).clamp(10,20) as u8};
+    }
     fn config_path() -> Option<PathBuf> {
         crate::lang::base()
             .map(|p| PathBuf::from(p).join("rust-explorer").join("config_v2.ini"))
@@ -662,6 +695,8 @@ impl AppSettings {
                     // never causes two stacked taskbars on startup!
                     "hide_native_taskbar" => s.hide_windows_taskbar = v != "false",
                     "auto_check_updates" => s.auto_check_updates = v != "false",
+                    "explorer_font" => s.explorer_font=EXPLORER_FONTS.iter().position(|name|*name==v).unwrap_or(0) as u8,
+                    "explorer_px" => s.explorer_px=v.parse::<u8>().ok().filter(|n|(10..=20).contains(n)).unwrap_or(0),
                     "font_scale" => {
                         if let Ok(val) = v.parse::<f32>() {
                             s.font_scale = val.clamp(0.85, 1.50);
@@ -862,6 +897,7 @@ impl AppSettings {
             self.shot_hotkey_mods,
             self.shot_hotkey_vk
         );
+        data.push_str(&format!("explorer_font={}\nexplorer_px={}\n",EXPLORER_FONTS[self.explorer_font as usize],self.explorer_px));
         data.push_str("recording_format=");
         data.push_str(self.recording_format.key());
         data.push('\n');
