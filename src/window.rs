@@ -297,6 +297,58 @@ impl PaneState {
         }
     }
 
+    fn render_data(&self, active_pane: bool, view_mode: ViewMode) -> PaneRenderData<'_> {
+        PaneRenderData {
+            listing: &self.listing,
+            visible_indices: &self.visible_indices,
+            scroll_y: self.scroll_y,
+            selected_vis: self.selected_vis,
+            selected_set: &self.selected_set,
+            hover_vis: self.hover_vis,
+            active_pane,
+            view_mode,
+            loading: self.loading,
+            loading_ticks: self.loading_ticks,
+            can_back: !self.back_stack.is_empty(),
+            can_forward: !self.forward_stack.is_empty(),
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.selected_set.clear();
+        self.selected_set.extend(0..self.visible_indices.len());
+        if self.selected_vis.is_none() && !self.visible_indices.is_empty() {
+            self.selected_vis = Some(0);
+        }
+    }
+
+    // Sorting permutes entries, but not the backing arena. Use offsets only
+    // within this listing, never across folder loads. Keep each pane's filter.
+    fn sort_preserving_selection(&mut self, col: SortColumn, asc: bool, view: Option<crate::views::View>) {
+        let offset = |vi: usize| self.visible_indices.get(vi)
+            .and_then(|&ei| self.listing.entries.get(ei)).map(|e| e.name_offset);
+        let anchor = self.selected_vis.and_then(offset);
+        let all = self.selected_set.len() == self.visible_indices.len();
+        let selected = (!all).then(|| self.selected_set.iter().copied()
+            .filter_map(offset).collect::<HashSet<_>>());
+        let visible = (self.visible_indices.len() != self.listing.entries.len()).then(||
+            (0..self.visible_indices.len()).filter_map(offset).collect::<HashSet<_>>());
+        self.listing.sort_view(col, asc, view);
+        self.visible_indices.clear();
+        self.selected_vis = None;
+        self.hover_vis = None;
+        if !all { self.selected_set.clear(); }
+        for (ei, entry) in self.listing.entries.iter().enumerate() {
+            if visible.as_ref().is_some_and(|v| !v.contains(&entry.name_offset)) { continue; }
+            let vi = self.visible_indices.len();
+            self.visible_indices.push(ei);
+            if Some(entry.name_offset) == anchor { self.selected_vis = Some(vi); }
+            if selected.as_ref().is_some_and(|set| set.contains(&entry.name_offset)) {
+                self.selected_set.insert(vi);
+            }
+        }
+    }
+
     fn select_single(&mut self, vi: usize) {
         self.selected_vis = Some(vi);
         self.selected_set.clear();
@@ -1763,11 +1815,8 @@ impl AppState {
             if sc != self.sort_col || sa != self.sort_asc {
                 self.sort_col = sc;
                 self.sort_asc = sa;
-                let q = self.search_query.clone();
-                let sh = self.settings.show_hidden;
-                let view=self.settings.folder(&cur);
-                self.pane_mut().listing.sort_view(sc, sa,view);
-                self.pane_mut().apply_filter(&q, sh);
+                let view = self.settings.folder(&cur);
+                self.pane_mut().sort_preserving_selection(sc, sa, view);
             }
         }
     }
@@ -4365,39 +4414,8 @@ unsafe fn wnd_proc_inner(
             let p0_vm = state.settings.view_for_path(&p0.listing.current_path);
             let p1_vm = state.settings.view_for_path(&p1.listing.current_path);
 
-            let primary_data = PaneRenderData {
-                listing: &p0.listing,
-                visible_indices: &p0.visible_indices,
-                scroll_y: p0.scroll_y,
-                selected_vis: p0.selected_vis,
-                selected_set: &p0.selected_set,
-                hover_vis: p0.hover_vis,
-                active_pane: !dual || active_tab.active_pane == 0,
-                view_mode: p0_vm,
-                loading: p0.loading,
-                loading_ticks: p0.loading_ticks,
-                can_back: !p0.back_stack.is_empty(),
-                can_forward: !p0.forward_stack.is_empty(),
-            };
-            let secondary_data = if dual {
-                Some(PaneRenderData {
-                    listing: &p1.listing,
-                    visible_indices: &p1.visible_indices,
-                    scroll_y: p1.scroll_y,
-                    selected_vis: p1.selected_vis,
-                    selected_set: &p1.selected_set,
-                    hover_vis: p1.hover_vis,
-                    active_pane: active_tab.active_pane == 1,
-                    view_mode: p1_vm,
-                    loading: p1.loading,
-                    loading_ticks: p1.loading_ticks,
-                    can_back: !p1.back_stack.is_empty(),
-                    can_forward: !p1.forward_stack.is_empty(),
-                })
-            } else {
-                None
-            };
-
+            let primary_data = p0.render_data(!dual || active_tab.active_pane == 0, p0_vm);
+            let secondary_data = dual.then(|| p1.render_data(active_tab.active_pane == 1, p1_vm));
             let insp_data = state.inspector_cache.as_ref().map(|c| InspectorData {
                 full_path: &c.full_path,
                 name: &c.name,
@@ -5046,11 +5064,8 @@ unsafe fn wnd_proc_inner(
                         let cur_p = state.pane().listing.current_path.clone();
                         state.settings.set_sort_for_path(&cur_p, sc, sa);
                         state.settings.save();
-                        let q = state.search_query.clone();
-                        let sh = state.settings.show_hidden;
-                        let view=state.settings.folder(&cur_p);
-                        state.pane_mut().listing.sort_view(sc, sa,view);
-                        state.pane_mut().apply_filter(&q, sh);
+                        let view = state.settings.folder(&cur_p);
+                        state.pane_mut().sort_preserving_selection(sc, sa, view);
                         state.refresh_inspector();
                         let lbl = match sc {
                             SortColumn::Name => crate::lang::t("Сортировка: По имени (А–Я)","Sort by name (A–Z)"),
@@ -5127,7 +5142,8 @@ unsafe fn wnd_proc_inner(
                     }
                     ClickAction::FocusPaneBody(p) => {
                         state.hover_paste_armed = false;
-                        state.focus_pane(p, true);
+                        let clear = state.active_pane_idx() == p;
+                        state.focus_pane(p, clear);
                     }
                     ClickAction::SelectEntry { pane, visible_idx } => {
                         if !state.settings_open {
@@ -5268,11 +5284,8 @@ unsafe fn wnd_proc_inner(
                         let cur_p = state.pane().listing.current_path.clone();
                         state.settings.set_sort_for_path(&cur_p, sc, sa);
                         state.settings.save();
-                        let q = state.search_query.clone();
-                        let sh = state.settings.show_hidden;
-                        let view=state.settings.folder(&cur_p);
-                        state.pane_mut().listing.sort_view(sc, sa,view);
-                        state.pane_mut().apply_filter(&q, sh);
+                        let view = state.settings.folder(&cur_p);
+                        state.pane_mut().sort_preserving_selection(sc, sa, view);
                         state.refresh_inspector();
                     }
                     ClickAction::CheckOrApplyUpdate => {
@@ -5696,13 +5709,7 @@ unsafe fn dispatch_command(state:&mut AppState, hwnd:HWND, vk:u16,ctrl:bool,shif
             }
             if ctrl && vk == VK_A.0 {
                 let p = state.pane_mut();
-                p.selected_set.clear();
-                for i in 0..p.visible_indices.len() {
-                    p.selected_set.insert(i);
-                }
-                if p.selected_vis.is_none() && !p.visible_indices.is_empty() {
-                    p.selected_vis = Some(0);
-                }
+                p.select_all();
                 let cnt = p.selected_set.len();
                 state.show_toast(hwnd, format!("Выделено объектов: {}", cnt));
                 let _ = InvalidateRect(hwnd, None, false);
@@ -6023,6 +6030,52 @@ mod tests {
             Some("buhlo".to_string())
         );
         assert_eq!(exited_child_for_target(Path::new(r"F:\buhlo"), &deep), None);
+    }
+
+    #[test]
+    fn select_all_survives_navigation_in_other_pane_and_sort_on_return() {
+        let mut tab = TabState::new(PathBuf::from("left"), true);
+        for source in [0, 1] {
+            tab.active_pane = source;
+            let p = &mut tab.panes[source];
+            p.listing = DirListing::load_benchmark(40);
+            p.apply_filter("", true);
+            p.select_single(3);
+            p.select_all();
+            tab.active_pane = 1 - source;
+            let other = &mut tab.panes[tab.active_pane];
+            other.listing = DirListing::load_benchmark(8);
+            other.apply_filter("", true);
+            other.select_single(5);
+            for mode in [ViewMode::List, ViewMode::Tiles, ViewMode::Grid] {
+                let inactive = tab.panes[source].render_data(tab.active_pane == source, mode);
+                assert!(!inactive.active_pane);
+                assert!((0..40).all(|i| inactive.is_selected(i)));
+            }
+            tab.active_pane = source;
+            let p = &mut tab.panes[tab.active_pane];
+            p.sort_preserving_selection(SortColumn::Size, false, None);
+            assert_eq!(p.selected_set.len(),40);
+            assert_eq!(p.listing.name_of(&p.listing.entries[p.visible_indices[p.selected_vis.unwrap()]]), "module_00003.rs");
+            assert_eq!(tab.panes[1-source].selected_set, HashSet::from([5]));
+        }
+    }
+
+    #[test]
+    fn filtered_selection_tracks_files_across_pane_sorts() {
+        let mut p = PaneState::new_placeholder(PathBuf::from("test"), true);
+        p.listing = DirListing::load_benchmark(40);
+        p.apply_filter("module_", true);
+        p.select_single(1);
+        p.click_row(4, true, false);
+        let names = |p: &PaneState| p.selected_set.iter().map(|&vi|
+            p.listing.name_of(&p.listing.entries[p.visible_indices[vi]]).to_owned()
+        ).collect::<HashSet<_>>();
+        let before = names(&p);
+        p.sort_preserving_selection(SortColumn::Name, false, None);
+        assert_eq!(names(&p),before);
+        assert_eq!(p.visible_indices.len(),34);
+        assert_eq!(p.listing.name_of(&p.listing.entries[p.visible_indices[p.selected_vis.unwrap()]]), "module_00005.rs");
     }
 
     #[test]

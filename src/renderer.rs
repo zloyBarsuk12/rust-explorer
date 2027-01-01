@@ -314,6 +314,13 @@ pub struct PaneRenderData<'a> {
     pub can_forward: bool,
 }
 
+impl PaneRenderData<'_> {
+    // The active header identifies the keyboard target. Selection belongs to the pane.
+    pub(crate) fn is_selected(&self, row: usize) -> bool {
+        self.selected_set.contains(&row) || self.selected_vis == Some(row)
+    }
+}
+
 pub struct InspectorData<'a> {
     pub full_path: &'a Path,
     pub name: &'a str,
@@ -3302,7 +3309,7 @@ impl Renderer {
                     });
                 }
                 if self.outside_band(row_r) { continue; }
-                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
+                let is_sel = pane.is_selected(vi);
 
                 unsafe {
                     if is_sel {
@@ -3492,7 +3499,7 @@ impl Renderer {
                     });
                 }
                 if self.outside_band(tile_r) { continue; }
-                let is_sel = (pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi)) && pane.active_pane;
+                let is_sel = pane.is_selected(vi);
 
                 let ei = pane.visible_indices[vi];
                 let entry = &pane.listing.entries[ei];
@@ -3711,7 +3718,7 @@ impl Renderer {
                     });
                 }
                 if self.outside_band(card_r) { continue; }
-                let is_sel = pane.selected_set.contains(&vi) || pane.selected_vis == Some(vi);
+                let is_sel = pane.is_selected(vi);
 
                 let ei = pane.visible_indices[vi];
                 let entry = &pane.listing.entries[ei];
