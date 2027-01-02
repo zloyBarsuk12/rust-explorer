@@ -198,36 +198,93 @@ pub fn reclaim_single_instance_mutex() {
     }
 }
 
-unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>, select: bool) {
+unsafe fn send_folder_request(
+    existing: windows::Win32::Foundation::HWND,
+    dir: &std::path::Path,
+    select: bool,
+) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    if let Ok(existing) = FindWindowW(w!("RustExplorerV2WindowClass"), None) {
-        if !existing.0.is_null() {
-            let _ = ShowWindow(existing, SW_SHOW);
-            if IsIconic(existing).as_bool() {
-                let _ = ShowWindow(existing, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(existing);
-            if let Some(dir) = dir.and_then(|p| std::path::absolute(p).ok()) {
-                let units: Vec<_> = dir.as_os_str().encode_wide().collect();
-                let msg = COPYDATASTRUCT {
-                    dwData: if select {0x52455345} else {0x52454449},
-                    cbData: (units.len() * 2) as u32,
-                    lpData: units.as_ptr().cast_mut().cast(),
-                };
-                let _ = SendMessageTimeoutW(
-                    existing,
-                    WM_COPYDATA,
-                    WPARAM(0),
-                    LPARAM(std::ptr::addr_of!(msg) as isize),
-                    SMTO_ABORTIFHUNG,
-                    1500,
-                    None,
-                );
-            }
+    let units: Vec<_> = dir.as_os_str().encode_wide().collect();
+    if !dir.is_absolute() || units.len() > 32767 || units.contains(&0) {
+        return false;
+    }
+    let msg = COPYDATASTRUCT {
+        dwData: if select { 0x52455345 } else { 0x52454449 },
+        cbData: (units.len() * 2) as u32,
+        lpData: units.as_ptr().cast_mut().cast(),
+    };
+    let mut accepted = 0;
+    let sent = SendMessageTimeoutW(
+        existing,
+        WM_COPYDATA,
+        WPARAM(0),
+        LPARAM(std::ptr::addr_of!(msg) as isize),
+        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+        2000,
+        Some(&mut accepted),
+    );
+    sent.0 != 0 && accepted == 1
+}
+
+fn folder_fallback(path: &std::path::Path, select: bool) -> std::process::Command {
+    let mut command = std::process::Command::new("explorer.exe");
+    if select {
+        command.arg("/select,");
+    }
+    command.arg(path);
+    command
+}
+
+unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>, select: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let existing = FindWindowW(w!("RustExplorerV2WindowClass"), None).ok();
+    if let Some(path) = dir.and_then(|p| std::path::absolute(p).ok()) {
+        // The receiving window handles restoration and focus. In particular, do
+        // not flash a privileged shell if Windows rejects the caller's request.
+        if existing.is_some_and(|h| send_folder_request(h, &path, select)) {
+            return;
         }
+        if folder_fallback(&path, select).spawn().is_err() {
+            let _ = MessageBoxW(None, w!("Не удалось открыть папку"), w!("Rust Explorer"), MB_ICONERROR);
+        }
+    } else if let Some(h) = existing {
+        let _ = ShowWindowAsync(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn folder_handoff_needs_positive_acknowledgement() {
+    use windows::Win32::Foundation::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn receiver(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if m == WM_COPYDATA {
+            let d = &*(l.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+            return LRESULT((d.dwData == 0x52455345) as isize);
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+    unsafe {
+        let class = w!("RustExplorerHandoffTest39");
+        let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+        let wc = WNDCLASSW { lpfnWndProc: Some(receiver), lpszClassName: class,
+            hInstance: instance.into(), ..Default::default() };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let h = CreateWindowExW(Default::default(), class, None, WS_POPUP, 0, 0, 0, 0,
+            None, None, instance, None).unwrap();
+        let path = std::path::Path::new(r"K:\Загрузки\1 & 2, тест.txt");
+        assert!(send_folder_request(h,path,true));
+        assert!(!send_folder_request(h,path,false));
+        assert!(!IsWindowVisible(h).as_bool());
+        DestroyWindow(h).unwrap();
+        assert!(!send_folder_request(h,path,true));
+        assert_eq!(folder_fallback(path,true).get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("/select,"), path.as_os_str()]);
+        assert_eq!(folder_fallback(path,false).get_args().collect::<Vec<_>>(),[path.as_os_str()]);
     }
 }
 
