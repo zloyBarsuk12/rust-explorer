@@ -116,7 +116,7 @@ enum AnimKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DragTarget {
-    SelfExplorer { hwnd: HWND },
+    SelfExplorer { hwnd: HWND, was_active: bool },
     PinnedUnrunning { path: PathBuf, path_low: String },
     PinnedRunning { path_low: String, pid: u32, hwnd: HWND },
     Running { pid: u32, hwnd: HWND },
@@ -2271,6 +2271,8 @@ fn refresh_windows(state: &mut TaskbarState) {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let is_self = hwnd == st.main_hwnd;
+        // The permanent Explorer slot must never merge with Settings or RustShot.
+        let pid = if is_self { 0 } else { pid };
         let is_active = hwnd == ctx.fg;
         let (hicon, hicon_small, hicon_is_dynamic) = if is_self {
             (0, 0, false)
@@ -5130,6 +5132,16 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     let state = &mut *ptr;
     let scale = (state.dpi / 96.0).max(1.0);
 
+    // CS_DBLCLKS replaces the second button-down. Preserve the normal drag path.
+    let msg = if msg == WM_LBUTTONDBLCLK && state.hits.iter().any(|hit| {
+        let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+        x >= hit.left && x <= hit.right
+            && matches!(hit.action, TaskAction::ActivateWindow { is_self: true, .. })
+    }) {
+        WM_LBUTTONDOWN
+    } else {
+        msg
+    };
     if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_DESTROY|WM_DISPLAYCHANGE|WM_DPICHANGED)||msg==WM_SHOWWINDOW&&wparam.0==0{state.weather.close(hwnd);}
     if msg != 0 && msg == state.shellhook_msg {
         const HSHELL_FLASH_EVENT: u32 = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT
@@ -5334,6 +5346,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDBLCLK => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             for hit in &state.hits {
@@ -5438,7 +5451,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             open_shell_target(&path.to_string_lossy());
                         }
                     }
-                    DragTarget::SelfExplorer { hwnd: mut target_h } => {
+                    DragTarget::SelfExplorer { hwnd: mut target_h, was_active } => {
                         let click_target =
                             finish_taskbar_button_gesture(&mut state.dragging, &mut target_h);
                         let _ = ReleaseCapture();
@@ -5452,28 +5465,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                             }
                         } else if let Some(target) = click_target {
                             hide_all_flyouts(state);
-                            let fg = GetForegroundWindow();
-                            if !IsWindowVisible(target).as_bool() {
-                                let _ =
-                                    windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(target, SW_SHOW);
-                                crate::taskbar::focus_responsive_window(target);
-                            } else if target == fg && !IsIconic(target).as_bool() {
-                                if target == state.main_hwnd && state.settings.hide_windows_taskbar {
-                                    let _ = ShowWindow(target, SW_HIDE);
-                                } else {
-                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
-                                        target,
-                                        SW_MINIMIZE,
-                                    );
-                                }
-                            } else {
-                                if IsIconic(target).as_bool() {
-                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
-                                        target, SW_RESTORE,
-                                    );
-                                }
-                                crate::taskbar::focus_responsive_window(target);
-                            }
+                            toggle_main_window(target, was_active);
                             refresh_windows(state);
                         }
                     }
@@ -6056,7 +6048,7 @@ unsafe fn taskbar_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         ..
                     } => {
                         state.drag_target = Some(if is_self {
-                            DragTarget::SelfExplorer { hwnd: target }
+                            DragTarget::SelfExplorer { hwnd: target, was_active: target == GetForegroundWindow() }
                         } else if let Some(path_low) = pinned_path_low {
                             DragTarget::PinnedRunning {
                                 path_low,
@@ -6627,6 +6619,43 @@ fn finish_taskbar_button_gesture(dragging: &mut bool, drag_hwnd: &mut HWND) -> O
     }
 }
 
+// Main window and taskbar share a UI thread. Finish showing before requesting focus.
+unsafe fn toggle_main_window(target: HWND, was_active: bool) {
+    if IsIconic(target).as_bool() {
+        let _ = ShowWindow(target, SW_RESTORE);
+    } else if !IsWindowVisible(target).as_bool() {
+        let _ = ShowWindow(target, SW_SHOW);
+    } else if was_active {
+        let _ = ShowWindow(target, SW_MINIMIZE);
+        return;
+    }
+    let _ = SetForegroundWindow(target);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "interactive Win32 desktop"]
+fn main_button_restores_hidden_minimized_and_background_windows() {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW, w!("STATIC"), w!("Rust Explorer toggle test"),
+            WS_OVERLAPPEDWINDOW, -20000, -20000, 300, 180,
+            None, None, None, None,
+        ).unwrap();
+        for _ in 0..3 {
+            toggle_main_window(h, false);
+            assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
+            toggle_main_window(h, false);
+            assert!(!IsIconic(h).as_bool());
+            toggle_main_window(h, true);
+            assert!(IsIconic(h).as_bool());
+            toggle_main_window(h, false);
+            assert!(IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool());
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        DestroyWindow(h).unwrap();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6843,7 +6872,7 @@ mod tests {
 
         // 1. Drag SelfExplorer (148px) right across Divider(1) (16px):
         // Threshold = 0.0 + (16.0 + 6.0) * 0.5 + 1.5 = 12.5
-        let drag_self = DragTarget::SelfExplorer {
+        let drag_self = DragTarget::SelfExplorer { was_active: false,
             hwnd: HWND::default(),
         };
         assert!(reorder_visible_live_slots(

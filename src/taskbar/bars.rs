@@ -39,6 +39,7 @@ pub(super) struct Extra {
 }
 struct Panel {
     host: HWND,
+    main: HWND,
     slots: Vec<(HWND, String)>,
     width: i32,
 }
@@ -87,10 +88,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             let _ = EndPaint(h, &paint);
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
             if let Some((target, _)) = p.slots.get((l.0 as u16 as usize) / p.width.max(1) as usize)
             {
                 let target = *target;
+                if target == p.main {
+                    toggle_main_window(target, target == GetForegroundWindow());
+                    return LRESULT(0);
+                }
                 if IsIconic(target).as_bool() {
                     let _ = ShowWindowAsync(target, SW_RESTORE);
                 }
@@ -173,6 +179,7 @@ pub(super) unsafe fn setup(state: &mut TaskbarState) {
         ) {
             let panel = Box::new(Panel {
                 host: hwnd,
+                main: state.main_hwnd,
                 slots: vec![],
                 width: 140,
             });
