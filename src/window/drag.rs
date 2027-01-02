@@ -292,7 +292,20 @@ pub(crate) fn receive_files(
 }
 
 impl AppState {
-    fn run_transfer(
+    pub(super) fn other_drop_folder(&self, action:&ClickAction,other:usize)->Option<PathBuf>{
+        let (idx,base)=self.other_destination()?;
+        if other!=idx{return None}
+        match action{
+            ClickAction::FocusPaneBody(i) if *i==idx=>Some(base),
+            ClickAction::SelectEntry{pane,visible_idx} if *pane==idx=>{
+                let p=&self.tab().panes[idx];
+                let e=p.listing.entries.get(*p.visible_indices.get(*visible_idx)?)?;
+                Some(if e.is_dir{base.join(p.listing.name_of(e))}else{base})
+            }
+            _=>None,
+        }
+    }
+    pub(super) fn run_transfer(
         &mut self,
         hwnd: HWND,
         paths: Vec<PathBuf>,

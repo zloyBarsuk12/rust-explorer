@@ -1655,6 +1655,7 @@ pub fn copy_or_move_paths_with_progress(
     is_move: bool,
     prog: Option<&FileOpProgress>,
 ) -> CopyMoveReport {
+    if let Some(report) = crate::archive::transfer(paths,dest_dir,is_move,prog) { return report; }
     let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(paths.len());
     let mut first_error: Option<String> = None;
     let mut reserved = std::collections::HashSet::new();

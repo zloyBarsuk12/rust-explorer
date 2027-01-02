@@ -111,6 +111,8 @@ pub struct FavoriteItem {
 }
 
 pub struct DirListing {
+    pub archive: bool,
+    pub archive_root: bool,
     pub current_path: PathBuf,
     names_arena: String,
     pub entries: Vec<FileEntry>,
@@ -121,6 +123,8 @@ impl DirListing {
     pub fn new_empty(path: PathBuf) -> Self {
         Self {
             current_path: path,
+            archive: false,
+            archive_root: false,
             read_error: None,
             names_arena: String::new(),
             entries: Vec::new(),
@@ -132,6 +136,7 @@ impl DirListing {
     /// - NEVER opens individual files (`pagefile.sys`, `hiberfil.sys`) and NEVER follows NTFS junctions
     ///   or `IO_REPARSE_TAG_SYMLINK` targets onto sleeping HDDs or offline VPN/SMB network shares!
     pub fn load_dir(path: &Path) -> Self {
+        if let Some(a) = crate::archive::root(path) { return crate::archive::list(path,a); }
         let mut listing = Self::new_empty(path.to_path_buf());
         if is_this_pc_path(path) {
             return listing;
@@ -262,7 +267,7 @@ impl DirListing {
         listing
     }
 
-    fn push_entry(&mut self, name: &str, size: u64, is_dir: bool, is_hidden: bool, modified_secs: u64) {
+    pub(crate) fn push_entry(&mut self, name: &str, size: u64, is_dir: bool, is_hidden: bool, modified_secs: u64) {
         let offset = self.names_arena.len() as u32;
         self.names_arena.push_str(name);
         let len = (self.names_arena.len() as u32) - offset;

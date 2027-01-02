@@ -3252,6 +3252,7 @@ impl Renderer {
                 target,
                 pane_id,
                 &pane.listing.current_path,
+                pane.listing.archive, pane.listing.archive_root,
                 pane_at_root,
                 bounds.left,
                 bounds.right,
@@ -3441,6 +3442,7 @@ impl Renderer {
                 target,
                 pane_id,
                 &pane.listing.current_path,
+                pane.listing.archive, pane.listing.archive_root,
                 pane_at_root,
                 bounds.left,
                 bounds.right,
@@ -3662,6 +3664,7 @@ impl Renderer {
                 target,
                 pane_id,
                 &pane.listing.current_path,
+                pane.listing.archive, pane.listing.archive_root,
                 pane_at_root,
                 bounds.left,
                 bounds.right,
@@ -3856,6 +3859,7 @@ impl Renderer {
         target: &ID2D1RenderTarget,
         pane_id: usize,
         cur_path: &Path,
+        archive: bool, archive_root: bool,
         at_drive_root: bool,
         left: f32,
         right: f32,
@@ -3931,7 +3935,11 @@ impl Renderer {
             text_right = br.left - 8.0;
         }
 
-        let up_lbl = if at_drive_root {
+        let up_lbl = if archive_root {
+            crate::lang::t("⤴  [..]  Выйти из архива","⤴  [..]  Leave archive")
+        } else if archive {
+            crate::lang::t("⤴  [..]  На уровень выше  ·  Архив","⤴  [..]  Parent folder  ·  Archive")
+        } else if at_drive_root {
             crate::lang::t("⤴  [..]  К списку дисков (Этот компьютер)","⤴  [..]  Drives (This PC)")
         } else {
             crate::lang::t("⤴  [..]  На уровень выше","⤴  [..]  Parent folder")

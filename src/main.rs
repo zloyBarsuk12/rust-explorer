@@ -23,6 +23,7 @@ mod library;
 mod icons;
 mod handoff;
 mod known_folder;
+mod archive;
 mod listing;
 mod disk_analysis;
 mod virtual_paste;
@@ -197,7 +198,7 @@ pub fn reclaim_single_instance_mutex() {
     }
 }
 
-unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>) {
+unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>, select: bool) {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -212,7 +213,7 @@ unsafe fn activate_existing_explorer_window(dir: Option<&std::path::Path>) {
             if let Some(dir) = dir.and_then(|p| std::path::absolute(p).ok()) {
                 let units: Vec<_> = dir.as_os_str().encode_wide().collect();
                 let msg = COPYDATASTRUCT {
-                    dwData: 0x52454449,
+                    dwData: if select {0x52455345} else {0x52454449},
                     cbData: (units.len() * 2) as u32,
                     lpData: units.as_ptr().cast_mut().cast(),
                 };
@@ -297,6 +298,7 @@ fn main(){
     let mut shell_mode = false;
     let mut start_hidden = false;
     let mut explicit_open_window = false;
+    let mut select = false;
     let mut open_dir: Option<PathBuf> = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -321,6 +323,7 @@ fn main(){
             "--background" | "--silent" => {
                 start_hidden = true;
             }
+            "--select" => { select = true; }
             "--open" | "--window" | "--explorer" => {
                 explicit_open_window = true;
             }
@@ -328,7 +331,7 @@ fn main(){
                 let p = PathBuf::from(other);
                 if p.exists() {
                     explicit_open_window = true;
-                    open_dir = Some(if p.is_dir() {
+                    open_dir = Some(if p.is_dir() || select {
                         p
                     } else {
                         p.parent().map(|pp| pp.to_path_buf()).unwrap_or(p)
@@ -339,6 +342,7 @@ fn main(){
         }
     }
 
+    select = select && open_dir.as_ref().is_some_and(|p| p.is_file());
     if start_hidden && !explicit_open_window && !IS_CRASH_RESPAWN.load(Ordering::Relaxed) {
         handoff::wait_for_update();
     }
@@ -374,7 +378,7 @@ fn main(){
                 }
                 if !explicit_silent {
                     unsafe {
-                        activate_existing_explorer_window(open_dir.as_deref());
+                        activate_existing_explorer_window(open_dir.as_deref(),select);
                     }
                 }
                 return;
@@ -387,7 +391,7 @@ fn main(){
                 }
                 if !explicit_silent {
                     unsafe {
-                        activate_existing_explorer_window(open_dir.as_deref());
+                        activate_existing_explorer_window(open_dir.as_deref(),select);
                     }
                 }
                 return;
@@ -400,7 +404,7 @@ fn main(){
     }
     SHELL_MODE_ACTIVE.store(shell_mode, Ordering::Relaxed);
 
-    match std::panic::catch_unwind(|| window::run(shell_mode, start_hidden, explicit_open_window, open_dir)) {
+    match std::panic::catch_unwind(|| window::run(shell_mode, start_hidden, explicit_open_window, open_dir,select)) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             log_fault("FATAL_RUN_ERR", &format!("{err}"));

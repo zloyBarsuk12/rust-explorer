@@ -473,6 +473,7 @@ struct HotkeyRegState {
 }
 
 struct AppState {
+    reveal: Option<PathBuf>,
     renderer: Option<Renderer>,
     viewer: Option<Box<viewer::View>>,
     last_paint: Option<std::time::Instant>,
@@ -1572,7 +1573,9 @@ impl AppState {
         let sh = self.settings.show_hidden;
         let tab_id = self.tabs[tab_idx].id;
         let prev_drive_letter = extract_drive_letter(&self.tabs[tab_idx].panes[p_idx].listing.current_path);
-        let auto_focus_child = if !is_reload {
+        let auto_focus_child = if is_active_target && self.reveal.as_deref().and_then(Path::parent)==Some(path.as_path()){
+            self.reveal.take().and_then(|p|p.file_name().map(|n|n.to_string_lossy().into_owned()))
+        } else if !is_reload {
             exited_child_for_target(&self.tabs[tab_idx].panes[p_idx].listing.current_path, &path)
         } else {
             None
@@ -1855,7 +1858,11 @@ impl AppState {
             self.navigate_active(target, true);
         } else {
             if !self.settings.disable_visits { self.visits.record(&target,false); }
-            if viewer::supported(&target){
+            if self.pane().listing.archive {
+                self.show_toast(hwnd,"Перетащите файл в соседнюю папку для извлечения");
+            } else if crate::archive::supported(&target) {
+                self.navigate_active(target,true);
+            } else if viewer::supported(&target){
                 viewer::open(self,hwnd,target);
             }else{
                 Self::open_external(hwnd,target);
@@ -2084,6 +2091,14 @@ impl AppState {
         if target.as_ref().is_some_and(|(path,_)|network::cloud::shareable(path)) {
             items.push(ContextMenuItem{label:crate::lang::t("Создать публичную ссылку…","Create public link…"),shortcut:"",danger:false,separator_above:true,action:ContextAction::CloudLink});
         }
+        if self.pane().listing.archive {
+            items.retain(|i|matches!(i.action, ContextAction::Open|ContextAction::OpenNewTab|ContextAction::CopyName|ContextAction::CopyPath|ContextAction::Paste|ContextAction::PasteIntoFolder|ContextAction::Refresh|ContextAction::Mask|ContextAction::Invert|ContextAction::ToOtherPane(false)));
+            for item in &mut items {
+                if item.action==ContextAction::ToOtherPane(false) {
+                    item.label=crate::lang::t("Извлечь в соседнюю панель","Extract to other pane");
+                }
+            }
+        }
         self.context_menu = Some(ContextMenuState {
             x: lx,
             y: ly,
@@ -2104,6 +2119,10 @@ impl AppState {
 
         let cur_dir = self.pane().listing.current_path.clone();
 
+        if self.pane().listing.archive && matches!(act,ContextAction::Trash|ContextAction::DeletePermanent|ContextAction::Rename|ContextAction::Cut|ContextAction::Copy|ContextAction::NewFolder|ContextAction::NewTextFile|ContextAction::Duplicate|ContextAction::ToOtherPane(true)|ContextAction::ZipArchive|ContextAction::ZipExtract|ContextAction::RevealWinExplorer|ContextAction::OpenTerminal|ContextAction::OpenNotepad|ContextAction::PinFolder|ContextAction::Properties|ContextAction::ComputeSha256){
+            self.show_toast(hwnd,"Для извлечения перетащите файлы или выберите копирование в соседнюю панель");
+            return;
+        }
         match act {
             ContextAction::PinFolder=>if let Some((path,true))=cm_target{self.toggle_pin(path);},
             ContextAction::Mask=>self.prompt=Some(PromptState{kind:PromptKind::Mask,title:crate::lang::t("Выделить по маске  •  *.jpg; *.png; файл-?.txt","Select by mask  •  *.jpg; *.png; file-?.txt"),input:String::new()}),
@@ -2873,6 +2892,7 @@ pub fn run(
     start_hidden: bool,
     explicit_open_window: bool,
     initial_dir: Option<PathBuf>,
+    select: bool,
 ) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2915,11 +2935,14 @@ pub fn run(
     }
 
     let restore_on_start=initial_dir.is_none()&&settings.restore_workspace;
+    let reveal = initial_dir.clone().filter(|_|select);
+    let initial_dir = reveal.as_deref().and_then(Path::parent).map(Path::to_owned).or(initial_dir);
     let start_dir = initial_dir.unwrap_or_else(|| PathBuf::from(THIS_PC_SENTINEL));
 
     let (initial, monitor_dpi) = placement::initial(&settings);
     let (init_w, init_h) = (initial.right - initial.left, initial.bottom - initial.top);
     let mut state = Box::new(AppState {
+        reveal,
         renderer: None,
         viewer: None,
         last_paint: None,
@@ -3682,7 +3705,7 @@ unsafe fn wnd_proc_inner(
     if msg == WM_COPYDATA && lparam.0 != 0 {
         use std::os::windows::ffi::OsStringExt;
         let data = &*(lparam.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
-        if data.dwData == 0x52454449
+        if matches!(data.dwData,0x52454449|0x52455345)
             && !data.lpData.is_null()
             && (2..=65534).contains(&data.cbData)
             && data.cbData.is_multiple_of(2)
@@ -3697,7 +3720,11 @@ unsafe fn wnd_proc_inner(
                 .collect();
             let dir = PathBuf::from(std::ffi::OsString::from_wide(&wide));
             if dir.is_absolute() && !wide.contains(&0) {
-                navigate_from_taskbar(hwnd, dir);
+                if data.dwData==0x52455345 {
+                    let Some(parent)=dir.parent().map(Path::to_owned) else {return LRESULT(0)};
+                    (*ptr).reveal=Some(dir);
+                    navigate_from_taskbar(hwnd,parent);
+                } else { navigate_from_taskbar(hwnd, dir); }
                 return LRESULT(1);
             }
         }
@@ -3746,17 +3773,24 @@ unsafe fn wnd_proc_inner(
                         lparam.0 as i16 as f32 / state.scale(),
                         (lparam.0 >> 16) as i16 as f32 / state.scale(),
                     );
-                    if state.drag_file && state.drop_registration.is_none() {
+                    if state.drag_file && (state.drop_registration.is_none() || state.pane().listing.archive) {
+                        if msg==WM_MOUSEMOVE && state.pane().listing.archive {
+                            let d=state.marquee.as_mut().unwrap();
+                            d.pointer=point;
+                            if d.moved(){let _=SetCursor(LoadCursorW(None,IDC_HAND).unwrap_or_default());}
+                            return LRESULT(0);
+                        }
                         if msg == WM_LBUTTONUP {
                             let d = state.marquee.as_mut().unwrap();
                             d.pointer = point;
                             if d.moved() {
                                 let other = 1 - d.pane;
                                 let hit = state.hits.iter().rev().find(|h|h.contains(point.0,point.1));
-                                let valid = hit.is_some_and(|h|matches!(h.action,
-                                    ClickAction::FocusPaneBody(i) | ClickAction::SelectEntry{pane:i,..} if i == other));
-                                state.end_marquee(state.drag_group);
-                                if valid { state.transfer_to_other(hwnd, wparam.0 & 12 == 4); }
+                                let dest=hit.and_then(|h|state.other_drop_folder(&h.action,other));
+                                let paths=state.start_drag();
+                                if let Some(dest)=dest {
+                                    if !paths.is_empty() {state.run_transfer(hwnd,paths,dest,wparam.0 & 12 == 4,Some(other));}
+                                }
                                 return LRESULT(0);
                             }
                         }
@@ -4977,7 +5011,8 @@ unsafe fn wnd_proc_inner(
                         _=>lx<h.left+if check{64.0}else{42.0},
                     }
                 });
-                (state.drag_group, state.drag_file) = p.drag_selection(*visible_idx, icon);
+                (state.drag_group, state.drag_file) = p.drag_selection(*visible_idx, icon || p.listing.archive
+                    || (state.settings.dual_pane && state.tab().panes[1-*pane].listing.archive));
             }
             match &clicked {
                 Some(ClickAction::SelectEntry { pane, .. }) | Some(ClickAction::FocusPaneBody(pane)) => {

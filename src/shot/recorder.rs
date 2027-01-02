@@ -166,7 +166,7 @@ pub fn start_screen_recording(rect: RECT, main_hwnd: HWND) {
                 _ => None,
             };
             if let Some(dir) = gif_path.parent() {
-                unsafe { crate::activate_existing_explorer_window(Some(dir)); }
+                unsafe { crate::activate_existing_explorer_window(Some(dir),false); }
             }
             if let Some(message) = warning {
                 unsafe {
